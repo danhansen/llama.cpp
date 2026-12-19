@@ -25,7 +25,7 @@ void check(bool ok, const char *s) {
     if(!ok) throw std::runtime_error(s);
 }
 
-struct sample { int n,kv,window; };
+struct sample { int n,kv,window; int pattern = 0; };
 void run(ggml_backend_t gpu,sample c,bool profile,int reps) {
     const int n=c.n,kv=c.kv,window=c.window;
     const int past=kv-n-((kv-n>=64)?37:0);
@@ -52,15 +52,26 @@ void run(ggml_backend_t gpu,sample c,bool profile,int reps) {
     for(auto &w:x) w=value();
     for(auto &w:a) w=ggml_fp32_to_fp16(value());
     for(auto &w:b) w=ggml_fp32_to_fp16(value());
+    // A circular KV store can leave a very large masked gap between
+    // two live regions. Use power-of-two kv for the odd-stride cases.
+    auto physical=[&](int j) {
+        if (!c.pattern) return j;
+        const int offset=kv-past+window/2;
+        return ((c.pattern==3?13:1)*j+offset)%kv;
+    };
+    auto bias=[&](int i,int j){
+        return c.pattern>=2 ? float((i+3*j)%17-8)*.125f : 0.f;
+    };
     for(int i=0;i<padded;i++) for(int j=0;j<kv;j++) {
         const bool valid=i<n && j<=past+i && (!window || j>past+i-window);
-        m[i*kv+j]=ggml_fp32_to_fp16(valid?0.f:-INFINITY);
+        m[i*kv+physical(j)]=ggml_fp32_to_fp16(valid?bias(i,j):-INFINITY);
     }
     ggml_backend_tensor_set(q,x.data(),0,x.size()*4);
     ggml_backend_tensor_set(k,a.data(),0,a.size()*2);
     ggml_backend_tensor_set(v,b.data(),0,b.size()*2);
     ggml_backend_tensor_set(mask,m.data(),0,m.size()*2);
-    const auto name="gqa_"+std::to_string(n)+"_"+std::to_string(kv)+"_"+std::to_string(window);
+    const auto name="gqa_"+std::to_string(n)+"_"+std::to_string(kv)+"_"+std::to_string(window)+
+        (c.pattern?"_pattern"+std::to_string(c.pattern):"");
     auto execute=[&](){
         check(ggml_backend_graph_compute_async(gpu,graph)==GGML_STATUS_SUCCESS,"Attention failed");
         ggml_backend_synchronize(gpu);
@@ -93,15 +104,15 @@ void run(ggml_backend_t gpu,sample c,bool profile,int reps) {
         std::vector<double> prob(past+i+1-lo);
         for(int j=lo;j<=past+i;++j){
             double dot=0;
-            for(int u=0;u<dim;++u) dot+=double(x[(i*heads+h)*dim+u])*ggml_fp16_to_fp32(a[(j*kv_heads+g)*dim+u]);
-            prob[j-lo]=dot*scale;
+            for(int u=0;u<dim;++u) dot+=double(x[(i*heads+h)*dim+u])*ggml_fp16_to_fp32(a[(physical(j)*kv_heads+g)*dim+u]);
+            prob[j-lo]=dot*scale+bias(i,j);
         }
         const double mx=*std::max_element(prob.begin(),prob.end());
         double sum=0;
         for(double &p:prob) sum+=(p=std::exp(p-mx));
         for(int u=0;u<dim;++u){
             double ref=0;
-            for(int j=lo;j<=past+i;++j) ref+=prob[j-lo]*ggml_fp16_to_fp32(b[(j*kv_heads+g)*dim+u]);
+            for(int j=lo;j<=past+i;++j) ref+=prob[j-lo]*ggml_fp16_to_fp32(b[(physical(j)*kv_heads+g)*dim+u]);
             ref/=sum;
             const double d=result[(i*heads+h)*dim+u]-ref;
             worst=std::max(worst,std::abs(d));
@@ -123,12 +134,12 @@ void run(ggml_backend_t gpu,sample c,bool profile,int reps) {
 }
 
 int main(int argc,char ** argv) try {
-    check(argc==4,"gqa_lab time|profile REPEATS full|screen");
+    check(argc==4,"gqa_lab time|profile REPEATS full|screen|masks");
     const auto cmd=std::string(argv[1]);
     const bool profile=cmd=="profile";
     const int reps=std::stoi(argv[2]);
     const std::string test=argv[3];
-    check((test=="full"||test=="screen") && (profile || cmd=="time") && reps>=1 && reps<=31,"bad arguments");
+    check((test=="full"||test=="screen"||test=="masks") && (profile || cmd=="time") && reps>=1 && reps<=31,"bad arguments");
     auto gpu=ggml_backend_cuda_init(0);
     check(gpu,"CUDA");
     std::puts("case,n,kv,past,window,hash,relative_l2,worst,min_us,median_us,max_us,causal_tops");
@@ -138,6 +149,11 @@ int main(int argc,char ** argv) try {
         for (auto c : std::vector<sample>{{1,512,0},{1,32768,0},{5,2048,0},{9,4096,2048},{15,4096,0},
                  {19,512,0},{31,256,0},{64,512,0},{176,256,0},{256,2048,0},{512,32768,0},
                  {1024,1024,0},{1024,4096,2048},{2048,2048,0}}) cases.push_back(c);
+    }
+    if (test=="masks") {
+        cases={{127,256,113,1},{128,512,64,2},{129,2048,256,3},{131,1024,511,2},
+               {177,2048,1,1},{512,4096,2048,1},{512,8192,2048,2},{1024,8192,2048,1},
+               {129,32768,2048,1}};
     }
     if(profile) check(cudaProfilerStart()==cudaSuccess,"start capture");
     for (auto s:cases) run(gpu,s,profile,reps);
