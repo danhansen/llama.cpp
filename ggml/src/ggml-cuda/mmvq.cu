@@ -12,6 +12,7 @@
 #include "vecdotq.cuh"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstdint>
 #include <type_traits>
 
@@ -1336,6 +1337,111 @@ static void mul_mat_vec_q_moe_launch(
     }
 }
 
+#if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// ggml combines two partial dot products per lane for K=2048. Preserve
+// the individual warp accumulators and their subsequent plain adds. Without
+// these intrinsics ptxas can contract the first product with a later sum.
+static __device__ __forceinline__ float sm72_q8_add(const block_q8_0 & w,
+        const block_q8_1 & y, int part, float acc) {
+    int prod = ggml_cuda_dp4a(get_int_b2(w.qs, part), get_int_b4(y.qs, part), 0);
+    prod = ggml_cuda_dp4a(get_int_b2(w.qs, part + 1), get_int_b4(y.qs, part + 1), prod);
+    const float d = __fmul_rn(__half2float(w.d), __half2float(__low2half(y.ds)));
+    return __fmaf_rn(d, float(prod), acc);
+}
+
+// Xavier, batch one. Compute a row in a single warp, without the four-warp
+// staging buffer and barrier. Retain the order of the upstream partial sums.
+template <int K>
+static __global__ void sm72_q8_dense(const block_q8_0 * __restrict__ w,
+        const block_q8_1 * __restrict__ y, float * __restrict__ dst, int stride_row) {
+    static_assert(K == 256 || K == 512 || K == 2048);
+    const int row = blockIdx.x * blockDim.y + threadIdx.y;
+    const int part = (threadIdx.x % 4) * 2;
+    w += size_t(row) * stride_row;
+    float result = 0.f;
+#pragma unroll
+    for (int r = 0; r < (K < 1024 ? K / 256 : 4); ++r) {
+        const int k = threadIdx.x / 4 + r * 8;
+        float dot = sm72_q8_add(w[k], y[k], part, 0.f);
+        if constexpr (K == 2048) {
+            dot = sm72_q8_add(w[k + 32], y[k + 32], part, dot);
+        }
+        result = __fadd_rn(result, dot);
+    }
+    result = warp_reduce_sum<32, true>(result);
+    if (threadIdx.x == 0) {
+        dst[row] = result;
+    }
+}
+
+// Two Q6_K superblocks per row, one half-warp per superblock.
+static __global__ void sm72_q6_down(const block_q6_K * __restrict__ w,
+        const block_q8_1 * __restrict__ y, const int32_t * __restrict__ ids,
+        float * __restrict__ dst, int stride_row, int stride_x, int stride_y, int stride_dst) {
+    static_assert(QI6_K / VDR_Q6_K_Q8_1_MMVQ == 16 && QK_K == 256);
+    const int row = blockIdx.x * blockDim.y + threadIdx.y;
+    const int id = ids[blockIdx.y];
+    float value = 0.f;
+    if (id >= 0) {
+        const int k = threadIdx.x / 16;
+        const int part = (threadIdx.x % 16) * 2;
+        w += size_t(id) * stride_x + size_t(row) * stride_row;
+        y += blockIdx.y * stride_y + k * 8;
+        value = warp_reduce_sum<32, true>(vec_dot_q6_K_q8_1(w, y, k, part));
+    }
+    if (threadIdx.x == 0) {
+        dst[blockIdx.y * stride_dst + row] = value;
+    }
+}
+
+// Qwen4 routed SwiGLU. Each lane computes two subgroups of the two-warp
+// baseline. Up and gate share the same quantized activation. Only use this
+// path for exactly eight routes, one input vector and no bias or scales.
+template <ggml_type type>
+static __device__ __forceinline__ float sm72_dot(const void * w,
+        const block_q8_1 * y, int base, int k, int part) {
+    if constexpr (type == GGML_TYPE_Q5_K) {
+        return vec_dot_q5_K_q8_1(w, y + k * 8, base + k, part);
+    } else {
+        return vec_dot_q6_K_q8_1(w, y + k * 8, base + k, part);
+    }
+}
+
+template <ggml_type type>
+static __global__ void sm72_gate_up(const void * __restrict__ up,
+        const void * __restrict__ gate, const block_q8_1 * __restrict__ y,
+        const int32_t * __restrict__ ids, float * __restrict__ dst,
+        int stride_row, int stride_x, int stride_dst) {
+    static_assert(QI5_K / VDR_Q5_K_Q8_1_MMVQ == 16 && QI6_K / VDR_Q6_K_Q8_1_MMVQ == 16);
+    const int id = ids[blockIdx.y];
+    const int row = blockIdx.x * blockDim.y + threadIdx.y;
+    float result = 0.f;
+    if (id >= 0) {
+        const int base = id * stride_x + row * stride_row;
+        const int part = (threadIdx.x % 16) * 2;
+        float u = 0.f, g = 0.f;
+#pragma unroll
+        for (int r = 0; r < 2; r++) {
+            const int k = threadIdx.x / 16 + r * 2;
+            float a = __fadd_rn(sm72_dot<type>(up,   y, base, k, part), 0.f);
+            float b = __fadd_rn(sm72_dot<type>(gate, y, base, k, part), 0.f);
+            a += sm72_dot<type>(up,   y, base, k + 4, part);
+            b += sm72_dot<type>(gate, y, base, k + 4, part);
+            u = __fadd_rn(u, a);
+            g = __fadd_rn(g, b);
+        }
+        u = warp_reduce_sum<32, true>(u);
+        g = warp_reduce_sum<32, true>(g);
+        if (threadIdx.x == 0) {
+            result = u * ggml_cuda_op_silu_single(g);
+        }
+    }
+    if (threadIdx.x == 0) {
+        dst[blockIdx.y * stride_dst + row] = result;
+    }
+}
+#endif
+
 template <ggml_type type>
 static void mul_mat_vec_q_switch_ncols_dst(
         const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, void * dst,
@@ -1357,6 +1463,56 @@ static void mul_mat_vec_q_switch_ncols_dst(
     const int                     cc        = ggml_cuda_info().devices[device].cc;
     const int warp_size = ggml_cuda_info().devices[device].warp_size;
     const mmvq_parameter_table_id table_id  = get_device_table_id(cc);
+
+#if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if constexpr (type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q6_K) {
+        if (cc == 720 && type_dst == GGML_TYPE_F32 && ncols_dst == 1 && nsamples_dst == 1 &&
+                nrows_x == nrows_dst && nrows_x % 4 == 0 && !fusion.gate && !fusion.shared_up &&
+                !fusion.x_bias && !fusion.gate_bias && !fusion.x_scale && !fusion.gate_scale) {
+            const dim3 grid(nrows_x / 4, nchannels_dst);
+            const dim3 block(32, 4);
+            if constexpr (type == GGML_TYPE_Q8_0) {
+                if (!ids && nchannels_dst == 1 && nchannels_y == 1 && nchannels_x == 1) {
+                    const auto * w = (const block_q8_0 *) vx;
+                    const auto * y = (const block_q8_1 *) vy;
+                    if (ncols_x == 2048 && (nrows_x == 12288 || nrows_x == 8192 || nrows_x == 248320 || nrows_x == 512)) {
+                        sm72_q8_dense<2048><<<grid, block, 0, stream>>>(w, y, (float *) dst, stride_row_x);
+                        return;
+                    }
+                    if (ncols_x == 256 && nrows_x == 8192) {
+                        sm72_q8_dense<256><<<grid, block, 0, stream>>>(w, y, (float *) dst, stride_row_x);
+                        return;
+                    }
+                    if (ncols_x == 512 && nrows_x == 2048) {
+                        sm72_q8_dense<512><<<grid, block, 0, stream>>>(w, y, (float *) dst, stride_row_x);
+                        return;
+                    }
+                }
+            } else if (ids && ncols_x == 512 && nrows_x == 2048 &&
+                       nchannels_x == 256 && nchannels_dst == 8 && nchannels_y == 8) {
+                sm72_q6_down<<<grid, block, 0, stream>>>((const block_q6_K *) vx,
+                    (const block_q8_1 *) vy, ids, (float *) dst, stride_row_x,
+                    stride_channel_x, stride_channel_y, stride_channel_dst);
+                return;
+            }
+        }
+    }
+    if constexpr (type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K) {
+        if (cc == 720 && type_dst == GGML_TYPE_F32 && ncols_dst == 1 && nsamples_dst == 1 &&
+                ids && ncols_x == 2048 && nrows_x == 512 && nrows_dst == nrows_x &&
+                nchannels_x == 256 && nchannels_dst == 8 && nchannels_y == 1 &&
+                fusion.gate && fusion.glu_op == GGML_GLU_OP_SWIGLU && !fusion.shared_up &&
+                !fusion.x_bias && !fusion.gate_bias && !fusion.x_scale && !fusion.gate_scale) {
+            static const bool enabled = std::getenv("GGML_CUDA_SM72_GATE") != nullptr;
+            if (enabled) {
+                sm72_gate_up<type><<<dim3(nrows_x / 4, nchannels_dst), dim3(32, 4), 0, stream>>>(
+                    vx, fusion.gate, (const block_q8_1 *) vy, ids, (float *) dst,
+                    stride_row_x, stride_channel_x, stride_channel_dst);
+                return;
+            }
+        }
+    }
+#endif
 
     const bool has_ids = ids != nullptr;
 
