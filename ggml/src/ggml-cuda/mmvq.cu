@@ -1698,6 +1698,177 @@ static __global__ void __launch_bounds__(128,4) sm72_q6_gate_sorted(
     }
 }
 
+// Q5_K's two 32-element affine groups use the same activation
+// columns in every row. Move the signed-byte sums out of both GEMVs.
+static __global__ void sm72_q5_prepare(const block_q8_1 *y,int4 *out) {
+    const int i=blockIdx.x*128+threadIdx.x;
+    const int p=i%4;
+    const auto &v=y[i/4];
+    const int a=get_int_b4(v.qs,p),b=get_int_b4(v.qs,p+4);
+    const int sum=ggml_cuda_dp4a(0x01010101,a,ggml_cuda_dp4a(0x01010101,b,0));
+    out[i]=make_int4(a,b,sum,__float_as_int(__low2float(v.ds)));
+}
+struct sm72_q5_parts {
+    int u,v,h,i;
+    unsigned sc,mn;
+    float d,m;
+};
+static __device__ __forceinline__ sm72_q5_parts sm72_q5_read(
+        const block_q5_K *w,int k,int lane) {
+    const auto &b=w[k];
+    const int pair=(lane%16)/4;
+    const auto *low=(const unsigned *)b.qs+8*pair+(lane%4);
+    const auto *high=(const unsigned *)b.qh+(lane%4);
+    const unsigned a=low[0],c=low[4],u=high[0]>>(pair*2),v=high[4]>>(pair*2);
+    const auto *sc=(const unsigned short *)b.scales+(pair%2);
+    const unsigned s=sc[0],t=sc[2],q=sc[4];
+    const unsigned d=pair<2 ? (s&0x3f3f) : ((s&0xc0c0)>>2)|(q&0xf0f);
+    const unsigned m=pair<2 ? (t&0x3f3f) : ((t&0xc0c0)>>2)|((q>>4)&0xf0f);
+    return {int((a&0x0f0f0f0f)|((u<<4)&0x10101010)),
+            int((c&0x0f0f0f0f)|((v<<4)&0x10101010)),
+            int(((a>>4)&0x0f0f0f0f)|((u<<3)&0x10101010)),
+            int(((c>>4)&0x0f0f0f0f)|((v<<3)&0x10101010)),
+            d,m,__low2float(b.dm),__high2float(b.dm)};
+}
+static __device__ __forceinline__ float sm72_q5_part(
+        const sm72_q5_parts &w,const int4 &a,const int4 &b) {
+    const int x=ggml_cuda_dp4a(w.u,a.x,ggml_cuda_dp4a(w.v,a.y,0));
+    const int y=ggml_cuda_dp4a(w.h,b.x,ggml_cuda_dp4a(w.i,b.y,0));
+    const float u=__int_as_float(a.w),v=__int_as_float(b.w);
+    const float sum=u*(x*int(w.sc&255u))+v*(y*int(w.sc>>8));
+    const float off=u*(a.z*int(w.mn&255u))+v*(b.z*int(w.mn>>8));
+    return w.d*sum-w.m*off;
+}
+
+template<int Count>
+static __device__ __forceinline__ void sm72_q5_rows(
+        const void * __restrict__ w, const void * __restrict__ gate,
+        const int4 * __restrict__ y, float * __restrict__ dst,
+        int row, int id, unsigned matches,
+        int stride_row, int stride_x, int y_col, int out_chan, int out_col) {
+    const int base = id*stride_x + row*stride_row;
+    const int part=threadIdx.x%16;
+    const int4 * col[Count];
+    int out[Count];
+#pragma unroll
+    for (int j=0; j<Count; ++j) {
+        const int i = __ffs(matches) - 1;
+        matches &= matches - 1;
+        const int token = i/8, slot = i%8;
+        col[j] = y + token*y_col;
+        out[j] = token*out_col + slot*out_chan + row;
+    }
+    float u[Count] = {}, g[Count] = {};
+    // Preserve the per-warp partials and summation order used by MMVQ.
+#pragma unroll 1
+    for (int k=threadIdx.x/16; k<8; k+=2) {
+        const int off=k*32 + (part/4)*8 + part%4;
+        const auto up=sm72_q5_read((const block_q5_K *)w+base,k,part);
+        const auto gt=sm72_q5_read((const block_q5_K *)gate+base,k,part);
+#pragma unroll
+        for (int j=0; j<Count; ++j) {
+            int4 a=col[j][off], b=col[j][off+4];
+            u[j]+=sm72_q5_part(up,a,b);
+            g[j]+=sm72_q5_part(gt,a,b);
+        }
+    }
+#pragma unroll
+    for (int j=0; j<Count; ++j) {
+        const float a = warp_reduce_sum<32,true>(u[j]);
+        const float b = warp_reduce_sum<32,true>(g[j]);
+        if (threadIdx.x == 0) dst[out[j]] = a * ggml_cuda_op_silu_single(b);
+    }
+}
+
+static __global__ void __launch_bounds__(128,4) sm72_q5_gate_sorted(
+        const void * __restrict__ w, const void * __restrict__ gate,
+        const int4 * __restrict__ y, const int32_t * __restrict__ ids, float * __restrict__ dst,
+        int n, int ids_stride, int stride_row, int stride_x, int y_col, int out_chan, int out_col) {
+    const int lane = threadIdx.x;
+    const int slot = blockIdx.y;
+    const int row = blockIdx.x*4+threadIdx.y;
+    const int own = lane < 8*n ? ids[(lane/8)*ids_stride + lane%8] : -1;
+    const int id = __shfl_sync(0xffffffffu, own, slot);
+    if (id < 0) {
+        if (lane==0) dst[(slot/8)*out_col + (slot%8)*out_chan + row] = 0.f;
+        return;
+    }
+    unsigned mask = __ballot_sync(0xffffffffu,own==id);
+    if (__ffs(mask)-1 != slot) return;
+    // The normal router emits one occurrence per token at most. Accept
+    // duplicates within a token, too, by walking the remainder in triples.
+    for (;;) {
+        const int count = __popc(mask);
+        if (count==1) {
+            sm72_q5_rows<1>(w,gate,y,dst,row,id,mask,stride_row,stride_x,y_col,out_chan,out_col);
+            return;
+        }
+        if (count==2) {
+            sm72_q5_rows<2>(w,gate,y,dst,row,id,mask,stride_row,stride_x,y_col,out_chan,out_col);
+            return;
+        }
+        sm72_q5_rows<3>(w,gate,y,dst,row,id,mask,stride_row,stride_x,y_col,out_chan,out_col);
+        if (count==3) return;
+#pragma unroll
+        for (int j=0; j<3; ++j) mask &= mask-1;
+    }
+}
+
+// One pair of adjacent Q6 down rows per warp and unique expert.
+// Each occurrence has its own route-specific activation and output.
+template<int Count>
+static __device__ __forceinline__ void sm72_q6_down_rows(
+        const block_q6_K *w,const int4 *y,float *dst,int row,int id,unsigned matches,
+        int stride_row,int stride_x,int out_chan,int out_col) {
+    const int k=threadIdx.x/16,part=(threadIdx.x%16)*2;
+    const int off=k*32+(part/16)*16+(part%16)/2;
+    const int base=id*stride_x+row*stride_row;
+    const auto r0=sm72_q6_read(w+base,k,part);
+    const auto r1=sm72_q6_read(w+base+stride_row,k,part);
+#pragma unroll
+    for(int j=0;j<Count;j++) {
+        const int slot=__ffs(matches)-1;
+        matches&=matches-1;
+        const int4 a=y[slot*64+off],b=y[slot*64+off+8];
+        const float x=warp_reduce_sum<32,true>(sm72_q6_madd(r0,a,b,0.f));
+        const float z=warp_reduce_sum<32,true>(sm72_q6_madd(r1,a,b,0.f));
+        if(threadIdx.x==0){
+            const int index=(slot/8)*out_col+(slot%8)*out_chan+row;
+            dst[index]=x;
+            dst[index+1]=z;
+        }
+    }
+}
+static __global__ void __launch_bounds__(128,4) sm72_q6_down_unique(
+        const block_q6_K *w,const int4 *y,const int *ids,float *dst,
+        int n,int stride_row,int stride_x,int id_stride,int out_chan,int out_col) {
+    const int lane=threadIdx.x,slot=blockIdx.y;
+    const int row=2*(blockIdx.x*4+threadIdx.y);
+    const int own=lane<8*n ? ids[(lane/8)*id_stride+lane%8] : -1;
+    const int id=__shfl_sync(0xffffffffu,own,slot);
+    if(id<0){
+        if(lane<2) dst[(slot/8)*out_col+(slot%8)*out_chan+row+lane]=0.f;
+        return;
+    }
+    unsigned mask=__ballot_sync(0xffffffffu,own==id);
+    if(__ffs(mask)-1!=slot)return;
+    for(;;){
+        const int count=__popc(mask);
+        if(count==1){
+            sm72_q6_down_rows<1>(w,y,dst,row,id,mask,stride_row,stride_x,out_chan,out_col);
+            return;
+        }
+        if(count==2){
+            sm72_q6_down_rows<2>(w,y,dst,row,id,mask,stride_row,stride_x,out_chan,out_col);
+            return;
+        }
+        sm72_q6_down_rows<3>(w,y,dst,row,id,mask,stride_row,stride_x,out_chan,out_col);
+        if(count==3)return;
+#pragma unroll
+        for(int j=0;j<3;j++)mask&=mask-1;
+    }
+}
+
 template <ggml_type type>
 static __global__ void sm72_gate_up(const void * __restrict__ up,
         const void * __restrict__ gate, const block_q8_1 * __restrict__ y,
@@ -2284,6 +2455,24 @@ void ggml_cuda_mul_mat_vec_q(
     const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
 
 #if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    static const int mode72=getenv("GGML_CUDA_SM72_SLOTS")?atoi(getenv("GGML_CUDA_SM72_SLOTS")):3;
+    if ((mode72&1) && src0->type==GGML_TYPE_Q5_K && ids && dst->type==GGML_TYPE_F32 &&
+            ne02==256 && ne03==1 && ne13==1 && ne3==1 && ne1==8 && ne2>=2 && ne2<=3 &&
+            ne10==ne00 && ne0==ne01 && ne12==ne2 && s11*32==ne00 &&
+            !fusion_local.shared_up && !fusion_local.x_bias && !fusion_local.gate_bias &&
+            !fusion_local.x_scale && !fusion_local.gate_scale &&
+            !((s01|s02)&1) && !(((uintptr_t)src0->data|(uintptr_t)fusion_local.gate)&3u) &&
+            ggml_cuda_info().devices[ctx.device].cc==720) {
+        if (ne00==2048 && ne01==512 && ne11==1 && fusion_local.gate &&
+                fusion_local.glu_op==GGML_GLU_OP_SWIGLU) {
+            ggml_cuda_pool_alloc<int4> packed(ctx.pool(),size_t(256)*ne12);
+            sm72_q5_prepare<<<2*ne12,128,0,stream>>>((const block_q8_1 *)src1_q8_1_d,packed.get());
+            sm72_q5_gate_sorted<<<dim3(ne01/4,8*ne12),dim3(32,4),0,stream>>>(
+                src0->data,fusion_local.gate,packed.get(),ids_d,(float *)dst_d,ne12,ids_stride,
+                s01,s02,ne00/8,s1,s2);
+            return;
+        }
+    }
     if (src0->type==GGML_TYPE_Q6_K && ids && dst->type==GGML_TYPE_F32 &&
             ne02==256 && ne03==1 && ne13==1 && ne3==1 && ne1==8 && ne2>=2 && ne2<=3 &&
             ne10==ne00 && ne0==ne01 && ne12==ne2 && s11*32==ne00 &&
@@ -2303,6 +2492,11 @@ void ggml_cuda_mul_mat_vec_q(
                     src0->data,fusion_local.gate,packed.get(),ids_d,(float *)dst_d,ne12,ids_stride,
                     s01,s02,ne00/8,s1,s2);
             } else {
+                if (mode72&2) {
+                    sm72_q6_down_unique<<<dim3(ne01/8,8*ne12),dim3(32,4),0,stream>>>(
+                        (const block_q6_K *)src0->data,packed.get(),ids_d,(float *)dst_d,ne12,s01,s02,ids_stride,s1,s2);
+                    return;
+                }
                 sm72_q6_down_pair<<<dim3(ne01/8,8,ne12),dim3(32,4),0,stream>>>(
                     (const block_q6_K *) src0->data,packed.get(),ids_d,(float *)dst_d,s01,s02,ids_stride,s1,s2);
             }
@@ -2316,7 +2510,10 @@ void ggml_cuda_mul_mat_vec_q(
             ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 && ne2 == 1 && ne3 == 1 &&
             ne11 == ne1 && ne10 == ne00 && ne01 == ne0 && s01 == ne00/32 &&
             ne1 >= 1 && ne1 <= 3 && ((uintptr_t)src0->data & 3u) == 0 &&
-            ne00==2048 && (ne0==12288 || ne0==8192 || ne0==248320 || ne0==512) &&
+            ne00==2048 && (ne0==12288 || ne0==8192 || ne0==248320 || ne0==512 ||
+                // Single-proposal view of the Qwen4 Q8_0 vocabulary head.
+                (ne1==1 && src0->view_src && src0->view_src->ne[0]==2048 &&
+                 src0->view_src->ne[1]==248320 && (ne0%256)==0)) &&
             ggml_cuda_info().devices[ggml_cuda_get_device()].cc == 720) {
         // Same 4-way accumulation as the stock K=2048 implementation.
         // Tiny K/V projections don't amortize the packing kernel.
