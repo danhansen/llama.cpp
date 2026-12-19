@@ -31,7 +31,17 @@ struct step {
 
 std::vector<step> schedule(const std::string & mode, int prompt) {
     std::vector<step> out{{prompt, prompt, "prefill"}};
-    if (mode == "rollback") {
+    if (mode == "widths" || mode == "serial") {
+        // Score the same continuation with all output rows, either in
+        // short verification batches or a token at a time.
+        for (int n=1; n<=16; ++n) {
+            if (mode == "serial") {
+                for (int j=0; j<n; ++j) out.push_back({1,1,"single"});
+            } else {
+                out.push_back({n,n,"verify"});
+            }
+        }
+    } else if (mode == "rollback") {
         // Force all acceptance lengths, wrap the history repeatedly, then
         // cross a long batch with pending updates and resume verification.
         for (int repeat = 0; repeat < 2; ++repeat) {
@@ -75,7 +85,7 @@ void record(const float * logits, int vocab, int next, const std::string & name,
 
 int main(int argc, char ** argv) try {
     require(argc == 7 || argc == 8,
-            "sequence_lab time|profile MODEL SOURCE direct|mixed|rollback PROMPT REPEATS [logits.f32]");
+            "sequence_lab time|profile MODEL SOURCE direct|mixed|rollback|widths|serial PROMPT REPEATS [logits.f32]");
     const bool trace = std::string(argv[1]) == "profile";
     require(trace || std::string(argv[1]) == "time", "time or profile");
     const std::string mode = argv[4];
@@ -108,7 +118,8 @@ int main(int argc, char ** argv) try {
     cp.n_ctx = 32768;
     cp.n_batch = cp.n_ubatch = prompt;
     cp.n_rs_seq = mode == "rollback" ? 2 : 0;
-    cp.n_outputs_max = cp.n_outputs_max_per_seq = 3;
+    const int max_outputs = mode == "widths" || mode == "serial" ? 16 : 3;
+    cp.n_outputs_max = cp.n_outputs_max_per_seq = max_outputs;
     cp.n_threads = cp.n_threads_batch = 4;
     cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
     cp.type_k = cp.type_v = GGML_TYPE_F16;
@@ -130,7 +141,7 @@ int main(int argc, char ** argv) try {
                 llama_pos p = pos+i;
                 int index = llama_batch_ext_add_token(batch,0,tokens[p]);
                 require(index >= 0 && llama_batch_ext_set_pos(batch,index,&p) &&
-                        llama_batch_ext_set_output_logits(batch,index,s.count<=3 || i==s.count-1), "batch");
+                        llama_batch_ext_set_output_logits(batch,index,s.count<=max_outputs || i==s.count-1), "batch");
             }
             if (trace && rep == 0) nvtxRangePushA(name.c_str());
             const auto start = Clock::now();
@@ -140,7 +151,7 @@ int main(int argc, char ** argv) try {
             if (trace && rep == 0) nvtxRangePop();
             require(llama_memory_seq_pos_max(mem,0) == pos+s.count-1, "position before rollback");
             if (rep >= 0) {
-                for (int i = s.count<=3 ? 0 : s.count-1; i < s.count; ++i) {
+                for (int i = s.count<=max_outputs ? 0 : s.count-1; i < s.count; ++i) {
                     record(llama_get_logits_ith(ctx,i-s.count),nv,tokens[pos+i+1],name,
                            rep,pos,s,i,us,dump);
                 }
