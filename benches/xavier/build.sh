@@ -8,7 +8,9 @@ include=${NVTX_INCLUDE:-$cuda/include}
 flags=(-O3 -std=c++17 -Iggml/include -Iinclude -I"$cuda/include" -I"$include")
 libs=(-L"$bin" -Wl,-rpath,"$bin" -L"$cuda/lib64" -lggml-cuda -lggml-base -lcudart -ldl)
 "${CXX:-g++}" -O3 -std=c++17 benches/xavier/check_tree.cpp -o "$bin/check_tree"
-"${CXX:-g++}" "${flags[@]}" -fopenmp benches/xavier/generic_loss.cpp "${libs[@]}" -lllama -lggml -o "$bin/generic_loss"
+for unit in generic_loss score_windows; do
+    "${CXX:-g++}" "${flags[@]}" -fopenmp "benches/xavier/$unit.cpp" "${libs[@]}" -lllama -lggml -o "$bin/$unit"
+done
 for unit in sequence_lab muse_history replay_tokens replay_lab dense_lab check_outliers check_cache dense_occupancy gqa_lab check_mha moe_lab pick_lab attention_replay attention_capture; do
     extra=()
     if [[ $unit == attention_capture || $unit == sequence_lab || $unit == muse_history || $unit == replay_tokens ]]; then extra=(-lllama -lggml); fi
