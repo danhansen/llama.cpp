@@ -152,6 +152,61 @@ for mib in 2 16; do
 done
 ```
 
+### Keeping Q4_K weights in verification order
+
+Use the local inference exports above and substitute these settings for the 3,072 MiB table. Start a fresh, single-device process with immutable weights. Keep the Balanced prefill correction and the 12-path tree.
+
+```bash
+export GGML_CUDA_SM72_LT8_OUTLIERS=7
+export GGML_CUDA_SM72_RESIDENT_MIB=120 GGML_CUDA_SM72_RESIDENT_VECTOR=1
+export GGML_CUDA_SM72_VERIFY_MIB=704 GGML_CUDA_SM72_VERIFY_KIND=2
+export GGML_CUDA_SM72_VERIFY_WINDOW=1
+python3 benches/xavier/muse_chat.py --model "$MODEL" --draft "$DRAFT" --batch 2048 --timings --chat
+```
+
+This changes GPU memory only. Eligible Q4_K matrices use their existing storage for lane-ordered codes, coefficients and the bytes needed to reconstruct the original blocks. The loader checks all subscales and minima. `RESIDENT_MIB` specifies scratch per eligible weight buffer, from 1 to 512 MiB. A matrix must fit in that scratch to use the layout. The target had 416 such matrices. The separate 704 MiB table held the shared output head. This leaves more system memory for other work than the larger per-buffer tables.
+
+The narrow path prepares a matrix once, outside graph capture. Vector mode 1 reuses prepared data for the last one to three rows. Mode 2 can also prepare weights at one row. The 17–128 row path and the wider two-word COL32 converter can consume the same layout. The backend restores the original bytes for incompatible operations and readback. Mutation disables reuse. Direct access to a raw CUDA weight pointer, concurrent modification, sharded weights and multiple devices are outside this test. Use backend accessors for all reads and writes. Unset `GGML_CUDA_SM72_RESIDENT_MIB`, `GGML_CUDA_SM72_RESIDENT_VECTOR`, `GGML_CUDA_SM72_VERIFY_MIB`, `GGML_CUDA_SM72_VERIFY_KIND` and `GGML_CUDA_SM72_VERIFY_WINDOW` for a fresh Balanced control.
+
+The window switch targets 16-query grouped attention with `GGML_CUDA_SM72_GQA=4`. It retains the split reduction, skips entire tiles of negative infinity in the FP16 mask, and preserves partial masks and finite biases. The tree target allocates 26,624 sliding cache cells for a 2,048-token local window. The draft and single-path configurations have a smaller allocation. Skipping masked keys matters more as this cache fills.
+
+| Workload | Prompt | Generated | Prefill (tok/s) | Balanced decode | With both optimizations | Request time before / after |
+|---|---:|---:|---:|---:|---:|---:|
+| Code | 176 | 443 | 131.26 | 24.62 | 34.76 | 19.31 / 14.07 s |
+| Code | 2,048 | 409 | 266.42 | 23.62 | 32.73 | 24.98 / 20.16 s |
+| Code | 4,096 | 434 | 260.03 | 22.62 | 31.59 | 35.06 / 29.48 s |
+| Code | 8,192 | 413 | 248.20 | 18.88 | 26.68 | 54.66 / 48.46 s |
+| Code, capped | 16,384 | 128 | 237.34 | 13.60 | 20.38 | 78.73 / 75.35 s |
+| Code, capped | 32,640 | 128 | 214.84 | 14.52 | 20.21 | 159.81 / 158.24 s |
+| Rust | 201 | 1,296 | 147.62 | 23.82 | 33.31 | 55.75 / 40.24 s |
+| Prose | 194 | 1,093 | 143.46 | 10.78 | 15.05 | 102.67 / 73.89 s |
+
+In a separate fixed-history check using the same 12-path target allocation, all 210,129,920 FP32 logits at 1,040 positions through 32,768 were bit-identical to Balanced. This tests the target at fixed inputs, independent of the draft's behavior.
+
+All timed continuations, including reasoning tokens, matched their Balanced controls token for token. Each speed run had a separate Nsight Systems replay. Capped runs can change the tree near the output limit. For example, both 128-token Rust replays matched each other and diverged from the full request after 119 tokens. Rates exclude server startup and warmup. The two capped rows are short samples. At 32K, prefill accounts for almost the entire request.
+
+For the image command above, also export `GGML_CUDA_SM72_VISION_GELU=1`. This fuses the bias, GELU_ERF and half conversion before an eligible down projection. The warm 896×896 encoder went from 4.48 to 4.15 seconds with identical projected values. The three original vision switches are still needed to reproduce the fast configuration. With the improved tree and this fusion the newspaper request took 10.70 s at 45.07 decode tok/s, and the landscape took 11.61 s at 27.09 decode tok/s. Both complete messages matched the previous tree run.
+
+To check the reversible layout and the attention optimization separately, use the same local inference exports. The graph check exercises 989 graph evaluations including repeated visits to a width after a write or readback. It covers aliases and partial updates. The attention check compares the complete outputs for 30 shapes and masks, including the 15- and 17-query fallbacks.
+
+```bash
+out=$(mktemp -d)
+unset GGML_CUDA_DISABLE_GRAPHS
+export GGML_CUDA_SM72_LT8_OUTLIERS=7 GGML_CUDA_SM72_RESIDENT_VECTOR=2
+export GGML_CUDA_SM72_VERIFY_MIB=0 GGML_CUDA_SM72_VERIFY_KIND=3
+for mib in 0 1 16; do
+    GGML_CUDA_SM72_RESIDENT_MIB=$mib build/bin/check_stream "$out/weights-$mib" --tails
+    cmp "$out/weights-0" "$out/weights-$mib"
+done
+for flag in 0 1; do
+    mkdir "$out/gqa-$flag"
+    GGML_CUDA_SM72_VERIFY_WINDOW=$flag build/bin/gqa_lab profile 1 verify "$out/gqa-$flag"
+done
+for f in "$out/gqa-0"/*.f32; do
+    cmp "$f" "$out/gqa-1/${f##*/}"
+done
+```
+
 ## Direct decode with optional compact weights
 
 For one-token generation, the following keeps the Balanced prefill corrections, disables the draft tree and uses the raw GGUF weights for every matrix. This path needs no additional persistent weight cache.
