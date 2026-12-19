@@ -1,0 +1,36 @@
+--- a/ggml/src/ggml-cuda/mm.cu
++++ b/ggml/src/ggml-cuda/mm.cu
+@@ -454,8 +454,12 @@
+
+ // returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue, cuBLASLt fp8 fold or cuBLAS alpha),
+ // so the caller can skip the separate ggml_cuda_op_mul_mat_scale pass
++// Optional offline observation after fusion decisions. No ggml evaluation callback.
++extern "C" void sm72_observe_qkv(cudaStream_t, const ggml_tensor *) __attribute__((weak));
+ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+     GGML_TENSOR_BINARY_OP_LOCALS
++    if (sm72_observe_qkv && src0->type==GGML_TYPE_Q8_0 && src0->ne[0]==2048 && src0->ne[1]==12288)
++        sm72_observe_qkv(ctx.stream(),dst);
+
+     if (ggml_cuda_op_mul_mat_use_fwht(dst) && ggml_cuda_op_fwht(ctx, src1, dst)) {
+         return false;
+--- a/ggml/src/ggml-cuda/topk-moe.cu
++++ b/ggml/src/ggml-cuda/topk-moe.cu
+@@ -437,6 +437,9 @@
+     }
+ }
+
++// The numerical replay executable exports this observer. It reads only
++// the eight selected columns per token on the stream that computed them.
++extern "C" void sm72_observe_routes(cudaStream_t, const ggml_tensor *) __attribute__((weak));
+ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
+                            const ggml_tensor *             logits,
+                            ggml_tensor *                   weights,
+@@ -490,6 +493,8 @@
+         launch_topk_moe_cuda<false>(ctx, logits_d, weights_d, ids_d, bias_d, n_rows, n_experts, n_expert_used, clamp_val,
+                              scale_val, config);
+     }
++    if (sm72_observe_routes && n_experts==256 && n_expert_used==8 && n_rows>0)
++        sm72_observe_routes(ctx.stream(),ids);
+ }
+
+ bool ggml_cuda_should_use_topk_moe(const ggml_tensor * gating_op,

@@ -11,6 +11,8 @@ libs=(-L"$bin" -Wl,-rpath,"$bin" -L"$cuda/lib64" -lggml-cuda -lggml-base -lcudar
 for unit in generic_loss score_windows score_tail; do
     "${CXX:-g++}" "${flags[@]}" -fopenmp "benches/xavier/$unit.cpp" "${libs[@]}" -lllama -lggml -o "$bin/$unit"
 done
+"${CXX:-g++}" "${flags[@]}" benches/xavier/route_live.cpp "${libs[@]}" -lllama -lggml \
+    -Wl,--export-dynamic -o "$bin/route_live"
 for unit in chain_lab route_grid route_lab sequence_lab muse_history replay_tokens replay_lab dense_lab check_outliers check_cache dense_occupancy gqa_lab check_mha moe_lab pick_lab attention_replay attention_capture; do
     extra=()
     if [[ $unit == route_grid || $unit == attention_capture || $unit == sequence_lab || $unit == muse_history || $unit == replay_tokens ]]; then extra=(-lllama -lggml); fi
