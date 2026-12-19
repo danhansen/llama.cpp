@@ -25,3 +25,7 @@ for unit in dense_tiles dense_paths dense_half; do
     "${NVCC:-$cuda/bin/nvcc}" -ccbin "${CXX:-g++}" -O3 -std=c++17 -arch=sm_72 -I"$include" \
         "benches/xavier/$unit.cu" -lcublas -lcublasLt -ldl -o "$bin/$unit"
 done
+
+"${NVCC:-$cuda/bin/nvcc}" -ccbin "${CXX:-g++}" -std=c++17 -O3 -arch=sm_72 \
+    -Iggml/include -I"$include" benches/xavier/qkv_probe.cu -lcublas -lcublasLt -ldl \
+    -L"$bin" -Xlinker -rpath -Xlinker "$bin" -lggml-base -o "$bin/qkv_probe"
