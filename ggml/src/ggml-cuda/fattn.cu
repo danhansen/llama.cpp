@@ -1178,6 +1178,54 @@ static __global__ void __launch_bounds__(128,2) flash_attn_ext_f16_locality(
 }
 #endif
 
+// F16 grouped-query attention with 128-wide heads. The ordinary tile
+// dispatch is retained for single queries, split contexts and bias modes.
+#if defined(__CUDACC__) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HIP)
+template<int Queries,int Heads>
+static void sm72_gqa_launch(ggml_backend_cuda_context & ctx,ggml_tensor * dst) {
+    constexpr auto cfg=ggml_cuda_fattn_mma_get_config_volta(128,128,Queries*Heads);
+    static_assert(cfg.nthreads==128 && cfg.nbatch_fa==64 && cfg.nbatch_K2==64 &&
+                  cfg.nbatch_V2==64 && cfg.nbatch_combine==64 && cfg.Q_in_reg);
+    // Xavier does not use the asynchronous two-stage copy or swizzled tiles.
+    constexpr size_t scratch=4*32*(64+4)*sizeof(half2);
+    static_assert(scratch>=((64*68+Queries*36)*sizeof(half2)));
+    static_assert(scratch>=(Queries*Heads*68*sizeof(half2)));
+    fattn_kernel_t kernel=flash_attn_ext_f16<128,128,Queries,Heads,false,false,false,false,GGML_TYPE_F16,GGML_TYPE_F16>;
+    launch_fattn<128,Queries,Heads,half2,half2>(ctx,dst,kernel,4,scratch,64,true,true,true,false,32,false);
+}
+
+static bool sm72_gqa128(ggml_backend_cuda_context & ctx,ggml_tensor * dst) {
+#if defined(__CUDA_ARCH_LIST__)
+    static const int tile=std::getenv("GGML_CUDA_SM72_GQA") ? std::atoi(std::getenv("GGML_CUDA_SM72_GQA")) : 0;
+    static const int limit=std::getenv("GGML_CUDA_SM72_GQA_MIN") ? std::atoi(std::getenv("GGML_CUDA_SM72_GQA_MIN")) : 4;
+    const ggml_tensor * q=dst->src[0], * k=dst->src[1], * v=dst->src[2], * mask=dst->src[3];
+    if (!tile || ggml_cuda_info().devices[ctx.device].cc!=720 || ggml_cuda_highest_compiled_arch(720)!=720 ||
+        q->ne[1]<limit || q->ne[0]!=128 || k->ne[0]!=128 || v->ne[0]!=128 ||
+        k->ne[2]!=v->ne[2] || k->ne[1]!=v->ne[1] || q->ne[2]!=16*k->ne[2] ||
+        k->ne[3]!=1 || v->ne[3]!=1 || q->ne[3]!=1 || q->type!=GGML_TYPE_F32 ||
+        k->type!=GGML_TYPE_F16 || v->type!=GGML_TYPE_F16 || !mask || mask->type!=GGML_TYPE_F16 ||
+        mask->ne[2]!=1 || mask->ne[3]!=1 || mask->ne[1]<q->ne[1] || k->ne[1]%FATTN_KQ_STRIDE ||
+        k->ne[1]!=mask->ne[0] || dst->type!=GGML_TYPE_F32 || !ggml_is_contiguous(dst) ||
+        dst->src[4] || dst->src[5] || ggml_flash_attn_ext_has_bias(dst) || ggml_get_op_params_f32(dst,1)!=0.f ||
+        ggml_get_op_params_f32(dst,2)!=0.f) return false;
+    for (const auto * t : {q,k,v,mask}) {
+        if (t->nb[0]!=ggml_type_size(t->type) || ((uintptr_t(t->data)|t->nb[1]|t->nb[2]|t->nb[3])&15)) return false;
+    }
+    switch (tile) {
+        case 1: sm72_gqa_launch<4,8>(ctx,dst); return true;
+        case 2: sm72_gqa_launch<2,16>(ctx,dst); return true;
+        case 3: sm72_gqa_launch<8,4>(ctx,dst); return true;
+        case 4: sm72_gqa_launch<4,16>(ctx,dst); return true;
+        case 5: sm72_gqa_launch<8,8>(ctx,dst); return true;
+        case 6: sm72_gqa_launch<16,4>(ctx,dst); return true;
+    }
+#else
+    GGML_UNUSED_VARS(ctx,dst);
+#endif
+    return false;
+}
+#endif
+
 // Qwen4 GQA prefill only. SM72 executes the Volta half-precision
 // instructions, but upstream selects the 7.0 implementation for V100
 // only. Keep this explicit instantiation local to this translation unit.
@@ -1238,6 +1286,9 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             // Check both the dense and row-list MMA modes before the
             // single/dual-query indexed fallback consumes this request.
             if (sm72_attention_mma(ctx,dst)) break;
+#if defined(__CUDACC__) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HIP)
+            if (sm72_gqa128(ctx,dst)) break;
+#endif
 #if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
             if (dst->src[1]->ne[0] == 192 && dst->src[0]->ne[2] == dst->src[1]->ne[2] &&
                 ggml_cuda_info().devices[ctx.device].cc == 720) {
