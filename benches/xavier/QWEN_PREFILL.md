@@ -118,3 +118,21 @@ diff -u <(tail -n +2 "$run.csv" | cut -d, -f1-10) \
 * `int8` uses ordinary row-major signed bytes. `packed` and `reverse` use the two supported operand orientations with COL32 and COL4_4R2_8C. The optional `Sw` versions request a different CUDA thread block order when cuBLASLt accepts it.
 
 At 2,048 positions the default FP16 path took 13.35 ms including conversion. Ordinary byte multiplication took 22.21 ms. The packed version with a cuBLASLt thread block swizzle took 9.58 ms end to end for this projection, including 6.66 ms in the product itself. At 512 positions the corresponding figures were 3.79, 5.92 and 2.78 ms including conversion. These are means of the per-case medians over layers 0 and 20 and the two passes. The sampled relative L2 error at width 2,048 increased from roughly 0.01% for FP16 to 1.06% for the integer paths. Treat this as a performance and error tradeoff on one projection. It does not establish model accuracy.
+
+## Testing the expert roofline
+
+The [weight reuse tool](route_roofline.py) takes the capture used by the routing summary. Choose a layout matching the actual model. For the Q4_K_XL checkpoint used here, gate and up are Q4_K in layers 0–23 and Q5_K in layers 24–38. Down uses Q5_K in layers 0–15 and Q6_K in layers 16–38. The remaining layer produces just one row and is excluded. The tool assumes the default grouped launch sizes and reports the expert weights in the three matrices only.
+
+```bash
+python3 -B benches/xavier/route_roofline.py "$experiment/capture.csv" --layout Q4_K_XL
+python3 -B benches/xavier/route_roofline.py "$experiment/capture.csv" --layout Q4_K_XL \
+    --peak 21.907138 --bandwidth 106.588775
+```
+
+The first call uses [Xavier's rated 22 INT8 TOPS and 136.5 GB/s](https://www.nvidia.com/en-gb/autonomous-machines/embedded-systems/jetson-agx-xavier/). The second uses [separate register and read tests](dense_roof.cu) on this board. The measurements in different units do not imply that those peaks can be sustained simultaneously.
+
+For eight assignments per token across 256 experts, the mean expert load is the batch size divided by 32. At 4 bits per weight, reading every expert once permits one useful operation per byte for every eight input tokens. The INT8 crossover falls at about 1,289 positions. Including the stored scales and the mix of tensor types raises the average to 5.299 bits and the rated crossover to 1,708 positions. With the separate microbenchmark rates it rises to 2,178 positions.
+
+On one 8,192-token prompt using four 2,048-token batches, the 39 full layers required 16.08 trillion useful expert operations. Reading each active expert's weights once per layer and batch would fetch 76.49 GB. Reading once per 16- or 32-column tile instead would fetch 209.29 GB. These assumptions imply 210.2 and 76.8 useful operations per weight byte. To cross 161.2 using these weights alone would require avoiding 82.5% of the **repeat bytes** between those cases. More than 100% in the CSV means even perfect reuse within a batch falls short. The tool has no measure of the cache hit rate. Activation traffic, output traffic and extra memory transactions are omitted.
+
+For a separate check on the original grouped graph, changing only GPU frequency from 1,377 to 1,032.75 MHz increased time by 21.7% at 2,048 tokens. Changing only memory frequency from 2,133 to 1,600 MHz increased it by 6.3%. Both changes are about 25%. The result includes packing and grouped products. It measures clock sensitivity, which can include instruction issue, loads and caches, conversion and dependency stalls. It cannot establish Tensor Core cycle utilization.
