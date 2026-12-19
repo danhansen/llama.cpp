@@ -1363,8 +1363,7 @@ static void sm72_resident_plan(ggml_backend_cuda_context * ctx, ggml_cgraph * gr
     const int cc = ggml_cuda_info().devices[ctx->device].cc;
     for (int i = 0; i < graph->n_nodes; ++i) {
         const auto * node = graph->nodes[i];
-        if (node->op == GGML_OP_NONE || node->op == GGML_OP_VIEW || node->op == GGML_OP_RESHAPE ||
-            node->op == GGML_OP_PERMUTE || node->op == GGML_OP_TRANSPOSE) continue;
+        if (ggml_cuda_is_view_or_noop(node)) continue;
         for (int j = -1; j < GGML_MAX_SRC; ++j) {
             const auto * w = j < 0 ? node : node->src[j];
             if (!w) continue;
@@ -1402,7 +1401,10 @@ static void sm72_resident_plan(ggml_backend_cuda_context * ctx, ggml_cgraph * gr
             if (it == b->sm72_resident.entries.end()) {
                 // Wide prefill reuses a packed table but never forces its
                 // construction for a prefill-only session.
-                if (node->ne[1] <= 16 && !b->sm72_resident.rejected.count(w->data)) request.weights.push_back(w);
+                static const int vector = getenv("GGML_CUDA_SM72_RESIDENT_VECTOR") ?
+                        atoi(getenv("GGML_CUDA_SM72_RESIDENT_VECTOR")) : 0;
+                if (node->ne[1] <= 16 && (node->ne[1]>1 || vector==2) &&
+                    !b->sm72_resident.rejected.count(w->data)) request.weights.push_back(w);
             } else if (it->second.blocks != w->ne[0]/256 || it->second.m != w->ne[1]) {
                 request.raw = true;
             }

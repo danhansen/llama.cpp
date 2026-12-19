@@ -2599,6 +2599,92 @@ static __device__ __forceinline__ float sm72_compact_dot(
     return __fmaf_rn(gain.x, sd, -__fmul_rn(gain.y, sm));
 }
 
+bool sm72_resident_packed(const ggml_tensor * w);
+void sm72_resident_export(const ggml_tensor * w, void * dst, cudaStream_t stream);
+
+// Decode a single token without converting an entire resident buffer back
+// to Q4_K for the last target call. Each warp owns one of four 64-code
+// groups. The low/high row pair shares the same 16-byte transaction.
+static __device__ __forceinline__ float2 sm72_resident_dot(
+        const uint4 * table, int blocks, int m, int b, const sm72_vector_q8 & a) {
+    const int p=threadIdx.x%4, r=threadIdx.x/4;
+    const int off=(blockIdx.x*blocks+b)*136+threadIdx.y*32+r*4+p/2;
+    const uint4 lo=table[off], hi=table[off+2];
+    const auto * heads=reinterpret_cast<const uint2 *>(table+(m/16)*blocks*136);
+    uint2 l=heads[(blockIdx.x*16+r  )*blocks+b];
+    uint2 h=heads[(blockIdx.x*16+r+8)*blocks+b];
+    l.y&=63u;
+    h.y&=63u;
+    sm72_compact_record u{l,int(p&1 ? lo.y : lo.x),int(p&1 ? hi.y : hi.x)};
+    sm72_compact_record v{h,int(p&1 ? lo.w : lo.z),int(p&1 ? hi.w : hi.z)};
+    return make_float2(sm72_compact_dot(u,a.v,a.d,a.sum),sm72_compact_dot(v,a.v,a.d,a.sum));
+}
+
+template<bool Pair>
+static __global__ void __launch_bounds__(128) sm72_resident_q4(
+        const uint4 * __restrict__ up, const uint4 * __restrict__ gate,
+        const block_q8_1 * __restrict__ act, float * __restrict__ dst, int blocks, int m) {
+    const int g=threadIdx.y, lane=threadIdx.x, p=lane%4, r=lane/4;
+    constexpr int Count=Pair ? 2 : 1;
+    float2 sum[Count][4]={};
+    // Preserve the original reduction order over four interleaved blocks.
+#pragma unroll 1
+    for (int j=0; j<blocks; j+=4) {
+#pragma unroll
+        for (int i=0; i<4; ++i) {
+            if (j+i>=blocks) break;
+            const auto a=sm72_vector_input(act,j+i,g*4+p);
+#pragma unroll
+            for (int w=0;w<Count;++w) {
+                const auto v=sm72_resident_dot(w ? gate : up,blocks,m,j+i,a);
+                sum[w][i].x+=v.x;
+                sum[w][i].y+=v.y;
+            }
+        }
+    }
+    __shared__ float partial[Count][2][4][32];
+#pragma unroll
+    for (int w=0;w<Count;++w) {
+        const auto * s=sum[w];
+        partial[w][0][g][lane]=(s[0].x+s[2].x)+(s[1].x+s[3].x);
+        partial[w][1][g][lane]=(s[0].y+s[2].y)+(s[1].y+s[3].y);
+    }
+    __syncthreads();
+    if (g>=2) return;
+    float value[Count];
+#pragma unroll
+    for (int w=0;w<Count;++w) {
+        const auto & v=partial[w][g];
+        value[w]=warp_reduce_sum<4,true>((v[0][lane]+v[2][lane])+(v[1][lane]+v[3][lane]));
+    }
+    if (p==0) {
+        if constexpr (Pair) dst[blockIdx.x*16+g*8+r]=value[0]*ggml_cuda_op_silu_single(value[1]);
+        else dst[blockIdx.x*16+g*8+r]=value[0];
+    }
+}
+
+static bool sm72_resident_vector(ggml_backend_cuda_context & ctx, const ggml_tensor * w,
+        const ggml_tensor * x, ggml_tensor * y, const ggml_cuda_mm_fusion_args_host * f,
+        const void * q, bool packed_up, bool packed_gate) {
+    if (!packed_up || !ggml_is_vector(x) || !ggml_is_vector(y) ||
+            !ggml_is_contiguous(x) || !ggml_is_contiguous(y)) return false;
+    const auto * a=static_cast<const block_q8_1 *>(q);
+    const auto * data=static_cast<const uint4 *>(w->data);
+    auto * dst=static_cast<float *>(y->data);
+    const int m=int(w->ne[1]), blocks=int(w->ne[0]/256);
+    if (f) {
+        static const bool glu=getenv("GGML_CUDA_SM72_GLU4") && atoi(getenv("GGML_CUDA_SM72_GLU4"));
+        if (!glu || !packed_gate || f->glu_op!=GGML_GLU_OP_SWIGLU || f->x_bias || f->gate_bias ||
+                f->x_scale || f->gate_scale || f->shared_up || f->shared_gate || f->shared_dst) return false;
+        sm72_resident_q4<true><<<m/16,dim3(32,4),0,ctx.stream()>>>(
+                data,static_cast<const uint4 *>(f->gate->data),a,dst,blocks,m);
+    } else {
+        sm72_resident_q4<false><<<m/16,dim3(32,4),0,ctx.stream()>>>(data,nullptr,a,dst,blocks,m);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
 template<bool Pair>
 static __global__ void __launch_bounds__(128) sm72_compact_q4(
         const unsigned char * __restrict__ data, const block_q8_1 * __restrict__ x,
@@ -2840,6 +2926,36 @@ void ggml_cuda_mul_mat_vec_q(
     const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
 
 #if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#if CUDART_VERSION >= 11080
+    if (!ids && src0->type == GGML_TYPE_Q4_K && ne11 == 1) {
+        const bool up = sm72_resident_packed(src0);
+        const bool gate = fusion && fusion->gate && sm72_resident_packed(fusion->gate);
+        if (up || gate) {
+            if (sm72_resident_vector(ctx, src0, src1, dst, fusion, src1_q8_1_d, up, gate)) return;
+            // Mixed or unsupported fusions use the original MMVQ. Keep
+            // both temporary layouts local to this stream and invocation.
+            ggml_cuda_pool_alloc<unsigned char> up_data(ctx.pool()), gate_data(ctx.pool());
+            ggml_tensor u{}, g{};
+            ggml_cuda_mm_fusion_args_host local{};
+            if (up) {
+                u=*src0;
+                u.data=up_data.alloc(ggml_nbytes(src0));
+                u.view_src=const_cast<ggml_tensor *>(src0);
+                sm72_resident_export(src0,u.data,stream);
+            }
+            if (gate) {
+                local=*fusion;
+                g=*fusion->gate;
+                g.data=gate_data.alloc(ggml_nbytes(fusion->gate));
+                g.view_src=const_cast<ggml_tensor *>(fusion->gate);
+                sm72_resident_export(fusion->gate,g.data,stream);
+                local.gate=&g;
+            }
+            ggml_cuda_mul_mat_vec_q(ctx,up ? &u : src0,src1,nullptr,dst,gate ? &local : fusion);
+            return;
+        }
+    }
+#endif
     if (!ids && sm72_try_glu_q4(ctx, src0, src1, dst, fusion, src1_q8_1_d)) return;
     if (!ids && sm72_try_stream(ctx, src0, src1, dst, fusion, src1_q8_1_d)) return;
     static const int mode72=getenv("GGML_CUDA_SM72_SLOTS")?atoi(getenv("GGML_CUDA_SM72_SLOTS")):3;
