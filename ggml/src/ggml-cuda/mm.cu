@@ -608,86 +608,106 @@ static __device__ __forceinline__ uint4 sm72_dense_words(const unsigned * a, con
 }
 #endif
 
-template<int Group>
-static __global__ void __launch_bounds__(128,5) sm72_dense_imma(
+// Reuse a block of Q4_K weights across several adjacent WMMA tiles.
+// The scale and correction arithmetic is identical to the one-tile path.
+template<int Group, int Tiles, int Resident>
+static __global__ void __launch_bounds__(128,Resident) sm72_dense_imma(
         const block_q4_K * __restrict__ w, const sm72_dense_inputs * __restrict__ x,
         float * __restrict__ y, int blocks, int m, int n) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 720
     const int lane = threadIdx.x, g = lane/4, p = lane%4;
-    const int row = (blockIdx.x*4+threadIdx.y)*16, col = blockIdx.y*16;
+    const int row = (blockIdx.x*4+threadIdx.y)*16, base = blockIdx.y*Tiles;
     if (row>=m) return;
     const block_q4_K * left = w+(row+g)*blocks;
-    x += blockIdx.y*blocks;
-    float result[8] = {};
+    x += base*blocks;
+    float result[Tiles][8] = {};
     for (int j=0; j<blocks; ++j) {
         const auto & u = left[j], & v = left[8*blocks+j];
         const auto a = reinterpret_cast<const unsigned *>(u.qs)+2*p;
         const auto b = reinterpret_cast<const unsigned *>(v.qs)+2*p;
         const uint4 lh = *reinterpret_cast<const uint4 *>(&u);
         const uint4 rh = *reinterpret_cast<const uint4 *>(&v);
-        const auto & t = x[j];
         if (__all_sync(0xffffffffu,sm72_dense_shared(lh) && sm72_dense_shared(rh))) {
-            // The symmetric activation scale can vary per 32 values even
-            // when the affine transform of the weights covers 256 values.
-            float partial[8] = {};
-            sm72_dense_acc acc;
-            nvcuda::wmma::fill_fragment(acc,0);
+            // With one activation gain per 256 values, keep the dot
+            // products in integer registers until the block is complete.
+            float partial[Tiles][8] = {};
+            sm72_dense_acc acc[Tiles];
+#pragma unroll
+            for (int t=0; t<Tiles; ++t) {
+                nvcuda::wmma::fill_fragment(acc[t],0);
+            }
 #pragma unroll
             for (int pair=0; pair<4; ++pair) {
                 const uint4 raw = sm72_dense_words(a,b,pair);
 #pragma unroll
                 for (int hi=0; hi<2; ++hi) {
                     const int d = 2*pair+hi;
-                    const uint4 codes = t.x[d][lane];
-                    if constexpr (Group==32) nvcuda::wmma::fill_fragment(acc,0);
-                    if (hi) sm72_dense_32<4>(acc,raw,codes);
-                    else    sm72_dense_32<0>(acc,raw,codes);
-                    if constexpr (Group==32) {
-                        const float4 dx = t.scale[d][p];
 #pragma unroll
-                        for (int i=0; i<8; ++i) {
-                            partial[i] += float(acc.x[i])*sm72_dense_lane(dx,2*(i/4)+i%2);
+                    for (int t=0; t<Tiles; ++t) {
+                        const auto & inp=x[t*blocks+j];
+                        const uint4 codes=inp.x[d][lane];
+                        if constexpr (Group==32) nvcuda::wmma::fill_fragment(acc[t],0);
+                        if (hi) sm72_dense_32<4>(acc[t],raw,codes);
+                        else    sm72_dense_32<0>(acc[t],raw,codes);
+                        if constexpr (Group==32) {
+                            const float4 dx=inp.scale[d][p];
+#pragma unroll
+                            for (int i=0; i<8; ++i) {
+                                partial[t][i] += float(acc[t].x[i])*sm72_dense_lane(dx,2*(i/4)+i%2);
+                            }
                         }
                     }
                 }
             }
             const float2 d0 = sm72_dense_dm(lh,0), d1 = sm72_dense_dm(rh,0);
-            const float4 total = t.sum_block[p];
 #pragma unroll
-            for (int i=0; i<8; ++i) {
-                const float2 dm = (i&2) ? d1 : d0;
-                const int token = 2*(i/4)+i%2;
-                if constexpr (Group==256) {
-                    partial[i]=float(acc.x[i])*sm72_dense_lane(t.scale[0][p],token);
-                }
-                result[i] += dm.x*partial[i] - dm.y*sm72_dense_lane(total,token);
-            }
-        } else {
-            // Standard Q4_K permits different scale/min pairs in every
-            // subblock. This branch also covers mixtures within one tile.
-#pragma unroll 1
-            for (int d=0; d<8; ++d) {
-                const float2 d0 = sm72_dense_dm(lh,d), d1 = sm72_dense_dm(rh,d);
-                const float4 dx=t.scale[d][p], sum=t.sum[d][p];
-                const uint4 raw=sm72_dense_words(a,b,d/2), codes=t.x[d][lane];
-                sm72_dense_acc acc;
-                nvcuda::wmma::fill_fragment(acc,0);
-                if (d&1) sm72_dense_32<4>(acc,raw,codes);
-                else     sm72_dense_32<0>(acc,raw,codes);
+            for (int t=0; t<Tiles; ++t) {
+                const float4 total = x[t*blocks+j].sum_block[p];
 #pragma unroll
                 for (int i=0; i<8; ++i) {
                     const float2 dm = (i&2) ? d1 : d0;
                     const int token = 2*(i/4)+i%2;
-                    result[i] += dm.x*float(acc.x[i])*sm72_dense_lane(dx,token) -
-                                 dm.y*sm72_dense_lane(sum,token);
+                    if constexpr (Group==256) {
+                        const float4 dx=x[t*blocks+j].scale[0][p];
+                        partial[t][i] = float(acc[t].x[i])*sm72_dense_lane(dx,token);
+                    }
+                    result[t][i] += dm.x*partial[t][i] - dm.y*sm72_dense_lane(total,token);
+                }
+            }
+        } else {
+            // Standard Q4_K can have distinct scale and minimum pairs in
+            // every subblock. Also handle mixed tiles without requantizing.
+#pragma unroll 1
+            for (int d=0; d<8; ++d) {
+                const float2 d0 = sm72_dense_dm(lh,d), d1 = sm72_dense_dm(rh,d);
+                const uint4 raw=sm72_dense_words(a,b,d/2);
+#pragma unroll
+                for (int t=0; t<Tiles; ++t) {
+                    const auto & inp=x[t*blocks+j];
+                    const float4 dx=inp.scale[d][p], sum=inp.sum[d][p];
+                    const uint4 codes=inp.x[d][lane];
+                    sm72_dense_acc acc;
+                    nvcuda::wmma::fill_fragment(acc,0);
+                    if (d&1) sm72_dense_32<4>(acc,raw,codes);
+                    else     sm72_dense_32<0>(acc,raw,codes);
+#pragma unroll
+                    for (int i=0; i<8; ++i) {
+                        const float2 dm = (i&2) ? d1 : d0;
+                        const int token = 2*(i/4)+i%2;
+                        result[t][i] += dm.x*float(acc.x[i])*sm72_dense_lane(dx,token) -
+                                         dm.y*sm72_dense_lane(sum,token);
+                    }
                 }
             }
         }
     }
 #pragma unroll
-    for (int i=0; i<8; ++i) {
-        const int t = col + 2*p + 8*(i/4)+i%2;
-        if (t<n) y[t*m+row+g+8*((i/2)%2)] = result[i];
+    for (int t=0; t<Tiles; ++t) {
+#pragma unroll
+        for (int i=0; i<8; ++i) {
+            const int col = (base+t)*16 + 2*p + 8*(i/4)+i%2;
+            if (col<n) y[col*m+row+g+8*((i/2)%2)] = result[t][i];
+        }
     }
 #endif
 }
@@ -846,16 +866,36 @@ static bool sm72_try_dense_imma(ggml_backend_cuda_context & ctx, const ggml_tens
 
     const int nb = int(w->ne[0]/256), m = int(w->ne[1]), n = int(x->ne[1]), tiles = (n+15)/16;
     auto stream = ctx.stream();
-    ggml_cuda_pool_alloc<sm72_dense_inputs> tmp(ctx.pool(),tiles*nb);
+    // Allow prefill to use a coarser activation scale independently of
+    // the 1-16 row path used for decode and speculative verification.
+    static const int wide = getenv("GGML_CUDA_SM72_DA8_WIDE") ? atoi(getenv("GGML_CUDA_SM72_DA8_WIDE")) : 0;
     auto run = [&](auto mode) {
         constexpr int G = decltype(mode)::value;
-        sm72_dense_pack<G><<<dim3(nb,tiles*4),dim3(32,4),0,stream>>>(
-            static_cast<const float4 *>(x->data),tmp.get(),nb,n);
-        sm72_dense_imma<G><<<dim3((m+63)/64,tiles),dim3(32,4),0,stream>>>(
-            static_cast<const block_q4_K *>(w->data),tmp.get(),static_cast<float *>(y->data),nb,m,n);
+        auto launch = [&](auto count, auto occupancy) {
+            constexpr int T = decltype(count)::value;
+            constexpr int R = decltype(occupancy)::value;
+            const int groups = (tiles+T-1)/T;
+            ggml_cuda_pool_alloc<sm72_dense_inputs> tmp(ctx.pool(),groups*T*nb);
+            // The packer zeroes missing columns in the final group.
+            sm72_dense_pack<G><<<dim3(nb,groups*T*4),dim3(32,4),0,stream>>>(
+                static_cast<const float4 *>(x->data),tmp.get(),nb,n);
+            sm72_dense_imma<G,T,R><<<dim3((m+63)/64,groups),dim3(32,4),0,stream>>>(
+                static_cast<const block_q4_K *>(w->data),tmp.get(),static_cast<float *>(y->data),nb,m,n);
+        };
+        using two   = std::integral_constant<int,2>;
+        using three = std::integral_constant<int,3>;
+        using four  = std::integral_constant<int,4>;
+        // Preserve enough independent blocks for narrow K/V matrices.
+        if (m >= 1024 && tiles >= 2 && tiles <= 8) {
+            if (tiles == 2)               return launch(two{}, four{});
+            if (tiles == 4 || tiles >= 7) return launch(four{}, three{});
+            return launch(three{}, three{});
+        }
+        launch(std::integral_constant<int,1>{}, std::integral_constant<int,5>{});
     };
-    if (group==32) run(std::integral_constant<int,32>{});
-    else run(std::integral_constant<int,256>{});
+    const int scale = n > 16 && (wide == 32 || wide == 256) ? wide : group;
+    if (scale == 32) run(std::integral_constant<int,32>{});
+    else             run(std::integral_constant<int,256>{});
     CUDA_CHECK(cudaGetLastError());
     return true;
 }
