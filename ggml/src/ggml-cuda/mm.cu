@@ -527,10 +527,13 @@ static __global__ void sm72_dense_pack(
     }
     const unsigned low = sm72_dense_codes(a,l ? __fdiv_rn(127.f,l) : 0.f);
     const unsigned high = sm72_dense_codes(b,h ? __fdiv_rn(127.f,h) : 0.f);
-    const unsigned low1 = __shfl_xor_sync(0xffffffffu,low,4);
-    const unsigned high1 = __shfl_xor_sync(0xffffffffu,high,4);
-    const int g = lane/8, idx = (col%8)*4 + lane%4;
-    if ((lane & 4) == 0) {
+    // Pair adjacent four-byte words inside each 32-value group. The
+    // identical reordering on both sides leaves the integer dot product
+    // unchanged and lets each lane read two weight words at a time.
+    const unsigned low1 = __shfl_xor_sync(0xffffffffu,low,1);
+    const unsigned high1 = __shfl_xor_sync(0xffffffffu,high,1);
+    const int g = lane/8, idx = (col%8)*4 + lane%8/2;
+    if ((lane & 1) == 0) {
         reinterpret_cast<uint2 *>(&out.x[g][idx])[col/8] = make_uint2(low,low1);
         reinterpret_cast<uint2 *>(&out.x[g+4][idx])[col/8] = make_uint2(high,high1);
     }
@@ -598,7 +601,9 @@ static __device__ __forceinline__ void sm72_dense_32(sm72_dense_acc & acc, uint4
 }
 
 static __device__ __forceinline__ uint4 sm72_dense_words(const unsigned * a, const unsigned * b, int pair) {
-    return make_uint4(a[pair*8],a[pair*8+4],b[pair*8],b[pair*8+4]);
+    const uint2 first  = *reinterpret_cast<const uint2 *>(a + pair*8);
+    const uint2 second = *reinterpret_cast<const uint2 *>(b + pair*8);
+    return make_uint4(first.x,first.y,second.x,second.y);
 }
 #endif
 
@@ -615,8 +620,8 @@ static __global__ void __launch_bounds__(128,5) sm72_dense_imma(
     float result[8] = {};
     for (int j=0; j<blocks; ++j) {
         const auto & u = left[j], & v = left[8*blocks+j];
-        const auto a = reinterpret_cast<const unsigned *>(u.qs)+p;
-        const auto b = reinterpret_cast<const unsigned *>(v.qs)+p;
+        const auto a = reinterpret_cast<const unsigned *>(u.qs)+2*p;
+        const auto b = reinterpret_cast<const unsigned *>(v.qs)+2*p;
         const uint4 lh = *reinterpret_cast<const uint4 *>(&u);
         const uint4 rh = *reinterpret_cast<const uint4 *>(&v);
         const auto & t = x[j];
