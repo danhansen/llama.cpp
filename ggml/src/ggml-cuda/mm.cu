@@ -386,6 +386,24 @@ static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
             compute_type = GGML_TYPE_F32;
         }
     }
+#if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    // A BF16 accumulation request protects the result from FP16 overflow.
+    // On SM72 cuBLAS would expand both operands to FP32. For models known
+    // to have half-representable operands, allow a tensor-core multiply
+    // with full FP32 accumulation and a direct FP32 destination instead.
+    static const int vision_half = getenv("GGML_CUDA_SM72_VISION_HALF") ? atoi(getenv("GGML_CUDA_SM72_VISION_HALF")) : 0;
+    if ((vision_half == 1 || vision_half == 2) && cc == 720 && prec == GGML_PREC_BF16 && !getenv("GGML_CUDA_CUBLAS_COMPUTE_TYPE") &&
+            (src0->type == GGML_TYPE_Q4_1 || src0->type == GGML_TYPE_Q8_0 ||
+             (src0->type == GGML_TYPE_BF16 && vision_half == 1)) &&
+            src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+            ggml_is_matrix(src0) && ggml_is_matrix(src1) && ggml_is_matrix(dst) &&
+            ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst) &&
+            src0->ne[0]%32 == 0 && src0->ne[1]%32 == 0 &&
+            src0->ne[0] <= 16384 && src0->ne[1] <= 16384 && src1->ne[1] <= 16384 &&
+            !ggml_get_src_scale(dst, 0) && !ggml_get_src_scale(dst, 1)) {
+        return ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_F16>(ctx, src0, src1, dst);
+    }
+#endif
     // F16 is the only compute type that can not satisfy a request for BF16
     if (prec == GGML_PREC_BF16 && compute_type == GGML_TYPE_F16) {
         compute_type = fast_bf16_hardware_available(cc) ? GGML_TYPE_BF16 : GGML_TYPE_F32;
