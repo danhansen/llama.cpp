@@ -460,6 +460,250 @@ static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
     }
 }
 
+#if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#include <mma.h>
+
+// Sixteen columns in SM72 WMMA order. For each 32-wide K group a lane
+// receives the 4 bytes for the lower and upper token, twice, in one LDG.128.
+// Only activations are staged. The weights remain in GGUF Q4_K order.
+struct sm72_dense_inputs {
+    uint4 x[8][32];
+    float4 scale[8][4];
+    float4 sum[8][4];
+    float4 sum_block[4];
+};
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 720
+static __device__ __forceinline__ unsigned sm72_dense_codes(float4 v, float inv) {
+    const int x = __float2int_rn(v.x*inv), y = __float2int_rn(v.y*inv);
+    const int z = __float2int_rn(v.z*inv), w = __float2int_rn(v.w*inv);
+    unsigned r;
+    asm("cvt.pack.sat.s8.s32.b32 %0, %1, %2, 0;" : "=r"(r) : "r"(w), "r"(z));
+    asm("cvt.pack.sat.s8.s32.b32 %0, %1, %2, %0;" : "+r"(r) : "r"(y), "r"(x));
+    return r;
+}
+
+static __device__ __forceinline__ float sm72_dense_amax(float4 f) {
+    return fmaxf(fmaxf(fabsf(f.x),fabsf(f.y)),fmaxf(fabsf(f.z),fabsf(f.w)));
+}
+#endif
+
+template<int Group>
+static __global__ void sm72_dense_pack(
+        const float4 * __restrict__ x, sm72_dense_inputs * __restrict__ tmp, int blocks, int n) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 720
+    const int lane = threadIdx.x, t = blockIdx.y*4 + threadIdx.y;
+    const int col = t%16;
+    const int kb = blockIdx.x;
+    auto & out = tmp[(t/16)*blocks+kb];
+    const int base = (t*blocks+kb)*64+lane;
+    const float4 zero = make_float4(0.f,0.f,0.f,0.f);
+    const float4 a = t < n ? x[base] : zero;
+    const float4 b = t < n ? x[base+32] : zero;
+    float l = sm72_dense_amax(a), h = sm72_dense_amax(b);
+    if constexpr (Group == 256) {
+        l = fmaxf(l,h);
+#pragma unroll
+        for (int i=16; i>0; i>>=1) l = fmaxf(l,__shfl_xor_sync(0xffffffffu,l,i));
+        h = l;
+    } else {
+#pragma unroll
+        for (int i=4; i>0; i>>=1) {
+            l = fmaxf(l,__shfl_xor_sync(0xffffffffu,l,i));
+            h = fmaxf(h,__shfl_xor_sync(0xffffffffu,h,i));
+        }
+    }
+    const unsigned low = sm72_dense_codes(a,l ? __fdiv_rn(127.f,l) : 0.f);
+    const unsigned high = sm72_dense_codes(b,h ? __fdiv_rn(127.f,h) : 0.f);
+    const unsigned low1 = __shfl_xor_sync(0xffffffffu,low,4);
+    const unsigned high1 = __shfl_xor_sync(0xffffffffu,high,4);
+    const int g = lane/8, idx = (col%8)*4 + lane%4;
+    if ((lane & 4) == 0) {
+        reinterpret_cast<uint2 *>(&out.x[g][idx])[col/8] = make_uint2(low,low1);
+        reinterpret_cast<uint2 *>(&out.x[g+4][idx])[col/8] = make_uint2(high,high1);
+    }
+    int sl = __dp4a(int(low),0x01010101,0), sh = __dp4a(int(high),0x01010101,0);
+#pragma unroll
+    for (int i=4; i>0; i>>=1) {
+        sl += __shfl_xor_sync(0xffffffffu,sl,i);
+        sh += __shfl_xor_sync(0xffffffffu,sh,i);
+    }
+    const int z = (col%8)/2*4+col%2+(col/8)*2;
+    const float dl = l*(1.f/127.f), dh = h*(1.f/127.f);
+    if (lane%8 == 0) {
+        reinterpret_cast<float *>(out.scale[g])[z] = dl;
+        reinterpret_cast<float *>(out.scale[g+4])[z] = dh;
+        reinterpret_cast<float *>(out.sum[g])[z] = dl*sl;
+        reinterpret_cast<float *>(out.sum[g+4])[z] = dh*sh;
+    }
+    float s = dl*sl + dh*sh;
+    s += __shfl_xor_sync(0xffffffffu,s,8);
+    s += __shfl_xor_sync(0xffffffffu,s,16);
+    if (lane == 0) reinterpret_cast<float *>(out.sum_block)[z] = s;
+#endif
+}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 720
+using sm72_dense_acc = nvcuda::wmma::fragment<nvcuda::wmma::accumulator,16,16,16,int>;
+
+static __device__ __forceinline__ void sm72_dense_mma(
+        sm72_dense_acc & c, unsigned w0, unsigned w1, unsigned x0, unsigned x1) {
+    using namespace nvcuda::wmma;
+    fragment<matrix_a,16,16,16,signed char,row_major> a;
+    fragment<matrix_b,16,16,16,signed char,col_major> b;
+    static_assert(a.num_elements==8 && b.num_elements==8 && sm72_dense_acc::num_elements==8);
+    memcpy(a.x,&w0,4); memcpy(a.x+4,&w1,4);
+    memcpy(b.x,&x0,4); memcpy(b.x+4,&x1,4);
+    mma_sync(c,a,b,c);
+}
+
+static __device__ __forceinline__ float sm72_dense_lane(float4 f, int j) {
+    return j==0 ? f.x : j==1 ? f.y : j==2 ? f.z : f.w;
+}
+
+// Detect a single weight scale and shared minimum from the actual block
+// bytes, never from the model name or a matrix dimension.
+static __device__ __forceinline__ bool sm72_dense_shared(uint4 h) {
+    const unsigned m = h.z & 63u;
+    return h.y == 0x01010101u && h.z == (m | ((m>>4)<<6))*0x01010101u &&
+           h.w == (1u | ((m&15u)<<4))*0x01010101u;
+}
+
+static __device__ __forceinline__ float2 sm72_dense_dm(uint4 h, int g) {
+    const int sh = 8*(g%4);
+    const unsigned a=h.y>>sh, b=h.z>>sh, c=h.w>>sh;
+    const int d = g<4 ? (a&63) : ((c&15)|((a>>2)&48));
+    const int m = g<4 ? (b&63) : (((c>>4)&15)|((b>>2)&48));
+    const float2 dm = __half22float2(*reinterpret_cast<const half2 *>(&h.x));
+    return make_float2(d*dm.x,m*dm.y);
+}
+
+template<int Shift>
+static __device__ __forceinline__ void sm72_dense_32(sm72_dense_acc & acc, uint4 w, uint4 x) {
+    constexpr unsigned mask = 0x0f0f0f0fu;
+    sm72_dense_mma(acc,(w.x>>Shift)&mask,(w.z>>Shift)&mask,x.x,x.z);
+    sm72_dense_mma(acc,(w.y>>Shift)&mask,(w.w>>Shift)&mask,x.y,x.w);
+}
+
+static __device__ __forceinline__ uint4 sm72_dense_words(const unsigned * a, const unsigned * b, int pair) {
+    return make_uint4(a[pair*8],a[pair*8+4],b[pair*8],b[pair*8+4]);
+}
+#endif
+
+template<int Group>
+static __global__ void __launch_bounds__(128,3) sm72_dense_imma(
+        const block_q4_K * __restrict__ w, const sm72_dense_inputs * __restrict__ x,
+        float * __restrict__ y, int blocks, int m, int n) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 720
+    const int lane = threadIdx.x, g = lane/4, p = lane%4;
+    const int row = (blockIdx.x*4+threadIdx.y)*16, col = blockIdx.y*16;
+    if (row>=m) return;
+    const block_q4_K * left = w+(row+g)*blocks;
+    x += blockIdx.y*blocks;
+    float result[8] = {};
+    for (int j=0; j<blocks; ++j) {
+        const auto & u = left[j], & v = left[8*blocks+j];
+        const auto a = reinterpret_cast<const unsigned *>(u.qs)+p;
+        const auto b = reinterpret_cast<const unsigned *>(v.qs)+p;
+        const uint4 lh = *reinterpret_cast<const uint4 *>(&u);
+        const uint4 rh = *reinterpret_cast<const uint4 *>(&v);
+        const auto & t = x[j];
+        if (__all_sync(0xffffffffu,sm72_dense_shared(lh) && sm72_dense_shared(rh))) {
+            // The symmetric activation scale can vary per 32 values even
+            // when the affine transform of the weights covers 256 values.
+            float partial[8] = {};
+            sm72_dense_acc acc;
+            nvcuda::wmma::fill_fragment(acc,0);
+#pragma unroll
+            for (int pair=0; pair<4; ++pair) {
+                const uint4 raw = sm72_dense_words(a,b,pair);
+#pragma unroll
+                for (int hi=0; hi<2; ++hi) {
+                    const int d = 2*pair+hi;
+                    const uint4 codes = t.x[d][lane];
+                    if constexpr (Group==32) nvcuda::wmma::fill_fragment(acc,0);
+                    if (hi) sm72_dense_32<4>(acc,raw,codes);
+                    else    sm72_dense_32<0>(acc,raw,codes);
+                    if constexpr (Group==32) {
+                        const float4 dx = t.scale[d][p];
+#pragma unroll
+                        for (int i=0; i<8; ++i) {
+                            partial[i] += float(acc.x[i])*sm72_dense_lane(dx,2*(i/4)+i%2);
+                        }
+                    }
+                }
+            }
+            const float2 d0 = sm72_dense_dm(lh,0), d1 = sm72_dense_dm(rh,0);
+            const float4 total = t.sum_block[p];
+#pragma unroll
+            for (int i=0; i<8; ++i) {
+                const float2 dm = (i&2) ? d1 : d0;
+                const int token = 2*(i/4)+i%2;
+                if constexpr (Group==256) {
+                    partial[i]=float(acc.x[i])*sm72_dense_lane(t.scale[0][p],token);
+                }
+                result[i] += dm.x*partial[i] - dm.y*sm72_dense_lane(total,token);
+            }
+        } else {
+            // Standard Q4_K permits different scale/min pairs in every
+            // subblock. This branch also covers mixtures within one tile.
+#pragma unroll 1
+            for (int d=0; d<8; ++d) {
+                const float2 d0 = sm72_dense_dm(lh,d), d1 = sm72_dense_dm(rh,d);
+                const float4 dx=t.scale[d][p], sum=t.sum[d][p];
+                const uint4 raw=sm72_dense_words(a,b,d/2), codes=t.x[d][lane];
+                sm72_dense_acc acc;
+                nvcuda::wmma::fill_fragment(acc,0);
+                if (d&1) sm72_dense_32<4>(acc,raw,codes);
+                else     sm72_dense_32<0>(acc,raw,codes);
+#pragma unroll
+                for (int i=0; i<8; ++i) {
+                    const float2 dm = (i&2) ? d1 : d0;
+                    const int token = 2*(i/4)+i%2;
+                    result[i] += dm.x*float(acc.x[i])*sm72_dense_lane(dx,token) -
+                                 dm.y*sm72_dense_lane(sum,token);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int i=0; i<8; ++i) {
+        const int t = col + 2*p + 8*(i/4)+i%2;
+        if (t<n) y[t*m+row+g+8*((i/2)%2)] = result[i];
+    }
+#endif
+}
+
+static bool sm72_try_dense_imma(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * x,
+                                ggml_tensor * y, int cc) {
+    static const int group = getenv("GGML_CUDA_SM72_DA8") ? atoi(getenv("GGML_CUDA_SM72_DA8")) : 0;
+    static const int lo = getenv("GGML_CUDA_SM72_DA8_MIN") ? atoi(getenv("GGML_CUDA_SM72_DA8_MIN")) : 4;
+    static const int hi = getenv("GGML_CUDA_SM72_DA8_MAX") ? atoi(getenv("GGML_CUDA_SM72_DA8_MAX")) : 16;
+    if ((group!=32 && group!=256) || cc!=720 || w->type!=GGML_TYPE_Q4_K ||
+        x->type!=GGML_TYPE_F32 || y->type!=GGML_TYPE_F32 ||
+        !ggml_is_matrix(w) || !ggml_is_matrix(x) || !ggml_is_matrix(y) ||
+        !ggml_is_contiguous(w) || !ggml_is_contiguous(x) || !ggml_is_contiguous(y) ||
+        (uintptr_t(w->data)|uintptr_t(x->data))%16 || w->ne[0]%256 || w->ne[1]%16 ||
+        w->ne[0]>65536 || w->ne[1]>524288 || x->ne[1]<lo || x->ne[1]>hi || x->ne[1]>1024 ||
+        ggml_get_src_scale(y,0) || ggml_get_src_scale(y,1)) return false;
+
+    const int nb = int(w->ne[0]/256), m = int(w->ne[1]), n = int(x->ne[1]), tiles = (n+15)/16;
+    auto stream = ctx.stream();
+    ggml_cuda_pool_alloc<sm72_dense_inputs> tmp(ctx.pool(),tiles*nb);
+    auto run = [&](auto mode) {
+        constexpr int G = decltype(mode)::value;
+        sm72_dense_pack<G><<<dim3(nb,tiles*4),dim3(32,4),0,stream>>>(
+            static_cast<const float4 *>(x->data),tmp.get(),nb,n);
+        sm72_dense_imma<G><<<dim3((m+63)/64,tiles),dim3(32,4),0,stream>>>(
+            static_cast<const block_q4_K *>(w->data),tmp.get(),static_cast<float *>(y->data),nb,m,n);
+    };
+    if (group==32) run(std::integral_constant<int,32>{});
+    else run(std::integral_constant<int,256>{});
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+#endif
+
 // returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue, cuBLASLt fp8 fold or cuBLAS alpha),
 // so the caller can skip the separate ggml_cuda_op_mul_mat_scale pass
 static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
@@ -493,6 +737,9 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
 
     // from a per-type number of src1 columns up to 24, few-row MMQ is faster than MMVF (F8_E4M3), MMVQ and MMQ
+#if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (sm72_try_dense_imma(ctx,src0,src1,dst,cc)) return false;
+#endif
     const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, nullptr, dst, cc);
 
     if (!use_mmq_few && ggml_cuda_should_use_mmvf(src0, src1->type, dst->type, cc, warp_size, ne11, /*mul_mat_id =*/ false, ne12*ne13)) {
