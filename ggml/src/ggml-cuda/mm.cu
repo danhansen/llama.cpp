@@ -3,6 +3,7 @@
 #include "mm.cuh"
 #include "convert.cuh"
 #include "fp8.cuh"
+#include "unary.cuh"
 #include "fusion.cuh"
 #include "fwht.cuh"
 #include "getrows.cuh"
@@ -848,8 +849,34 @@ static __global__ void sm72_lt_output_nt(const int * __restrict__ src, float * _
     if (token<valid) out[token*m+r]=float(src[(blockIdx.x*n+token)*32+threadIdx.x])*(sg[r].x*xg[token]);
 }
 
+
+// The two projections consume the same quantized activations. Apply the
+// row and token factors before SiLU, then scatter a single F32 result.
+static __global__ void sm72_lt_swiglu(const int * __restrict__ up,const int * __restrict__ gate,
+        float * __restrict__ out, const float2 * __restrict__ ug, const float2 * __restrict__ gg,
+        const float * __restrict__ xg,int m,int valid) {
+    const int lane=threadIdx.x, warp=threadIdx.y;
+    const int r=blockIdx.x*32, token=blockIdx.y*32;
+    __shared__ float tile[32][33];
+    const float sx=xg[token+lane];
+#pragma unroll
+    for (int j=0;j<32;j+=8) {
+        const int row=r+warp+j;
+        const int idx=token*m+row*32+lane;
+        const float u=float(up[idx])*(ug[row].x*sx);
+        const float g=float(gate[idx])*(gg[row].x*sx);
+        tile[warp+j][lane]=u*ggml_cuda_op_silu_single(g);
+    }
+    __syncthreads();
+#pragma unroll
+    for (int j=0;j<32;j+=8) {
+        const int t=token+warp+j;
+        if (t<valid) out[t*m+r+lane]=tile[lane][warp+j];
+    }
+}
+
 template<bool Alternate,int Words>
-static bool sm72_lt_run(ggml_backend_cuda_context & ctx,const ggml_tensor * w,const ggml_tensor * x,ggml_tensor * y) {
+static bool sm72_lt_run(ggml_backend_cuda_context & ctx,const ggml_tensor * w,const ggml_tensor * x,ggml_tensor * y, const ggml_tensor * gate=nullptr) {
     const int k=w->ne[0],m=w->ne[1],valid=x->ne[1],n=((valid+31)/32)*32;
     const int mr=Alternate?n:m,nr=Alternate?m:n;
     const cublasLtHandle_t lt=ctx.cublaslt_handle();
@@ -892,7 +919,18 @@ static bool sm72_lt_run(ggml_backend_cuda_context & ctx,const ggml_tensor * w,co
         const int one=1,zero=0;
         CUBLAS_CHECK(cublasLtMatmul(lt,op,&one,Alternate?xt.get():wt.get(),a,Alternate?wt.get():xt.get(),b,
                                     &zero,z.get(),c,z.get(),c,&choice.algo,nullptr,0,stream));
-        if constexpr (Alternate) {
+        if (gate) {
+            ggml_cuda_pool_alloc<float2> gg(ctx.pool(),m);
+            ggml_cuda_pool_alloc<int> gz(ctx.pool(),m*n);
+            const auto * gw=static_cast<const block_q4_K *>(gate->data);
+            sm72_lt_weight_scale<<<m/4,dim3(32,4),0,stream>>>(gw,gg.get(),k/256);
+            sm72_lt_weights<Words,false><<<dim3(m/(4*Words),k/256),128,0,stream>>>(
+                gw,gg.get(),wt.get(),k/256,m);
+            CUBLAS_CHECK(cublasLtMatmul(lt,op,&one,wt.get(),a,xt.get(),b,&zero,
+                                        gz.get(),c,gz.get(),c,&choice.algo,nullptr,0,stream));
+            sm72_lt_swiglu<<<dim3(m/32,n/32),dim3(32,8),0,stream>>>(
+                z.get(),gz.get(),static_cast<float *>(y->data),wg.get(),gg.get(),xg.get(),m,valid);
+        } else if constexpr (Alternate) {
             sm72_lt_output_nt<<<dim3(m/32,n/8),dim3(32,8),0,stream>>>(
                 z.get(),static_cast<float *>(y->data),wg.get(),xg.get(),m,n,valid);
         } else {
@@ -910,7 +948,7 @@ static bool sm72_lt_run(ggml_backend_cuda_context & ctx,const ggml_tensor * w,co
 }
 
 static bool sm72_try_lt(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * x,
-                         ggml_tensor * y,int cc) {
+                         ggml_tensor * y,int cc, const ggml_tensor * gate=nullptr, ggml_tensor * glu=nullptr) {
     static const int policy=getenv("GGML_CUDA_SM72_LT8") ? atoi(getenv("GGML_CUDA_SM72_LT8")) : 0;
     static const int mask=getenv("GGML_CUDA_SM72_LT8_USE") ? atoi(getenv("GGML_CUDA_SM72_LT8_USE")) : 7;
     static const int cut=getenv("GGML_CUDA_SM72_LT8_MIN") ? atoi(getenv("GGML_CUDA_SM72_LT8_MIN")) : 128;
@@ -922,13 +960,29 @@ static bool sm72_try_lt(ggml_backend_cuda_context & ctx, const ggml_tensor * w, 
         x->ne[1]<cut || x->ne[1]>2048 ||
         ggml_get_src_scale(y,0) || ggml_get_src_scale(y,1)) return false;
     if (!(mask & (w->ne[1]>=2*w->ne[0] ? 1 : w->ne[0]>=2*w->ne[1] ? 2 : 4))) return false;
+    if (gate && policy!=1 && policy!=2) return false;
+    auto * dst=glu ? glu : y;
     switch(policy) {
-        case 1: return sm72_lt_run<false,1>(ctx,w,x,y);
-        case 2: return sm72_lt_run<false,2>(ctx,w,x,y);
-        case 3: return sm72_lt_run<true,1>(ctx,w,x,y);
-        case 4: return sm72_lt_run<true,2>(ctx,w,x,y);
+        case 1: return sm72_lt_run<false,1>(ctx,w,x,dst,gate);
+        case 2: return sm72_lt_run<false,2>(ctx,w,x,dst,gate);
+        case 3: return sm72_lt_run<true,1>(ctx,w,x,dst,gate);
+        case 4: return sm72_lt_run<true,2>(ctx,w,x,dst,gate);
         default:return false;
     }
+}
+
+bool sm72_lt_pair(ggml_backend_cuda_context & ctx,ggml_tensor * up,const ggml_tensor * gate,ggml_tensor * glu) {
+    static const bool use=getenv("GGML_CUDA_SM72_LT8_GLU") && atoi(getenv("GGML_CUDA_SM72_LT8_GLU"))!=0;
+    if (!use || up->op!=GGML_OP_MUL_MAT || gate->op!=GGML_OP_MUL_MAT ||
+        glu->type!=GGML_TYPE_F32 || gate->type!=GGML_TYPE_F32 || !ggml_is_contiguous(glu) ||
+        ggml_get_glu_op(glu)!=GGML_GLU_OP_SWIGLU || ggml_get_op_params_i32(glu,1) ||
+        glu->src[0]!=gate || glu->src[1]!=up || gate->src[1]!=up->src[1] ||
+        gate->src[0]->type!=GGML_TYPE_Q4_K || uintptr_t(gate->src[0]->data)%16 ||
+        !ggml_are_same_shape(gate->src[0],up->src[0]) || !ggml_are_same_shape(up,glu) ||
+        !ggml_is_contiguous(gate->src[0]) || ggml_get_src_scale(gate,0) || ggml_get_src_scale(gate,1)) {
+        return false;
+    }
+    return sm72_try_lt(ctx,up->src[0],up->src[1],up,ggml_cuda_info().devices[ctx.device].cc,gate->src[0],glu);
 }
 #endif
 
