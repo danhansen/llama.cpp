@@ -26,7 +26,7 @@ void check(bool ok, const char *s) {
 }
 
 struct sample { int n,kv,window; int pattern = 0; };
-void run(ggml_backend_t gpu,sample c,bool profile,int reps) {
+void run(ggml_backend_t gpu,sample c,bool profile,int reps,const char *dir) {
     const int n=c.n,kv=c.kv,window=c.window;
     const int past=kv-n-((kv-n>=64)?37:0);
     const int padded=((n+31)/32)*32;
@@ -55,15 +55,20 @@ void run(ggml_backend_t gpu,sample c,bool profile,int reps) {
     // A circular KV store can leave a very large masked gap between
     // two live regions. Use power-of-two kv for the odd-stride cases.
     auto physical=[&](int j) {
-        if (!c.pattern) return j;
+        if (!c.pattern || c.pattern == 4) return j;
         const int offset=kv-past+window/2;
         return ((c.pattern==3?13:1)*j+offset)%kv;
     };
     auto bias=[&](int i,int j){
-        return c.pattern>=2 ? float((i+3*j)%17-8)*.125f : 0.f;
+        return c.pattern==2 || c.pattern==3 ? float((i+3*j)%17-8)*.125f : 0.f;
+    };
+    auto visible=[&](int i,int j) {
+        // Four branches share a prefix and a root, but not sibling keys.
+        if (c.pattern==4 && j>past && (j-past-1)%4!=(i-1)%4) return false;
+        return i<n && j<=past+i && (!window || j>past+i-window);
     };
     for(int i=0;i<padded;i++) for(int j=0;j<kv;j++) {
-        const bool valid=i<n && j<=past+i && (!window || j>past+i-window);
+        const bool valid=visible(i,j);
         m[i*kv+physical(j)]=ggml_fp32_to_fp16(valid?bias(i,j):-INFINITY);
     }
     ggml_backend_tensor_set(q,x.data(),0,x.size()*4);
@@ -88,6 +93,13 @@ void run(ggml_backend_t gpu,sample c,bool profile,int reps) {
     if (profile) nvtxRangePop();
     std::sort(dt.begin(),dt.end());
     ggml_backend_tensor_get(out,result.data(),0,result.size()*4);
+    if (dir) {
+        const std::string path=std::string(dir)+"/"+(profile?"profile_":"timed_")+name+".f32";
+        FILE *f=std::fopen(path.c_str(),"wbx");
+        check(f,"new output matrix");
+        const size_t written=std::fwrite(result.data(),sizeof(float),result.size(),f);
+        check(std::fclose(f)==0 && written==result.size(),"matrix export");
+    }
     uint64_t digest=14695981039346656037ULL;
     for (float val:result) {
         check(std::isfinite(val),"Output was not finite");
@@ -105,7 +117,7 @@ void run(ggml_backend_t gpu,sample c,bool profile,int reps) {
         for(int j=lo;j<=past+i;++j){
             double dot=0;
             for(int u=0;u<dim;++u) dot+=double(x[(i*heads+h)*dim+u])*ggml_fp16_to_fp32(a[(physical(j)*kv_heads+g)*dim+u]);
-            prob[j-lo]=dot*scale+bias(i,j);
+            prob[j-lo]=visible(i,j)?dot*scale+bias(i,j):-INFINITY;
         }
         const double mx=*std::max_element(prob.begin(),prob.end());
         double sum=0;
@@ -121,7 +133,13 @@ void run(ggml_backend_t gpu,sample c,bool profile,int reps) {
         }
     }
     int64_t pairs=0;
-    for(int t=0;t<n;++t) pairs+=std::min(past+t+1,window?window:kv);
+    for(int t=0;t<n;++t) {
+        if (c.pattern!=4) {
+            pairs+=std::min(past+t+1,window?window:kv);
+        } else {
+            for(int j=0;j<=past+t;++j) pairs+=visible(t,j);
+        }
+    }
     const double rel=std::sqrt(err/norm);
     const double us=dt[dt.size()/2];
     std::printf("%s,%d,%d,%d,%d,%016llx,%.8g,%.8g,%.4f,%.4f,%.4f,%.6f\n",name.c_str(),n,kv,past,window,
@@ -134,12 +152,12 @@ void run(ggml_backend_t gpu,sample c,bool profile,int reps) {
 }
 
 int main(int argc,char ** argv) try {
-    check(argc==4,"gqa_lab time|profile REPEATS full|screen|masks");
+    check(argc==4 || argc==5,"gqa_lab time|profile REPEATS full|screen|masks|verify [OUTPUT_DIR]");
     const auto cmd=std::string(argv[1]);
     const bool profile=cmd=="profile";
     const int reps=std::stoi(argv[2]);
     const std::string test=argv[3];
-    check((test=="full"||test=="screen"||test=="masks") && (profile || cmd=="time") && reps>=1 && reps<=31,"bad arguments");
+    check((test=="full"||test=="screen"||test=="masks"||test=="verify") && (profile || cmd=="time") && reps>=1 && reps<=31,"bad arguments");
     auto gpu=ggml_backend_cuda_init(0);
     check(gpu,"CUDA");
     std::puts("case,n,kv,past,window,hash,relative_l2,worst,min_us,median_us,max_us,causal_tops");
@@ -155,8 +173,18 @@ int main(int argc,char ** argv) try {
                {177,2048,1,1},{512,4096,2048,1},{512,8192,2048,2},{1024,8192,2048,1},
                {129,32768,2048,1}};
     }
+    if (test=="verify") {
+        cases.clear();
+        for (int kv:{256,512,2048,2304,4096,4352,8192,8448,16384,32768,65536}) {
+            cases.push_back({16,kv,0});
+            if (kv>2048) cases.push_back({16,kv,2048});
+        }
+        for (auto c : std::vector<sample>{{16,768,33,1},{16,2048,64,2},{16,4096,2048,1},
+                 {16,8192,128,3},{16,8192,1,1},{16,4352,2048,4},{16,16384,0,4},
+                 {16,32768,2048,2},{16,65536,2048,1},{15,4096,2048},{17,4096,0}}) cases.push_back(c);
+    }
     if(profile) check(cudaProfilerStart()==cudaSuccess,"start capture");
-    for (auto s:cases) run(gpu,s,profile,reps);
+    for (auto s:cases) run(gpu,s,profile,reps,argc==5?argv[4]:nullptr);
     if(profile) check(cudaProfilerStop()==cudaSuccess,"end capture");
     ggml_backend_free(gpu);
     return 0;
