@@ -93,6 +93,26 @@ static ggml_type ggml_cuda_cublas_preferred_type(const ggml_type compute_type, c
     }
 }
 
+// Narrow Xavier override for the direct-output cuBLAS path. The
+// operands are still converted to half. For Q8_0 prompt projections
+// F32 accumulation can write the live F32 result, saving a round trip
+// through a temporary half matrix and improving the dot-product error.
+static bool sm72_dense32(const ggml_tensor *w,const ggml_tensor *x,const ggml_tensor *y,int cc) {
+#if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (cc!=720 || w->type!=GGML_TYPE_Q8_0 || x->type!=GGML_TYPE_F32 || y->type!=GGML_TYPE_F32 ||
+            x->ne[1]<32 || x->ne[1]>2048 || !ggml_is_matrix(w) || !ggml_is_matrix(x) ||
+            !ggml_is_matrix(y) || w->ne[0]!=x->ne[0] || w->ne[1]!=y->ne[0] || y->ne[1]!=x->ne[1] ||
+            w->ne[0]%128 || w->ne[1]%128 || w->ne[1]>12288 || w->ne[0]>8192 ||
+            ggml_get_src_scale(y,0) || !ggml_is_contiguous(w)) return false;
+    static const int mode=getenv("GGML_CUDA_SM72_DENSE")?atoi(getenv("GGML_CUDA_SM72_DENSE")):7;
+    const int bit=w->ne[0]==2048 && w->ne[1]==12288 ? 1 : w->ne[0]>=2048 && w->ne[1]>=2048 ? 2 : 4;
+    return (mode&bit)!=0;
+#else
+    GGML_UNUSED_VARS(w,x,y,cc);
+    return false;
+#endif
+}
+
 // returns true if the GEMM applied the weight scale of dst
 template<ggml_type compute_type>
 static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
@@ -381,7 +401,8 @@ static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
 
     // if the GEMM writes another type than dst, it writes a temporary tensor that is then converted into dst;
     // the temporary tensor takes this function again so that the F32 GEMM below is chunked for it as well
-    const ggml_type type_cublas = ggml_cuda_cublas_preferred_type(compute_type, dst->type, cc);
+    const ggml_type type_cublas = compute_type==GGML_TYPE_F16 && sm72_dense32(src0,src1,dst,cc)
+        ? GGML_TYPE_F32 : ggml_cuda_cublas_preferred_type(compute_type, dst->type, cc);
     if (type_cublas != dst->type) {
         bool scale_applied = false;
         ggml_cuda_mul_mat_via_type(ctx, dst, type_cublas, [&](ggml_tensor * dst_cublas) {
