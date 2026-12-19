@@ -1,5 +1,7 @@
 #include "common-arch.cuh"
 #include "common-context.cuh"
+#include "common-reduce.cuh"
+#include <cstdlib>
 #include "fusion.cuh"
 #include "graph.cuh"
 #include "binbcast.cuh"
@@ -2047,6 +2049,78 @@ static int ggml_cuda_try_fuse_hc_weights(ggml_backend_cuda_context * cuda_ctx, g
     return idxs[3] - i;
 }
 
+#if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// Four 2048-wide residual streams per token. Keep both visible outputs.
+// RMS uses the upstream 512-thread, float4 reduction and operation order.
+template<bool Norm>
+static __global__ void sm72_hc_residual(const float4 *x,const float4 *residual,
+        const float *inject,int post_stride,float4 *dst,const float4 *gamma,float4 *xn,
+        float out_scale,float eps) {
+    const int s=blockIdx.x,token=blockIdx.y,lane=threadIdx.x;
+    const int i=(4*token+s)*512+lane;
+    const float factor=out_scale*(1.0f/(1.0f+expf(-inject[token*post_stride+s])));
+    const float4 a=x[token*512+lane],b=residual[i];
+    float4 v=make_float4(a.x*factor+b.x,a.y*factor+b.y,a.z*factor+b.z,a.w*factor+b.w);
+    dst[i]=v;
+    if constexpr (Norm) {
+        __shared__ float buf[16];
+        const float4 w=gamma[s*512+lane];
+        const float dot=v.x*v.x+v.y*v.y+v.z*v.z+v.w*v.w;
+        const float sum=block_reduce<block_reduce_method::SUM,512>(dot,buf);
+        const float scale=rsqrtf(sum/2048.f+eps);
+        xn[i]=make_float4((scale*v.x)*w.x,(scale*v.y)*w.y,(scale*v.z)*w.z,(scale*v.w)*w.w);
+    }
+}
+
+// Called only after the original gated triple's shape, memory and use
+// checks. In particular the input is sigmoid(inject) with no extra bias.
+static int sm72_try_hc_residual(ggml_backend_cuda_context *ctx,ggml_cgraph *g,int i) {
+    static const int mode=getenv("GGML_CUDA_SM72_HC")?atoi(getenv("GGML_CUDA_SM72_HC")):3;
+    if (!(mode&3) || ggml_cuda_info().devices[ctx->device].cc!=720) return 0;
+    const auto *post=g->nodes[i+2];
+    const auto *inject=g->nodes[i]->src[0], *x=post->src[0], *res=post->src[1];
+    const int n=post->ne[2];
+    auto exact=[](const ggml_tensor *a,int ne0,int ne1,int ne2){
+        return a && a->type==GGML_TYPE_F32 && a->ne[0]==ne0 && a->ne[1]==ne1 &&
+               a->ne[2]==ne2 && a->ne[3]==1 && ggml_is_contiguous(a) && !(uintptr_t(a->data)&15u);
+    };
+    if (n<1 || n>2048 || post->src[3] || !exact(post,2048,4,n) || !exact(res,2048,4,n) ||
+            !exact(x,2048,n,1) || inject->type!=GGML_TYPE_F32 || inject->ne[0]!=4 ||
+            inject->ne[1]!=n || !ggml_is_matrix(inject) || inject->nb[0]!=4 ||
+            inject->nb[1]%4 || inject->nb[1]/4>65536) return 0;
+    const float scale=ggml_get_op_params_f32(g->nodes[i+1],0);
+    const int stride=inject->nb[1]/4;
+    const dim3 grid(4,n);
+    if ((mode&2) && i+4<g->n_nodes && g->nodes[i+3]->op==GGML_OP_RMS_NORM &&
+            g->nodes[i+4]->op==GGML_OP_MUL) {
+        const auto *rms=g->nodes[i+3], *mul=g->nodes[i+4];
+        const auto *w=mul->src[1];
+        const int idx[]={i,i+1,i+2,i+3,i+4};
+        const ggml_op ops[]={GGML_OP_UNARY,GGML_OP_SCALE,GGML_OP_DSV4_HC_POST,GGML_OP_RMS_NORM,GGML_OP_MUL};
+        const int outs[]={i+2,i+4};
+        if (rms->src[0]==post && mul->src[0]==rms && !mul->extra && exact(w,2048,4,1) &&
+                exact(rms,2048,4,n) && exact(mul,2048,4,n) && !ggml_cuda_tensors_overlap(post,mul) &&
+                ggml_can_fuse_subgraph_ext(g,idx,5,ops,outs,2) &&
+                ggml_cuda_check_fusion_memory_ranges(g,i,5,outs,2,nullptr,true)) {
+            const float eps=ggml_get_op_params_f32(rms,0);
+            sm72_hc_residual<true><<<grid,512,0,ctx->stream()>>>(
+                (const float4*)x->data,(const float4*)res->data,(const float*)inject->data,stride,
+                (float4*)post->data,(const float4*)w->data,(float4*)mul->data,scale,eps);
+            CUDA_CHECK(cudaGetLastError());
+            return 4;
+        }
+    }
+    if (mode&1) {
+        sm72_hc_residual<false><<<grid,512,0,ctx->stream()>>>(
+            (const float4*)x->data,(const float4*)res->data,(const float*)inject->data,stride,
+            (float4*)post->data,nullptr,nullptr,scale,0);
+        CUDA_CHECK(cudaGetLastError());
+        return 2;
+    }
+    return 0;
+}
+#endif
+
 // try and fuse nodes and return the number of nodes to skip
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
@@ -2620,6 +2694,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { GGML_UNARY_OP_SIGMOID })) {
+#if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+        if (int n=sm72_try_hc_residual(cuda_ctx,cgraph,i)) return n;
+#endif
         ggml_cuda_op_dsv4_hc_post(*cuda_ctx, cgraph->nodes[i + 2], nullptr, cgraph->nodes[i + 1]);
         return 2;
     }
@@ -2672,6 +2749,18 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
         }
     }
     for (int i = 0; i < cgraph->n_nodes; ++i) {
+        // This short chain has two live outputs. Preserve all source
+        // tensors through the normalization, even when a dead input would
+        // otherwise be a convenient allocation for the scaled activations.
+        if (i+4<cgraph->n_nodes && ggml_cuda_info().devices[cuda_ctx->device].cc==720 &&
+                cgraph->nodes[i]->op==GGML_OP_UNARY && cgraph->nodes[i+1]->op==GGML_OP_SCALE &&
+                cgraph->nodes[i+2]->op==GGML_OP_DSV4_HC_POST &&
+                cgraph->nodes[i+3]->op==GGML_OP_RMS_NORM && cgraph->nodes[i+4]->op==GGML_OP_MUL &&
+                cgraph->nodes[i+3]->src[0]==cgraph->nodes[i+2] &&
+                cgraph->nodes[i+4]->src[0]==cgraph->nodes[i+3] &&
+                cgraph->nodes[i+2]->ne[0]==2048 && cgraph->nodes[i+2]->ne[1]==4) {
+            add_alloc_deps(i,i+4);
+        }
         // Keep the inputs of the fused gate/up/GLU MMQ kernel alive until the GLU so that they cannot alias its output (under op offload the weights are buffer copies).
         if (i + 2 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_GLU) {
             ggml_tensor * glu  = cgraph->nodes[i + 2];
