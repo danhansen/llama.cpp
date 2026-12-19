@@ -1052,6 +1052,33 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
 // Only actual cache invalidations advance this generation. On the next
 // use, an older capture must be refreshed before its kernels can run.
 static std::atomic<uint64_t> sm72_weight_generation{0};
+
+
+// Reversible inference-only layout. The GPU still owns exactly one
+// representation. A completed, validated transform occupies the original
+// allocation. The final eight bytes per block preserve the original FP16
+// bits and minimum fields, allowing a bit-exact inverse.
+static std::recursive_mutex sm72_resident_lock;
+
+static size_t sm72_resident_bytes() {
+    static const int mib = std::getenv("GGML_CUDA_SM72_RESIDENT_MIB") ?
+            std::atoi(std::getenv("GGML_CUDA_SM72_RESIDENT_MIB")) : 0;
+    return mib >= 1 && mib <= 512 ? size_t(mib) << 20 : 0;
+}
+
+struct sm72_resident_state {
+    struct matrix { int blocks, m; };
+    std::unordered_map<void *, matrix> entries;
+    std::unordered_map<void *, matrix> rejected;
+    unsigned char * scratch = nullptr;
+    std::atomic<bool> active{false};
+    bool disabled = false;
+
+    void restore(int device, bool disable);
+    ~sm72_resident_state() {
+        if (scratch) CUDA_CHECK(cudaFree(scratch));
+    }
+};
 #endif
 
 struct ggml_backend_cuda_buffer_context {
@@ -1103,8 +1130,23 @@ struct ggml_backend_cuda_buffer_context {
             if (memory) CUDA_CHECK(cudaFree(memory));
         }
     } sm72_compact, sm72_verifier;
+    sm72_resident_state sm72_resident;
 #endif
-    void sm72_modified() {
+    void sm72_original() {
+#if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
+        if (sm72_resident.active.load()) sm72_resident.restore(device, true);
+#endif
+    }
+    void sm72_modified(bool discard = false) {
+#if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
+        if (discard) {
+            if (sm72_resident.active.exchange(false)) sm72_weight_generation.fetch_add(1);
+        } else {
+            sm72_original();
+        }
+#else
+        GGML_UNUSED(discard);
+#endif
 #if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
         // Ordinary uploads occur before the first lookup. Later writes
         // permanently disable hits. No cache slot is ever overwritten.
@@ -1205,7 +1247,7 @@ struct ggml_backend_cuda_buffer_context {
     }
 
     ~ggml_backend_cuda_buffer_context() {
-        sm72_modified();
+        sm72_modified(true);
 #ifdef GGML_USE_HIP
         if (staged_host_buf != nullptr) {
             CUDA_CHECK(cudaFreeHost(staged_host_buf));
@@ -1228,6 +1270,186 @@ static bool ggml_backend_buffer_is_cuda(ggml_backend_buffer_t buffer) {
 }
 
 #if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
+
+// A validated Q4_K block has h.y = 0x01010101, four identical
+// h.z bytes, and an h.w determined by the minimum. Store h.x and h.z
+// verbatim in the unused eight bytes at the end of the tiled matrix.
+static __global__ void sm72_record_headers(const block_q4_K * __restrict__ src,
+                                            uint2 * __restrict__ saved, int count) {
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    const auto h = *reinterpret_cast<const uint4 *>(src+i);
+    saved[i] = make_uint2(h.x, h.z);
+}
+
+static __global__ void sm72_restore_blocks(const uint4 * __restrict__ table,
+        const uint2 * __restrict__ saved, block_q4_K * __restrict__ dst, int blocks) {
+    const int lane = threadIdx.x;
+    const int tile = blockIdx.x*4 + threadIdx.y;
+    const int j = blockIdx.y;
+    const int first = (tile*16 + lane/4)*blocks + j;
+    const int second = first + 8*blocks;
+    const uint4 * codes = table + (tile*blocks+j)*136;
+    auto * a = reinterpret_cast<uint2 *>(dst[first].qs) + lane%4;
+    auto * b = reinterpret_cast<uint2 *>(dst[second].qs) + lane%4;
+#pragma unroll
+    for (int i=0; i<4; ++i) {
+        const uint4 v = codes[32*i+lane];
+        a[i*4] = make_uint2(v.x, v.y);
+        b[i*4] = make_uint2(v.z, v.w);
+    }
+    if (lane < 16) {
+        const int index = (tile*16+lane)*blocks + j;
+        const uint2 h = saved[index];
+        *reinterpret_cast<uint4 *>(dst+index) =
+            make_uint4(h.x, 0x01010101u, h.y, (1u|((h.y&15u)<<4))*0x01010101u);
+    }
+}
+
+void sm72_resident_state::restore(int device, bool disable) {
+    if (!active.load()) return;
+    std::lock_guard<std::recursive_mutex> guard(sm72_resident_lock);
+    if (disable) disabled = true;
+    if (entries.empty()) return;
+    const int prior = ggml_cuda_get_device();
+    ggml_cuda_set_device(device);
+    // At a representation change, all previous readers must be done, even
+    // on the other model's stream. No device fence in ordinary replay.
+    CUDA_CHECK(cudaDeviceSynchronize());
+    const auto stream = cudaStreamPerThread;
+    for (const auto & it : entries) {
+        const int blocks = it.second.blocks, m = it.second.m;
+        const auto * data = static_cast<const uint4 *>(it.first);
+        const auto * header = reinterpret_cast<const uint2 *>(data + (m/16)*blocks*136);
+        sm72_restore_blocks<<<dim3(m/64,blocks),dim3(32,4),0,stream>>>(
+                data, header, reinterpret_cast<block_q4_K *>(scratch), blocks);
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaMemcpyAsync(it.first, scratch, size_t(m)*blocks*sizeof(block_q4_K),
+                                   cudaMemcpyDeviceToDevice, stream));
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    GGML_LOG_INFO("%s: restored %zu Q4_K matrices\n", __func__, entries.size());
+    entries.clear();
+    active.store(false);
+    sm72_weight_generation.fetch_add(1);
+    ggml_cuda_set_device(prior);
+}
+
+// Only evaluate in-place layouts in a single-device inference session.
+// All readers of a transformed buffer must support its current layout.
+// Inspect the whole graph before capture, including all source aliases.
+bool sm72_resident_supported(const ggml_tensor * y, int cc);
+
+static void sm72_resident_plan(ggml_backend_cuda_context * ctx, ggml_cgraph * graph) {
+    constexpr size_t unit = size_t(1) << 20;
+    static const int mib = std::getenv("GGML_CUDA_SM72_VERIFY_MIB") ?
+            std::atoi(std::getenv("GGML_CUDA_SM72_VERIFY_MIB")) : 0;
+    const size_t cap = sm72_resident_bytes();
+    struct requests {
+        bool raw = false;
+        std::vector<const ggml_tensor *> weights;
+    };
+    std::unordered_map<ggml_backend_cuda_buffer_context *, requests> buffers;
+    const int cc = ggml_cuda_info().devices[ctx->device].cc;
+    for (int i = 0; i < graph->n_nodes; ++i) {
+        const auto * node = graph->nodes[i];
+        if (node->op == GGML_OP_NONE || node->op == GGML_OP_VIEW || node->op == GGML_OP_RESHAPE ||
+            node->op == GGML_OP_PERMUTE || node->op == GGML_OP_TRANSPOSE) continue;
+        for (int j = -1; j < GGML_MAX_SRC; ++j) {
+            const auto * w = j < 0 ? node : node->src[j];
+            if (!w) continue;
+            const auto * root = w->view_src ? w->view_src : w;
+            auto * buf = root->buffer;
+            if (!buf || !ggml_backend_buffer_is_cuda(buf)) continue;
+            auto * b = static_cast<ggml_backend_cuda_buffer_context *>(buf->context);
+            if (b->device != ctx->device || b->sm72_resident.disabled) continue;
+            if (ggml_backend_buffer_get_usage(buf) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+                if (b->sm72_resident.active.load()) b->sm72_original();
+                continue;
+            }
+            // A small model can use the separate table in its entirety.
+            if (mib > 0 && mib <= 10240 && buf->size <= size_t(mib)*unit) continue;
+            if (j < 0) {
+                buffers[b].raw = true;
+                b->sm72_modified();
+                continue;
+            }
+            if (root->type != GGML_TYPE_Q4_K || ggml_nbytes(root) > cap) continue;
+            auto & request = buffers[b];
+            if (j != 0 || w != root || w->op != GGML_OP_NONE || node->op != GGML_OP_MUL_MAT ||
+                !sm72_resident_supported(node, cc)) {
+                request.raw = true;
+                continue;
+            }
+            const auto it = b->sm72_resident.entries.find(w->data);
+            if (it == b->sm72_resident.entries.end()) {
+                if (!b->sm72_resident.rejected.count(w->data)) request.weights.push_back(w);
+            } else if (it->second.blocks != w->ne[0]/256 || it->second.m != w->ne[1]) {
+                request.raw = true;
+            }
+        }
+    }
+
+    for (auto & item : buffers) {
+        auto & s = item.first->sm72_resident;
+        if (item.second.raw || s.disabled) {
+            s.restore(ctx->device, false);
+            continue;
+        }
+        if (item.second.weights.empty()) continue;
+        if (!s.scratch) {
+            size_t free = 0, total = 0;
+            CUDA_CHECK(cudaMemGetInfo(&free, &total));
+            if (free <= cap + 256 + 2048*unit) {
+                s.disabled = true;
+                continue;
+            }
+            const auto rc = cudaMalloc(reinterpret_cast<void **>(&s.scratch), cap + 256);
+            if (rc == cudaErrorMemoryAllocation) {
+                cudaGetLastError();
+                s.disabled = true;
+                continue;
+            }
+            CUDA_CHECK(rc);
+        }
+        CUDA_CHECK(cudaDeviceSynchronize());
+        const auto stream = ctx->stream();
+        int * status = reinterpret_cast<int *>(s.scratch);
+        auto * table = reinterpret_cast<uint4 *>(s.scratch + 256);
+        const size_t prior = s.entries.size();
+        s.active.store(true);
+        for (const auto * w : item.second.weights) {
+            if (s.entries.count(w->data) || s.rejected.count(w->data)) continue;
+            const int blocks = int(w->ne[0]/256), m = int(w->ne[1]);
+            const int count = blocks*m;
+            GGML_ASSERT(size_t(count)*sizeof(block_q4_K) == ggml_nbytes(w) && ggml_nbytes(w) <= cap);
+            CUDA_CHECK(cudaMemsetAsync(status, 0, sizeof(int), stream));
+            sm72_verify_prepare(w, table, status, true, stream);
+            CUDA_CHECK(cudaGetLastError());
+            int invalid = 0;
+            CUDA_CHECK(cudaMemcpyAsync(&invalid, status, sizeof(int), cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            if (invalid) {
+                s.rejected[w->data] = {blocks, m};
+                continue;
+            }
+            auto * saved = reinterpret_cast<uint2 *>(table + (count/16)*136);
+            sm72_record_headers<<<(count+255)/256,256,0,stream>>>(
+                    static_cast<const block_q4_K *>(w->data), saved, count);
+            CUDA_CHECK(cudaGetLastError());
+            CUDA_CHECK(cudaMemcpyAsync(w->data, table, ggml_nbytes(w), cudaMemcpyDeviceToDevice, stream));
+            s.entries[w->data] = {blocks, m};
+        }
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        s.active.store(!s.entries.empty());
+        if (s.entries.size() != prior) {
+            sm72_weight_generation.fetch_add(1);
+            GGML_LOG_INFO("%s: %zu resident Q4_K matrices, %zu rejected, %zu MiB scratch\n",
+                          __func__, s.entries.size(), s.rejected.size(), cap/unit);
+        }
+    }
+}
+
 // Keep both half coefficients and the exact integer multiplier. The
 // 32-value groups must all have scale 1 and identical 6-bit minima.
 // The generic Q4_K path remains available if even one block disagrees.
@@ -1348,6 +1570,14 @@ const unsigned char * sm72_compact_lookup(
 // coefficients. Large entries also transpose codes for the 16-column IMMA.
 // A miss (including a mixed subblock) falls back to the ordinary matrix.
 const uint4 * sm72_verify_lookup(const ggml_tensor * w, cudaStream_t stream, bool & packed) {
+    if (sm72_resident_bytes() && w->buffer && ggml_backend_buffer_is_cuda(w->buffer)) {
+        const auto * b = static_cast<ggml_backend_cuda_buffer_context *>(w->buffer->context);
+        const auto & s = b->sm72_resident;
+        if (s.active.load() && s.entries.count(w->data)) {
+            packed = true;
+            return static_cast<const uint4 *>(w->data);
+        }
+    }
     static const int mib = std::getenv("GGML_CUDA_SM72_VERIFY_MIB") ?
             std::atoi(std::getenv("GGML_CUDA_SM72_VERIFY_MIB")) : 0;
     static const int kind = std::getenv("GGML_CUDA_SM72_VERIFY_KIND") ?
@@ -1551,6 +1781,7 @@ static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
 static void ggml_backend_cuda_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
+    ctx->sm72_original();
     ggml_cuda_set_device(ctx->device);
     CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
@@ -1579,6 +1810,7 @@ static void ggml_backend_cuda_buffer_get_tensor_2d(ggml_backend_buffer_t buffer,
         size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
+    ctx->sm72_original();
     ggml_cuda_set_device(ctx->device);
     CUDA_CHECK(cudaMemcpy2DAsync(
         data, stride_data, (const char *) tensor->data + offset, stride_tensor, size, n_copies, cudaMemcpyDeviceToHost, cudaStreamPerThread));
@@ -1614,6 +1846,7 @@ static void ggml_backend_cuda_buffer_set_tensor_n(ggml_backend_buffer_t buffer, 
 static void ggml_backend_cuda_buffer_get_tensor_n(ggml_backend_buffer_t buffer, const struct ggml_tensor * const * tensors, void * const * data, const size_t * offsets, const size_t * sizes, size_t n_tensors) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
+    ctx->sm72_original();
     ggml_cuda_set_device(ctx->device);
 
     if (!ggml_cuda_pinned_memory_disabled() &&
@@ -1640,6 +1873,7 @@ static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, co
     if (ggml_backend_buffer_is_cuda(src->buffer)) {
         ggml_backend_cuda_buffer_context * src_ctx = (ggml_backend_cuda_buffer_context *)src->buffer->context;
         ggml_backend_cuda_buffer_context * dst_ctx = (ggml_backend_cuda_buffer_context *)dst->buffer->context;
+        src_ctx->sm72_original();
         dst_ctx->sm72_modified();
         // compare the backing physical devices: distinct virtual devices may share one physical GPU,
         // in which case a same-device copy (not a peer copy) is required
@@ -1693,6 +1927,7 @@ static bool ggml_backend_cuda_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer, 
         ggml_backend_buffer_t dst_buf = dsts[i]->view_src ? dsts[i]->view_src->buffer : dsts[i]->buffer;
         ggml_backend_cuda_buffer_context * src_ctx = (ggml_backend_cuda_buffer_context *)src_buf->context;
         ggml_backend_cuda_buffer_context * dst_ctx_i = (ggml_backend_cuda_buffer_context *)dst_buf->context;
+        src_ctx->sm72_original();
         dst_ctx_i->sm72_modified();
         const int src_physical = ggml_cuda_get_physical_device(src_ctx->device);
         const int dst_physical = ggml_cuda_get_physical_device(dst_ctx_i->device);
@@ -2709,6 +2944,7 @@ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggm
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
+    static_cast<ggml_backend_cuda_buffer_context *>(buf->context)->sm72_original();
     CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
 }
 
@@ -2731,6 +2967,7 @@ static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const 
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
+    static_cast<ggml_backend_cuda_buffer_context *>(buf->context)->sm72_original();
     CUDA_CHECK(cudaMemcpy2DAsync(
         data, stride_data, (const char *) tensor->data + offset, stride_tensor, size, n_copies, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
 }
@@ -2753,6 +2990,7 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
 
     ggml_backend_cuda_buffer_context * buf_ctx_src = (ggml_backend_cuda_buffer_context *) buf_src->context;
     ggml_backend_cuda_buffer_context * buf_ctx_dst = (ggml_backend_cuda_buffer_context *) buf_dst->context;
+    buf_ctx_src->sm72_original();
     buf_ctx_dst->sm72_modified();
 
     if (cuda_ctx_src->device != buf_ctx_src->device || cuda_ctx_dst->device != buf_ctx_dst->device) {
@@ -3279,6 +3517,15 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
     ggml_cuda_set_device(cuda_ctx->device);
+
+#if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
+    std::unique_lock<std::recursive_mutex> resident_guard(sm72_resident_lock, std::defer_lock);
+    if (sm72_resident_bytes() && ggml_cuda_info().device_count == 1 &&
+        ggml_cuda_info().devices[cuda_ctx->device].cc == 720) {
+        resident_guard.lock();
+        sm72_resident_plan(cuda_ctx, cgraph);
+    }
+#endif
 
     bool use_cuda_graph             = false;
     bool cuda_graph_update_required = false;

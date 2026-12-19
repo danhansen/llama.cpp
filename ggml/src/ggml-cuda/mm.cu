@@ -1027,9 +1027,13 @@ static bool sm72_verify_mat(const ggml_tensor * w, const sm72_dense_inputs * x, 
 }
 #endif
 
-static bool sm72_try_dense_imma(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * x,
-                                ggml_tensor * y, int cc) {
+static int sm72_dense_group() {
     static const int group = getenv("GGML_CUDA_SM72_DA8") ? atoi(getenv("GGML_CUDA_SM72_DA8")) : 0;
+    return group;
+}
+
+static bool sm72_dense_supported(const ggml_tensor * w, const ggml_tensor * x, const ggml_tensor * y, int cc) {
+    const int group = sm72_dense_group();
     static const int lo = getenv("GGML_CUDA_SM72_DA8_MIN") ? atoi(getenv("GGML_CUDA_SM72_DA8_MIN")) : 4;
     static const int hi = getenv("GGML_CUDA_SM72_DA8_MAX") ? atoi(getenv("GGML_CUDA_SM72_DA8_MAX")) : 16;
     if ((group!=32 && group!=256) || !sm72_imma_compiled(cc) || w->type!=GGML_TYPE_Q4_K ||
@@ -1039,6 +1043,22 @@ static bool sm72_try_dense_imma(ggml_backend_cuda_context & ctx, const ggml_tens
         (uintptr_t(w->data)|uintptr_t(x->data))%16 || w->ne[0]%256 || w->ne[1]%16 ||
         w->ne[0]>65536 || w->ne[1]>524288 || x->ne[1]<lo || x->ne[1]>hi || x->ne[1]>1024 ||
         ggml_get_src_scale(y,0) || ggml_get_src_scale(y,1)) return false;
+    return true;
+}
+
+bool sm72_resident_supported(const ggml_tensor * y, int cc) {
+    static const int cut = getenv("GGML_CUDA_SM72_LT8_MIN") ? atoi(getenv("GGML_CUDA_SM72_LT8_MIN")) : 128;
+    const auto * w = y->src[0], * x = y->src[1];
+    // These widths never enter a vector fusion or a two-tile kernel.
+    return sm72_dense_group() == 32 && x && x->ne[1] >= 4 && x->ne[1] <= 16 &&
+           x->ne[1] < cut && y->ne[1] == x->ne[1] && w->ne[1]%64 == 0 &&
+           !ggml_cuda_op_mul_mat_use_fwht(y) && sm72_dense_supported(w, x, y, cc);
+}
+
+static bool sm72_try_dense_imma(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * x,
+                                ggml_tensor * y, int cc) {
+    const int group = sm72_dense_group();
+    if (!sm72_dense_supported(w, x, y, cc)) return false;
 
     const int nb = int(w->ne[0]/256), m = int(w->ne[1]), n = int(x->ne[1]), tiles = (n+15)/16;
     auto stream = ctx.stream();
