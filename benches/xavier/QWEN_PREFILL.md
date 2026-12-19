@@ -136,3 +136,26 @@ For eight assignments per token across 256 experts, the mean expert load is the 
 On one 8,192-token prompt using four 2,048-token batches, the 39 full layers required 16.08 trillion useful expert operations. Reading each active expert's weights once per layer and batch would fetch 76.49 GB. Reading once per 16- or 32-column tile instead would fetch 209.29 GB. These assumptions imply 210.2 and 76.8 useful operations per weight byte. To cross 161.2 using these weights alone would require avoiding 82.5% of the **repeat bytes** between those cases. More than 100% in the CSV means even perfect reuse within a batch falls short. The tool has no measure of the cache hit rate. Activation traffic, output traffic and extra memory transactions are omitted.
 
 For a separate check on the original grouped graph, changing only GPU frequency from 1,377 to 1,032.75 MHz increased time by 21.7% at 2,048 tokens. Changing only memory frequency from 2,133 to 1,600 MHz increased it by 6.3%. Both changes are about 25%. The result includes packing and grouped products. It measures clock sensitivity, which can include instruction issue, loads and caches, conversion and dependency stalls. It cannot establish Tensor Core cycle utilization.
+
+## Splitting routed work
+
+[expert_split.cpp](expert_split.cpp) runs both halves on a single GPU. It uses the same weights and original assignment arrays as `chain_lab`. Run the capture and control in the first example, then run the following in the same shell.
+
+```bash
+name="$route/expert_split"
+build/bin/expert_split time "$MODEL" "$route/inputs" > "$name.csv"
+nsys profile -o "$name" --trace=cuda,nvtx --cuda-graph-trace=node \
+    --sample=none --cpuctxsw=none --capture-range=cudaProfilerApi --capture-range-end=stop \
+    build/bin/expert_split profile "$MODEL" "$route/inputs" > "$name.log" 2>&1
+nsys export --type=sqlite -o "$name.sqlite" "$name.nsys-rep"
+python3 -B benches/xavier/split_compare.py "$name.csv" "$name.log" "$name.sqlite" \
+    --chain "$route/chain_lab.csv"
+```
+
+For each trial, the program checks that both halves cover each original route once. It compares every FP32 value to its original slot, including zeros for masked slots. It runs two orders. Each timing uses the median of eleven samples. A sample contains twelve synchronized evaluations for one and three rows, and one evaluation for the three prefill widths.
+
+* `stripe` assigns even and odd IDs to different devices and can use separate sets of weights. The test keeps the full weight tensors and masks the unused IDs.
+* `greedy` assigns each whole expert to one of the devices according to its current batch load. This requires access to every expert on each device. It estimates work in units of sixteen columns for prompt processing.
+* `slots` gives each side four of the eight choices for each token and retains the eight-slot layout. `packed` stores only the four active choices. `tokens` divides the input rows in half. These require all weights on both devices. The last two apply only to prefill.
+
+The comparison uses the slower side in each layer format after averaging the forward and reverse passes. It weights the three layer samples by 16, 8 and 15 for full prompt projections, and 16, 8 and 16 for short steps. It excludes the shared expert, router, reduction and network. A deployment also pays for packing, synchronization at every layer, and transport in both directions. Combining sums on the peer may change floating-point rounding. Returning every individual output preserves the option to reduce the eight original slots in order.
