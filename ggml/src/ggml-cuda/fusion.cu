@@ -11,11 +11,7 @@
 #include "gated_delta_net.cuh"
 #include "inkling2.cuh"
 #include "mm.cuh"
-#if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
-bool sm72_lt_pair(ggml_backend_cuda_context &,ggml_tensor *,const ggml_tensor *,ggml_tensor *);
-bool sm72_rms_sequence(ggml_backend_cuda_context & ctx, ggml_tensor * post, ggml_tensor * weighted,
-                       ggml_tensor * sum, ggml_tensor * pre, ggml_tensor * dst);
-#endif
+#include "sm72-dense.cuh"
 #include "mmq-few.cuh"
 #include "mmvf.cuh"
 #include "mmvq.cuh"

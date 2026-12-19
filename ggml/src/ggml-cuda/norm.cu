@@ -6,11 +6,8 @@
 #include "norm.cuh"
 #include "convert.cuh"
 #include "mmvq.cuh"
+#include "sm72-dense.cuh"
 #include <cstdint>
-
-#if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
-bool sm72_lt_norm(ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, ggml_tensor *, ggml_tensor *, float);
-#endif
 
 template <int block_size, bool do_multiply = false, bool do_add = false>
 static __global__ void norm_f32(const float * x,

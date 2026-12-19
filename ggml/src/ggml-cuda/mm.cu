@@ -2,6 +2,7 @@
 #include "common-context.cuh"
 #include "common-reduce.cuh"
 #include "mm.cuh"
+#include "sm72-dense.cuh"
 #include "convert.cuh"
 #include "fp8.cuh"
 #include "unary.cuh"
@@ -1150,7 +1151,6 @@ static __global__ void sm72_lt_swiglu(const int * __restrict__ up,const int * __
     }
 }
 
-bool sm72_lt_norm(ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, ggml_tensor *, ggml_tensor *, float);
 // Keep the same sum order as the vectorized 1024-thread RMS kernel.
 // The FP32 result remains available to every graph consumer. In parallel,
 // produce one signed activation matrix in cuBLASLt COL4_4R2_8C layout.
@@ -1221,9 +1221,6 @@ static __global__ void __launch_bounds__(1024) sm72_rms_pack(
     }
 #endif
 }
-
-bool sm72_rms_sequence(ggml_backend_cuda_context & ctx, ggml_tensor * post, ggml_tensor * weighted,
-                       ggml_tensor * sum, ggml_tensor * pre, ggml_tensor * dst);
 
 static bool sm72_rms_valid(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_tensor * mul,
                            const ggml_tensor * dst, const ggml_tensor * scratch) {
@@ -1303,8 +1300,6 @@ bool sm72_lt_norm(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const 
     ctx.convert_scratch_set(scratch, valid, GGML_TYPE_I8);
     return true;
 }
-
-bool sm72_lt_saved(const ggml_tensor * w, cudaStream_t stream, float2 ** gains, unsigned ** codes);
 
 template<int Words, bool Alternate>
 static void sm72_lt_materialize(const ggml_tensor * w, cudaStream_t stream, float2 *& gain, unsigned *& data) {
