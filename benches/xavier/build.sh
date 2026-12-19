@@ -35,7 +35,7 @@ done
     -Xptxas=-v -I"$include" benches/xavier/dense_layout.cu -lcublas -lcublasLt -ldl -o "$bin/dense_layout"
 
 # Optional microbenchmarks require a Muse Q4_K GGUF at run time.
-for unit in stream_probe tight_probe; do
+for unit in stream_probe tight_probe verify_probe; do
     "${NVCC:-$cuda/bin/nvcc}" -ccbin "${CXX:-g++}" -std=c++17 -O3 -arch=sm_72 --use_fast_math \
         -Xptxas=-v -Iggml/include -I"$include" "benches/xavier/$unit.cu" \
         -L"$bin" -Xlinker -rpath -Xlinker "$bin" -lggml-base -lcublas -ldl -o "$bin/$unit"
