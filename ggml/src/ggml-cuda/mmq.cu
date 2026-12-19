@@ -6,6 +6,134 @@
 
 #include <climits>
 #include <cstdint>
+#include <type_traits>
+
+#if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// Xavier prompt path. Keep GGUF weights packed until they reach registers.
+// A half-warp pair covers eight rows. Each group of four lanes handles four
+// adjacent K values, and the four m8n8k4 products are combined at the end.
+static __device__ __forceinline__ unsigned sm72_half_bits(half2 x) {
+    unsigned v;
+    memcpy(&v, &x, sizeof(v));
+    return v;
+}
+
+static __device__ __forceinline__ half2 sm72_half2(unsigned x) {
+    half2 v;
+    memcpy(&v, &x, sizeof(v));
+    return v;
+}
+
+static __device__ __forceinline__ unsigned sm72_load4(const uint8_t *p) {
+    const uint16_t *s = reinterpret_cast<const uint16_t *>(p);
+    return unsigned(s[0]) | unsigned(s[1]) << 16;
+}
+
+static __device__ __forceinline__ uint2 sm72_decode4(const block_q6_K &w, int h, int g) {
+    const int s = (h/2) % 4;
+    const int offset = (h%2)*16 + 4*g;
+    const unsigned lo = sm72_load4(w.ql + (h/8)*64 + (s%2)*32 + offset);
+    const unsigned hi = sm72_load4(w.qh + (h/8)*32 + offset);
+    const unsigned q = ((lo >> (4*(s/2))) & 0x0f0f0f0fU) | (((hi >> (2*s)) & 0x03030303U) << 4);
+    const half2 d = __half2half2(__hmul(w.d, __int2half_rn(int(w.scales[h]))));
+    // 0x6400 + q is 1024+q in IEEE half. Remove the common offset and zero point.
+    const half2 offset2 = __float2half2_rn(1056.0f);
+    const half2 a = sm72_half2(__byte_perm(q,0x64,0x4140));
+    const half2 b = sm72_half2(__byte_perm(q,0x64,0x4342));
+    return make_uint2(sm72_half_bits(__hmul2(__hsub2(a,offset2),d)),
+                      sm72_half_bits(__hmul2(__hsub2(b,offset2),d)));
+}
+
+static __device__ __forceinline__ uint2 sm72_decode4(const block_q5_K &w, int h, int g) {
+    const int s = h/2;
+    const int offset = (h%2)*16 + 4*g;
+    const unsigned lo = sm72_load4(w.qs + (s/2)*32 + offset);
+    const unsigned hi = sm72_load4(w.qh + offset);
+    const unsigned q = ((lo >> (4*(s%2))) & 0x0f0f0f0fU) | (((hi >> s) & 0x01010101U) << 4);
+    const int scale = s < 4 ? w.scales[s] & 63 : (w.scales[s+4] & 15) | ((w.scales[s-4] >> 6) << 4);
+    const int bias  = s < 4 ? w.scales[s+4] & 63 : (w.scales[s+4] >> 4) | ((w.scales[s] >> 6) << 4);
+    const half2 d = __half2half2(__hmul(__low2half(w.dm), __int2half_rn(scale)));
+    const half2 m = __half2half2(__hmul(__high2half(w.dm), __int2half_rn(-bias)));
+    const half2 offset2 = __float2half2_rn(1024.0f);
+    const half2 a = sm72_half2(__byte_perm(q,0x64,0x4140));
+    const half2 b = sm72_half2(__byte_perm(q,0x64,0x4342));
+    return make_uint2(sm72_half_bits(__hfma2(__hsub2(a,offset2),d,m)),
+                      sm72_half_bits(__hfma2(__hsub2(b,offset2),d,m)));
+}
+
+static __device__ __forceinline__ void sm72_mma4(float *d, const uint2 a, const uint2 b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    asm("mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, {%0,%1,%2,%3,%4,%5,%6,%7};"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]),
+          "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7])
+        : "r"(a.x), "r"(a.y), "r"(b.x), "r"(b.y));
+#endif
+}
+
+// Gather and pack FP32 activations in groups of 16 K values per sorted column.
+// The map's unused tail is zeroed by the caller for skipped experts.
+static __global__ void sm72_pack_mma(const float4 * __restrict__ src, const int * __restrict__ ids,
+        uint2 * __restrict__ out, int k, int n) {
+    const int col = blockIdx.y*16 + threadIdx.y;
+    if (col >= n) return;
+    const int x = blockIdx.x*32 + threadIdx.x;
+    const float4 v = src[ids[col]*(k/4) + x];
+    out[(x/4*n + col)*4 + x%4] = make_uint2(sm72_half_bits(__floats2half2_rn(v.x,v.y)),
+                                            sm72_half_bits(__floats2half2_rn(v.z,v.w)));
+}
+
+template<typename W, int J, int Rows>
+static __global__ void __launch_bounds__(128, 2) sm72_routed_mma(
+        const W * __restrict__ weights, const uint2 * __restrict__ y,
+        const int * __restrict__ dst_ids, const ggml_cuda_mm_id_tile_spec * __restrict__ tiles,
+        float * __restrict__ dst, int k, int m, int n) {
+    const auto spec = tiles[blockIdx.y];
+    if (spec.col_low >= spec.col_high) return;
+    const int count = spec.col_high-spec.col_low;
+    const int lane = threadIdx.x;
+    const int group = (lane/4)%4;
+    const int local = lane%4 + (lane/16)*4;
+    const int row0 = (blockIdx.x*4 + threadIdx.y)*Rows*8;
+    const int blocks = k/256;
+    const int base = (spec.expert*m + row0 + local)*blocks;
+    constexpr int Cols = J/8;
+    float acc[Rows][Cols][8] = {};
+    const uint2 * b = y + (spec.col_low + min(local,count-1))*4 + group;
+    for (int ib=0; ib<blocks; ++ib) {
+#pragma unroll
+        for (int h=0; h<16; h++) {
+            uint2 a[Rows];
+#pragma unroll
+            for (int i=0; i<Rows; i++) {
+                a[i] = sm72_decode4(weights[base+i*8*blocks+ib], h, group);
+            }
+#pragma unroll
+            for (int j=0; j<Cols; ++j) {
+                const uint2 v = b[((ib*16+h)*n + min(j*8, max(0,count-1-local)))*4];
+#pragma unroll
+                for (int i=0; i<Rows; ++i) sm72_mma4(acc[i][j], a[i], v);
+            }
+        }
+    }
+#pragma unroll
+    for (int j=0; j<Cols; ++j) {
+#pragma unroll
+        for (int i=0; i<Rows; ++i) {
+#pragma unroll
+            for (int l=0; l<8; ++l) {
+                float val = acc[i][j][l];
+                val += __shfl_xor_sync(0xffffffffU,val,4);
+                val += __shfl_xor_sync(0xffffffffU,val,8);
+                const int c = j*8 + (lane & 2) + (l & 5);
+                const int r = row0 + i*8 + (local & ~2) + (l & 2);
+                if (group==0 && c<count) dst[dst_ids[spec.col_low+c]*m+r] = val;
+            }
+        }
+    }
+}
+#endif
+
 
 static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream, const ggml_prec prec_src1) {
     switch (args.type_x) {
@@ -242,6 +370,53 @@ void ggml_cuda_mul_mat_q(
     const int64_t s03 = src0->nb[3] / ts_src0;
     const int64_t s3  =  dst->nb[3] / ts_dst;
 
+#if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    // Scope the treatment to contiguous router matrices in Qwen4. The
+    // original MMQ implementation handles every other case.
+    const bool expert_72 = cc==720 && ids && !fusion && ne02==256 && ne03==1 &&
+        ne13==1 && ne1==8 && ne12>=32 && ne12<=2048 && ids->ne[0]==8 &&
+        ((ne00==2048 && ne01==512 && ne11==1) || (ne00==512 && ne01==2048 && ne11==8)) &&
+        (src0->type==GGML_TYPE_Q5_K || src0->type==GGML_TYPE_Q6_K) &&
+        src1->type==GGML_TYPE_F32 && dst->type==GGML_TYPE_F32 &&
+        ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst) &&
+        (uintptr_t(src1->data) & 15U)==0 && nb0==sizeof(float);
+    static const int mma72 = std::getenv("GGML_CUDA_SM72_MMA") ? std::atoi(std::getenv("GGML_CUDA_SM72_MMA")) : 0;
+    static const int width72 = std::getenv("GGML_CUDA_SM72_WIDTH") ? std::atoi(std::getenv("GGML_CUDA_SM72_WIDTH")) : 0;
+    const bool use_mma72 = expert_72 && (mma72 & (ne00==512 ? 4 : src0->type==GGML_TYPE_Q5_K ? 1 : 2));
+    if (use_mma72) {
+        const int J = width72 ? width72 : ne12 > 512 ? 32 : 16;
+        GGML_ASSERT(J==8 || J==16 || J==32);
+        const int n = ne12*8;
+        const int ntiles = ggml_cuda_mm_ids_n_tiles(ne02,n,J);
+        ggml_cuda_pool_alloc<int32_t> src_map(ctx.pool(),n), dst_map(ctx.pool(),n);
+        ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> tiles(ctx.pool(),ntiles);
+        ggml_cuda_pool_alloc<uint2> packed(ctx.pool(),size_t(n)*ne00/4);
+        CUDA_CHECK(cudaMemsetAsync(src_map.get(),0,n*sizeof(int),stream));
+        ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data,src_map.get(),dst_map.get(),tiles.get(),
+            ne02,ne12,8,ne11,J,ids->nb[1]/sizeof(int),ne11,false,dst_d,ne0,s1,s2,dst->type,stream);
+        sm72_pack_mma<<<dim3(ne00/128,(n+15)/16),dim3(32,16),0,stream>>>(
+            (const float4 *) src1->data,src_map.get(),packed.get(),ne00,n);
+        const auto launch = [&](auto *weights, auto width) {
+            constexpr int W = decltype(width)::value;
+            constexpr int Rows = 2;
+            sm72_routed_mma<std::remove_pointer_t<decltype(weights)>,W,Rows>
+                <<<dim3(ne01/(4*8*Rows),ntiles),dim3(32,4),0,stream>>>
+                (weights,packed.get(),dst_map.get(),tiles.get(),(float *) dst_d,ne00,ne01,n);
+        };
+        const auto dispatch = [&](auto *weights) {
+            switch (J) {
+                case 8: launch(weights,std::integral_constant<int,8>{}); break;
+                case 16: launch(weights,std::integral_constant<int,16>{}); break;
+                case 32: launch(weights,std::integral_constant<int,32>{}); break;
+            }
+        };
+        if (src0->type == GGML_TYPE_Q5_K) dispatch((const block_q5_K *) src0_d);
+        else dispatch((const block_q6_K *) src0_d);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+#endif
+
     const bool fallback = ggml_cuda_mmq_needs_fallback(ne01);
 
     // With fusion dst can be the GLU output, not a MUL_MAT; the src1 precision requested by the fused MUL_MATs is in the fusion args.
@@ -270,6 +445,13 @@ void ggml_cuda_mul_mat_q(
         J_best = ggml_cuda_mmq_get_J_best(src0->type, ncols_opt, fallback, cc, smpbo, prec_src1, &nthreads_best);
     }
     GGML_ASSERT(J_best > 0);
+#if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (expert_72 && width72) {
+        const int tile = ggml_cuda_mmq_get_J_best(src0->type,width72,fallback,cc,smpbo,prec_src1,&nthreads_best);
+        GGML_ASSERT(tile==width72);
+        J_best = tile;
+    }
+#endif
 
     // A tile of size J can read in at most J - 1 extra columns.
     // For simplicity, round up the padding of a full tile to a multiple of the number of bytes that nthreads can load in parallel.
