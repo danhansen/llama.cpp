@@ -68,6 +68,161 @@ static __device__ __forceinline__ float gdn_rms_norm_scale(const float * row, co
     return rsqrtf(tmp / 128 + eps);
 }
 
+
+#if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// Output-only evaluation of a scalar-decay GDN step (ReplaySSM, Eqs. 10
+// and 11). Each CTA owns complete columns and shares all key inner
+// products across them. Only overflow reconstructs the committed state.
+template<int N, int Warps, bool Normalize>
+static __global__ void __launch_bounds__(32*Warps, 2) sm72_replay_output(
+        const float * q, const float * k, const float * v, const float * g, const float * b,
+        const float * state, float * output, float * checkpoint, int heads, int key_heads,
+        int sq1, int sq2, int sq3, int sv1, int sv2, int sv3, int sb1, int sb2, int sb3,
+        float scale, gdn_replay_args rep) {
+    static_assert(N > 0 && N <= 3 && Warps >= N && 32 % Warps == 0);
+    constexpr int Columns = 4*Warps;
+    const int lane = threadIdx.x, warp = threadIdx.y;
+    const int head = blockIdx.x, seq = blockIdx.y, key_head = head % key_heads;
+    const int start = blockIdx.z*Columns;
+    const int local = warp*4 + lane/8, col = start + local, sub = lane%8;
+    const int offset = ((seq*heads+head)*128+col)*128;
+    const int cursor = rep.n_rep[seq];
+    const int count = cursor & 255, bank = (cursor >> 8)&1, limit = rep.n_pend/2;
+    const int base = bank*limit;
+    const bool flush = count+N > limit;
+    const int h = flush ? 0 : count;
+    const int next = flush ? (1-bank)*limit : base+count;
+    const float * pk = rep.pk + seq*rep.sk3 + key_head*rep.sk1 + base*rep.sk2;
+    const float * pv = rep.pv + seq*rep.sv3 + head*rep.sv1 + base*rep.sv2;
+    const float * pa = rep.pgb + seq*rep.sg3 + head*rep.sg1 + base*rep.sg2;
+
+    __shared__ float4 keys[N][32], queries[N][32];
+    __shared__ float alpha[N], beta[N], suffix[33];
+    __shared__ float2 coefficients[N][32+N];
+    __shared__ float correction[32][Columns];
+
+    float s[16];
+    sm72_replay_load(s, state+offset, sub);
+    if (warp < N) {
+        const int t = warp;
+        const int pos = seq*sq3 + t*sq2 + key_head*sq1;
+        const float * qt = q + pos, * kt = k + pos;
+        float qscale = 1, kscale = 1;
+        if constexpr (Normalize) {
+            qscale = gdn_rms_norm_scale(qt,lane,rep.eps);
+            kscale = gdn_rms_norm_scale(kt,lane,rep.eps);
+        }
+        float uq[4], uk[4];
+#pragma unroll
+        for (int i=0; i<4; ++i) {
+            const int x = lane/8*32 + lane%8 + i*8;
+            uq[i] = Normalize ? (qt[x]*qscale)*rep.qk_scale : qt[x];
+            uk[i] = Normalize ? (kt[x]*kscale)*rep.qk_scale : kt[x];
+        }
+        const float4 packed = make_float4(uk[0],uk[1],uk[2],uk[3]);
+        keys[t][lane] = packed;
+        queries[t][lane] = make_float4(uq[0],uq[1],uq[2],uq[3]);
+        if (start == 0 && head < key_heads) {
+            float * row = rep.st[0] + seq*rep.sk3 + (next+t)*rep.sk2 + head*rep.sk1;
+            reinterpret_cast<float4 *>(row)[lane] = packed;
+        }
+        if (lane==0) {
+            const int i = seq*sb3+t*sb2+head*sb1;
+            float decay=g[i], rate=b[i];
+            if constexpr (Normalize) {
+                const float z=decay+rep.dt[head];
+                decay=(z>20.f ? z : log1pf(expf(z)))*rep.a[head];
+                rate=1.f/(1.f+expf(-rate));
+            }
+            beta[t]=rate;
+            alpha[t]=expf(decay);
+            if (start==0) rep.st[2][seq*rep.sg3+(next+t)*rep.sg2+head*rep.sg1]=alpha[t];
+        }
+    }
+    if (warp==N) {
+        float x=lane<h ? pa[lane*rep.sg2] : 1.f;
+#pragma unroll
+        for (int i=1; i<32; i*=2) {
+            const float t=__shfl_down_sync(0xffffffffu,x,i);
+            if (lane+i<32) x*=t;
+        }
+        const float after=__shfl_down_sync(0xffffffffu,x,1);
+        suffix[lane]=lane==31?1.f:after;
+        if (lane==0) suffix[32]=x;
+    }
+    for (int j=warp; j<h; j+=Warps) {
+        for (int c=lane; c<Columns; c+=32) correction[j][c]=pv[j*rep.sv2+start+c];
+    }
+
+    if (flush) {
+        for (int j=0; j<count; ++j) {
+            float key[16];
+            sm72_replay_load(key,pk+j*rep.sk2,sub);
+            const float u=pv[j*rep.sv2+col], a=pa[j*rep.sg2];
+#pragma unroll
+            for (int i=0; i<16; ++i) s[i]=a*s[i]+u*key[i];
+        }
+    }
+    if (flush || state!=checkpoint) sm72_replay_store(checkpoint+offset,s,sub);
+    __syncthreads();
+
+    // Each key contributes to later corrections and to the readout of
+    // the current and later queries. Never divide by a cumulative decay.
+    for (int j=warp; j<h+N; j+=Warps) {
+        const float4 w=j<h ? reinterpret_cast<const float4 *>(pk+j*rep.sk2)[lane] : keys[j-h][lane];
+        float product=j<h ? suffix[j] : 1.f;
+#pragma unroll
+        for (int t=0; t<N; ++t) {
+            if (j<h+t) product*=alpha[t];
+            const float4 kt=keys[t][lane], qt=queries[t][lane];
+            const float wk=warp_reduce_sum<32>(w.x*kt.x+w.y*kt.y+w.z*kt.z+w.w*kt.w);
+            const float wq=warp_reduce_sum<32>(w.x*qt.x+w.y*qt.y+w.z*qt.z+w.w*qt.w);
+            if (lane==0) coefficients[t][j]=make_float2(product*wk,product*wq);
+        }
+    }
+    __syncthreads();
+    float u[N], product=suffix[32];
+#pragma unroll
+    for (int t=0; t<N; ++t) {
+        float dk=0.f, dq=0.f;
+        product*=alpha[t];
+#pragma unroll
+        for (int r=0; r<4; ++r) {
+            const float4 a=keys[t][8*r+sub], z=queries[t][8*r+sub];
+            dk+=s[4*r]*a.x;
+            dk+=s[4*r+1]*a.y;
+            dk+=s[4*r+2]*a.z;
+            dk+=s[4*r+3]*a.w;
+            dq+=s[4*r]*z.x;
+            dq+=s[4*r+1]*z.y;
+            dq+=s[4*r+2]*z.z;
+            dq+=s[4*r+3]*z.w;
+        }
+        dk*=product;
+        dq*=product;
+        for (int j=sub; j<h; j+=8) {
+            const float2 weight=coefficients[t][j];
+            const float value=correction[j][local];
+            dk+=weight.x*value;
+            dq+=weight.y*value;
+        }
+        dk=warp_reduce_sum<8>(dk);
+        dq=warp_reduce_sum<8>(dq);
+#pragma unroll
+        for (int j=0; j<t; ++j) {
+            const float2 weight=coefficients[t][h+j];
+            dk+=weight.x*u[j];
+            dq+=weight.y*u[j];
+        }
+        u[t]=beta[t]*(v[seq*sv3+t*sv2+head*sv1+col]-dk);
+        if (sub==0) {
+            rep.st[1][seq*rep.sv3+(next+t)*rep.sv2+head*rep.sv1+col]=u[t];
+            output[((seq*N+t)*heads+head)*128+col]=(dq+coefficients[t][h+t].y*u[t])*scale;
+        }
+    }
+}
+#endif
+
 // T: type of q, k and v
 #if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 // On Xavier the normal GDN prologue repeats both RMS reductions for
@@ -707,6 +862,26 @@ static void ggml_cuda_op_gated_delta_net_t(
                 rep.dt = pro->dt;
                 rep.a = pro->a;
             }
+
+#if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+            if (rep.keep) {
+                const auto dispatch = [&](auto size, auto normalize) {
+                    constexpr int N = decltype(size)::value;
+                    constexpr int Warps = 8;
+                    constexpr bool Norm = decltype(normalize)::value;
+                    sm72_replay_output<N,Warps,Norm><<<dim3(H,n_seqs,32/Warps),dim3(32,Warps),0,stream>>>(
+                        q_d,k_d,v_d,g_d,b_d,s_d,dst_d,state_d,H,neqk1,sq1,sq2,sq3,sv1,sv2,sv3,sb1,sb2,sb3,scale,rep);
+                };
+                const auto run_output = [&](auto norm) {
+                    if (n_tokens == 1) dispatch(std::integral_constant<int,1>{},norm);
+                    if (n_tokens == 2) dispatch(std::integral_constant<int,2>{},norm);
+                    if (n_tokens == 3) dispatch(std::integral_constant<int,3>{},norm);
+                };
+                if (pro) run_output(std::true_type{}); else run_output(std::false_type{});
+                CUDA_CHECK(cudaGetLastError());
+                return;
+            }
+#endif
             const dim3 grid(H,n_seqs,8), block(32,4);
             const auto run = [&](auto mode) {
                 constexpr bool normalize = decltype(mode)::value;
