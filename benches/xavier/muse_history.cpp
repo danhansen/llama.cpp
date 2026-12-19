@@ -45,7 +45,8 @@ void score(const float * logits, int vocab, int next, int depth, int step, int p
 }
 
 int main(int argc,char ** argv) try {
-    require(argc==6,"muse_history MODE MODEL SOURCE BATCH LOGITS");
+    const bool slot = argc==7 && std::string(argv[6])=="--slot";
+    require(argc==6 || slot,"muse_history MODE MODEL SOURCE BATCH LOGITS [--slot]");
     const std::string mode=argv[1];
     require(mode=="direct" || mode=="verify","mode");
     const int prompt=std::stoi(argv[4]);
@@ -80,6 +81,12 @@ int main(int argc,char ** argv) try {
     cp.n_ctx = 32768;
     cp.n_batch = cp.n_ubatch = prompt;
     cp.n_rs_seq = 0;
+    if (slot) {
+        // Match a single text slot. A full-size SWA allocation occupies about
+        // 1.1 GiB more and can prevent the direct projection cache from loading.
+        cp.swa_full = false;
+        cp.kv_unified = false;
+    }
     const int max_outputs = 16;
     cp.n_outputs_max = cp.n_outputs_max_per_seq = max_outputs;
     cp.n_threads = cp.n_threads_batch = 4;
@@ -90,6 +97,21 @@ int main(int argc,char ** argv) try {
     auto * mem = llama_get_memory(ctx);
     auto * batch = llama_batch_ext_init(ctx);
     require(mem && batch, "batch");
+
+    // Use the first input ID to populate immutable layouts, then remove all
+    // sequences. Both control and candidate run this prelude before scoring.
+    if (slot) {
+        llama_batch_ext_clear(batch);
+        llama_pos p=0;
+        const int idx=llama_batch_ext_add_token(batch,0,tokens[0]);
+        require(idx>=0 && llama_batch_ext_set_pos(batch,idx,&p) &&
+                llama_batch_ext_set_output_logits(batch,idx,true),"warmup input");
+        require(llama_process(ctx,LLAMA_PROCESS_TYPE_DECODE,batch)==0,"warmup");
+        llama_synchronize(ctx);
+        llama_memory_clear(mem,true);
+        llama_synchronize(ctx);
+        require(llama_memory_seq_pos_max(mem,0)==-1,"empty after warmup");
+    }
 
     std::puts("depth,offset,position,width,vocab,next,top1,hash,nll,input_hash");
     int pos=0;
