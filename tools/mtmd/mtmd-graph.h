@@ -21,6 +21,9 @@ struct build_vit_opts {
 
     // whether to skip the automatic post-layernorm (model.post_ln_w) applied at the end
     bool skip_post_ln = false;
+
+    // Optional equal, independent windows in layers marked by attn_mask_layers.
+    int64_t window_tokens = 0;
 };
 
 struct mtmd_graph {

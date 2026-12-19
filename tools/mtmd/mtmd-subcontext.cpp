@@ -1495,18 +1495,20 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                 set_input_i32("muse_glimmer_pos_w",    rpos_w);
                 set_input_i32("muse_glimmer_pos_h",    rpos_h);
 
-                // block-diagonal window mask (permuted order)
-                std::vector<float> sp_mask((size_t) n_tok * n_tok, -INFINITY);
-                {
-                    int off = 0;
-                    for (int s : sp_slens) {
-                        for (int a = 0; a < s; a++)
-                            for (int b = 0; b < s; b++)
-                                sp_mask[(size_t) (off + a) * n_tok + (off + b)] = 0.0f;
-                        off += s;
+                // Uniform independent windows need no block-diagonal mask.
+                if (ggml_graph_get_tensor(gf, get_attn_mask_name(0).c_str())) {
+                    std::vector<float> sp_mask((size_t) n_tok * n_tok, -INFINITY);
+                    {
+                        int off = 0;
+                        for (int s : sp_slens) {
+                            for (int a = 0; a < s; a++)
+                                for (int b = 0; b < s; b++)
+                                    sp_mask[(size_t) (off + a) * n_tok + (off + b)] = 0.0f;
+                            off += s;
+                        }
                     }
+                    set_input_attn_mask(sp_mask);
                 }
-                set_input_attn_mask(sp_mask);
 
                 // pixel-shuffle gather (raster order, after optional video pf x pf average pool): f*f spatial neighbours grouped
                 const int pf = imgs.is_video ? hparams.video_pool_factor : 1;

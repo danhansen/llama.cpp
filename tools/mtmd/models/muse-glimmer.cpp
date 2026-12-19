@@ -99,6 +99,16 @@ ggml_cgraph * mtmd_graph_muse_glimmer::build() {
 
     build_vit_opts opts;
     opts.attn_mask_layers = std::move(attn_mask_layers);
+    // Patches are already grouped by window. A partial edge is OK
+    // if it is the only window in that dimension. Keep the masked
+    // implementation for a mix of larger and smaller windows.
+    const char * windows = std::getenv("GGML_CUDA_SM72_VISION_WINDOW");
+    if (windows && std::atoi(windows) == 1 && n_per_side > 0 &&
+            (n_patches_x <= n_per_side || n_patches_x % n_per_side == 0) &&
+            (n_patches_y <= n_per_side || n_patches_y % n_per_side == 0)) {
+        opts.window_tokens = std::min(n_patches_x, n_per_side) * std::min(n_patches_y, n_per_side);
+    }
+
 
     // pre_ln, per-layer transformer, post_ln (all inside build_vit); reference uses exact (erf) GELU
     x = build_vit(x, n_tok, NORM_TYPE_NORMAL, FFN_GELU_ERF, nullptr, add_pos, opts);

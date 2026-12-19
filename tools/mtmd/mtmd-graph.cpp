@@ -252,6 +252,19 @@ ggml_tensor * mtmd_graph::build_vit(
                 cb(Vcur, "Vcur_normed", il);
             }
 
+            // Window-major inputs can use the batch dimension of attention.
+            // Keep every linear projection at its original batch width. Apply
+            // rotary positions before partitioning and restore order on flatten.
+            if (opts.window_tokens > 0 && attn_mask != nullptr && B == 1) {
+                const int64_t window = opts.window_tokens;
+                GGML_ASSERT(n_pos % window == 0);
+                const int64_t groups = n_pos / window;
+                Qcur = ggml_reshape_4d(ctx0, Qcur, d_head, n_head,    window, groups);
+                Kcur = ggml_reshape_4d(ctx0, Kcur, d_head, n_head_kv, window, groups);
+                Vcur = ggml_reshape_4d(ctx0, Vcur, d_head, n_head_kv, window, groups);
+                attn_mask = nullptr;
+            }
+
             // build_attn returns a flat 2D [n_embd, n_pos*B]
             cur = build_attn(layer.o_w, layer.o_b,
                 Qcur, Kcur, Vcur, attn_mask, kq_scale, il);
