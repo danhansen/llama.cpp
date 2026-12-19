@@ -329,13 +329,13 @@ static __device__ __forceinline__ void sm72_imma_k16(sm72_acc8 &acc,
 }
 #endif
 
-template<typename W,int J,bool Pair>
+template<typename W,int J,bool Pair,bool QuantOut=false>
 static __global__ void __launch_bounds__(128,3) sm72_imma_moe(
         const W * __restrict__ w, const W * __restrict__ gate,
         const uint4 * __restrict__ y, const float4 * __restrict__ scales,
         const int * __restrict__ dst_ids,
         const ggml_cuda_mm_id_tile_spec * __restrict__ tiles, float * __restrict__ dst,
-        int k, int m, int tile_parts) {
+        int k, int m, int tile_parts, unsigned *next=nullptr, float *next_d=nullptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 720
     const auto spec=tiles[blockIdx.y];
     if (spec.col_low>=spec.col_high) return;
@@ -420,6 +420,54 @@ static __global__ void __launch_bounds__(128,3) sm72_imma_moe(
             }
         }
     }
+    if constexpr (QuantOut) {
+        // Each four-warp block covers exactly one Q8 activation block.
+        // Combine eight row maxima locally, then the four warp maxima.
+        // The down kernel reads the same expert and tile order directly.
+        static_assert(Pair);
+        __shared__ float peak[Parts][4][16];
+        const int g=lane%4;
+#pragma unroll
+        for (int j=0;j<Parts;++j) {
+#pragma unroll
+            for (int c=0;c<4;++c) {
+                result[j][0][c]*=ggml_cuda_op_silu_single(result[j][1][c]);
+                float a=fabsf(result[j][0][c]);
+#pragma unroll
+                for(int l=16;l>=4;l/=2) a=fmaxf(a,__shfl_xor_sync(0xffffffffu,a,l));
+                if(lane<4) peak[j][threadIdx.y][4*g+c]=a;
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int j=0;j<Parts;++j) {
+            const int pos=(blockIdx.y*tile_parts+j)*16+blockIdx.x;
+            float v[4];
+#pragma unroll
+            for(int c=0;c<4;++c) {
+                const int idx=4*g+c;
+                const float a=fmaxf(fmaxf(peak[j][0][idx],peak[j][1][idx]),fmaxf(peak[j][2][idx],peak[j][3][idx]));
+                if (threadIdx.y==0 && lane<4) next_d[pos*16+idx]=a*(1.f/127.f);
+                v[c]=result[j][0][c]*(a==0?0.f:__fdiv_rn(127.f,a));
+            }
+            const unsigned per_row=sm72_pack4_rn(make_float4(v[0],v[1],v[2],v[3]),1.f);
+            // Transpose the four bytes from four rows into one word
+            // per output column for the subsequent signed IMMA.
+            const int base=(lane&16)+g;
+            const unsigned a=__shfl_sync(0xffffffffu,per_row,base);
+            const unsigned b=__shfl_sync(0xffffffffu,per_row,base+4);
+            const unsigned c=__shfl_sync(0xffffffffu,per_row,base+8);
+            const unsigned d=__shfl_sync(0xffffffffu,per_row,base+12);
+            const int column=(lane/4)%4;
+            const unsigned perm=0x40u+0x11u*column;
+            const unsigned word=__byte_perm(__byte_perm(a,b,perm),__byte_perm(c,d,perm),0x5410);
+            const int col=2*g+column%2;
+            const int chunk=2*threadIdx.y+lane/16;
+            const int out=(pos*32+col*4+chunk%4)*4+chunk/4+2*(column/2);
+            next[out]=word;
+        }
+        return;
+    }
 #pragma unroll
     for(int j=0;j<Parts;++j) {
 #pragma unroll
@@ -435,6 +483,68 @@ static __global__ void __launch_bounds__(128,3) sm72_imma_moe(
 #else
     NO_DEVICE_CODE;
 #endif
+}
+#endif
+
+#if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// Callback from the four-node graph match in fusion.cu.
+bool sm72_try_routed_chain(ggml_backend_cuda_context &ctx, const ggml_tensor *up,
+        const ggml_tensor *gate, ggml_tensor *down);
+bool sm72_try_routed_chain(ggml_backend_cuda_context &ctx, const ggml_tensor *up,
+        const ggml_tensor *gate, ggml_tensor *down) {
+    const auto *w=up->src[0], *x=up->src[1], *d=down->src[0], *ids=up->src[2];
+    const int n=x->ne[2];
+    const bool q5=w->type==GGML_TYPE_Q5_K;
+    static const int mask=std::getenv("GGML_CUDA_SM72_MMA")?std::atoi(std::getenv("GGML_CUDA_SM72_MMA")):0;
+    static const int im=std::getenv("GGML_CUDA_SM72_INT8")?std::atoi(std::getenv("GGML_CUDA_SM72_INT8")):7;
+    static const int width=std::getenv("GGML_CUDA_SM72_WIDTH")?std::atoi(std::getenv("GGML_CUDA_SM72_WIDTH")):0;
+    const int want=4|(q5?1:2);
+    const int J=width?width:n>256?32:16;
+    static const bool chain=!std::getenv("GGML_CUDA_SM72_CHAIN") || std::atoi(std::getenv("GGML_CUDA_SM72_CHAIN"))!=0;
+    if (!chain || (mask&im&want)!=want || (J!=16 && J!=32) || n<32 || n>2048 ||
+            ids->ne[1]!=n || ids->type!=GGML_TYPE_I32 || ids->nb[0]!=sizeof(int) || ids->nb[1]%sizeof(int) ||
+            ids->ne[2]!=1 || ids->ne[3]!=1 || ids->nb[1]<8*sizeof(int) || (uintptr_t(x->data)&15u) ||
+            ((uintptr_t(w->data)|uintptr_t(d->data)|uintptr_t(gate->src[0]->data))&7u)) return false;
+    const int ntiles=ggml_cuda_mm_ids_n_tiles(256,n*8,J);
+    const int parts=J/16;
+    cudaStream_t stream=ctx.stream();
+    ggml_cuda_pool_alloc<int32_t> srcmap(ctx.pool(),n*8), dstmap(ctx.pool(),n*8);
+    ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> tiles(ctx.pool(),ntiles);
+    const size_t cols=size_t(ntiles)*J;
+    ggml_cuda_pool_alloc<uint4> input(ctx.pool(),cols*2048/16);
+    ggml_cuda_pool_alloc<float> factors(ctx.pool(),cols*2048/32*(q5?2:1));
+    ggml_cuda_pool_alloc<uint4> hidden(ctx.pool(),cols*512/16);
+    ggml_cuda_pool_alloc<float> hscales(ctx.pool(),cols*512/32);
+    ggml_cuda_launch_mm_ids_helper((const int32_t *)ids->data,srcmap.get(),dstmap.get(),tiles.get(),
+            256,n,8,1,J,ids->nb[1]/sizeof(int),1,false,down->data,2048,2048,8*2048,GGML_TYPE_F32,stream);
+    ggml_cuda_pool_alloc<uint2> raw(ctx.pool(),size_t(n)*2048/8);
+    ggml_cuda_pool_alloc<float2> meta(ctx.pool(),size_t(n)*2048/32);
+    auto prepare=[&](auto kind){
+        constexpr bool Offset=decltype(kind)::value;
+        sm72_imma_token<Offset><<<dim3(4,(n+3)/4),dim3(128,4),0,stream>>>(
+            (const float4 *)x->data,nullptr,raw.get(),meta.get(),2048,n);
+        sm72_imma_gather<Offset><<<dim3(16,ntiles*parts),dim3(32,4),0,stream>>>(
+            raw.get(),meta.get(),srcmap.get(),tiles.get(),input.get(),factors.get(),parts);
+    };
+    if (q5)prepare(std::true_type{});else prepare(std::false_type{});
+    auto launch=[&](auto *weight,auto width_tag) {
+        constexpr int Width=decltype(width_tag)::value;
+        using T=std::remove_pointer_t<decltype(weight)>;
+        sm72_imma_moe<T,Width,true,true><<<dim3(16,ntiles),dim3(32,4),0,stream>>>(
+            weight,(const T *)gate->src[0]->data,input.get(),(const float4 *)factors.get(),
+            nullptr,tiles.get(),nullptr,2048,512,parts,(unsigned *)hidden.get(),hscales.get());
+        sm72_imma_moe<const block_q6_K,Width,false><<<dim3(32,ntiles),dim3(32,4),0,stream>>>(
+            (const block_q6_K *)d->data,nullptr,hidden.get(),(const float4 *)hscales.get(),
+            dstmap.get(),tiles.get(),(float *)down->data,512,2048,parts);
+    };
+    auto run=[&](auto *weight){
+        launch(weight,std::integral_constant<int,16>{});
+        if(J==32)launch(weight,std::integral_constant<int,32>{});
+    };
+    if(q5)run((const block_q5_K*)w->data);
+    else run((const block_q6_K*)w->data);
+    CUDA_CHECK(cudaGetLastError());
+    return true;
 }
 #endif
 

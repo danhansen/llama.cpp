@@ -271,6 +271,23 @@ static bool sm72_prompt_pair(const ggml_tensor * up, const ggml_tensor * gate,
 }
 
 // Buffer- and batch-size independent, so graph_optimize produces the same graph topology for every ubatch size (see #29986).
+// Only match the exact contiguous routed FFN. Keep the dependency check
+// independent of token count so allocation planning sees the same graph.
+extern bool sm72_try_routed_chain(ggml_backend_cuda_context &, const ggml_tensor *,
+        const ggml_tensor *, ggml_tensor *);
+static bool sm72_can_chain(const ggml_cgraph *graph,int i,const ggml_tensor *up,
+        const ggml_tensor *gate,const ggml_tensor *glu,int device) {
+    if (!sm72_prompt_pair(up,gate,glu,device) || i+3>=graph->n_nodes) return false;
+    const auto *down=graph->nodes[i+3];
+    if (down->op!=GGML_OP_MUL_MAT_ID || down->src[1]!=glu || down->src[2]!=up->src[2] ||
+            down->type!=GGML_TYPE_F32 || !ggml_is_contiguous(down) ||
+            down->ne[0]!=2048 || down->ne[1]!=8 || down->ne[2]!=up->src[1]->ne[2] ||
+            down->ne[3]!=1 || ggml_get_src_scale(down,0)) return false;
+    const auto *d=down->src[0];
+    return d->type==GGML_TYPE_Q6_K && d->ne[0]==512 && d->ne[1]==2048 &&
+           d->ne[2]==256 && d->ne[3]==1 && ggml_is_contiguous(d);
+}
+
 static bool ggml_cuda_mul_mat_q_fusion_matches(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu, const int device) {
     const ggml_tensor * x_up = up->src[0];
     const ggml_tensor * y    = up->src[1];
@@ -2588,6 +2605,16 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 fusion_data.glu_limit  = ggml_get_op_params_f32(glu, 3);
                 fusion_data.prec_src1  = ggml_prec_get_src(up, 1);
 
+                if (sm72_can_chain(cgraph,i,up,gate,glu,cuda_ctx->device)) {
+                    const int idxs[]={i,i+1,i+2,i+3};
+                    const ggml_op ops[]={GGML_OP_MUL_MAT_ID,GGML_OP_MUL_MAT_ID,GGML_OP_GLU,GGML_OP_MUL_MAT_ID};
+                    if (ggml_can_fuse_subgraph_ext(cgraph,idxs,4,ops,&idxs[3],1) &&
+                            sm72_try_routed_chain(*cuda_ctx,up,gate,cgraph->nodes[i+3])) {
+                        fused_mul_mat_vec=true;
+                        fused_node_count=4;
+                        break;
+                    }
+                }
                 ggml_cuda_mul_mat_q(*cuda_ctx, src0, src1, ids, glu, &fusion_data);
                 fused_mul_mat_vec = true;
                 fused_node_count  = 3;
@@ -2823,8 +2850,9 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
             ggml_tensor * up   = glu->src[1];
             const bool ok = (gate == cgraph->nodes[i] && up == cgraph->nodes[i + 1]) || (gate == cgraph->nodes[i + 1] && up == cgraph->nodes[i]);
             if (ok && ggml_cuda_mul_mat_q_fusion_matches(up, gate, glu, cuda_ctx->device)) {
-                add_alloc_deps(i, i + 2);
-                i += 2;
+                const int span=sm72_can_chain(cgraph,i,up,gate,glu,cuda_ctx->device) ? 3 : 2;
+                add_alloc_deps(i, i + span);
+                i += span;
                 continue;
             }
         }
