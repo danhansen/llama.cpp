@@ -1122,6 +1122,44 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
     return f16_extra.end - (uintptr_t) dst->data;
 }
 
+#if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// Single CTA per output tile. The row contract requires a -inf mask at
+// every negative index. Scan just the row list and round to 32 cells,
+// including the last partial pool. No auxiliary grid or global scratch.
+static __global__ void __launch_bounds__(128,2) flash_attn_ext_f16_locality(
+        const float2 *__restrict__ q,const half2 *__restrict__ k,const half2 *__restrict__ v,
+        const half *__restrict__ mask,const int *__restrict__ indices,float2 *__restrict__ out,
+        uint3 ne01,int slices,int ncols,int sq1,int sq2,int sq3,int sk1,int sk2,
+        int sv1,int sv2,int sm1,int sm3,float scale,int policy) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__==720
+    const int x=blockIdx.x;
+    // Policy 0 groups consecutive requests for a KV head in the launch.
+    // Bit 2 alternates heads, bit 3 retains 256-row rounding as controls.
+    const int head=(policy&4)?(x&1):int(x>=slices);
+    const int seq=(policy&4)?(x>>1):x-head*slices;
+    const int *rows=indices+seq*ncols;
+    const int lane=threadIdx.x, warp=threadIdx.y;
+    int end=0;
+    for(int pos=4*(32*warp+lane);pos<ncols;pos+=512) {
+        const int4 a=*(const int4*)(rows+pos);
+        if((a.x&a.y&a.z&a.w)>=0) end=pos+4;
+    }
+#pragma unroll
+    for(int d=16;d;d>>=1)end=max(end,__shfl_xor_sync(0xffffffffu,end,d));
+    __shared__ int high[4];
+    if(!lane)high[warp]=end;
+    __syncthreads();
+    end=max(max(high[0],high[1]),max(high[2],high[3]));
+    const int valid=max(1,(policy&8)?((end+255)/256)*8:((end+31)>>5));
+    // Keep query scaling, reductions and the original ordered online softmax.
+    flash_attn_ext_f16_process_tile<256,256,4,8,4,false,false,false,false,false,false,half2,half2>(
+        q+seq*sq3+head*8*sq2, k+head*sk2, v+head*sv2, mask+seq*sm3, rows, nullptr,
+        out+((seq*4*16+head*8)*128), nullptr, scale,1.f,0.f,ne01,16,8,ncols,
+        sq1,sq2,sk1,sv1,sm1,fattn_bias_indexed{},0,0,0,valid,ncols/32);
+#endif
+}
+#endif
+
 // Qwen4 GQA prefill only. SM72 executes the Volta half-precision
 // instructions, but upstream selects the 7.0 implementation for V100
 // only. Keep this explicit instantiation local to this translation unit.
@@ -1149,6 +1187,22 @@ static bool sm72_attention_mma(ggml_backend_cuda_context &ctx, ggml_tensor *dst)
                   cfg.nbatch_V2==128 && cfg.nbatch_combine==64 && !cfg.Q_in_reg && cfg.nstages_target==1);
     constexpr size_t scratch=4*32*(64+4)*sizeof(half2);
     static_assert(scratch >= (32*132+32*132+4*20)*sizeof(half2));
+    if(rows && q->ne[1]==4 && q->ne[3]>1 && q->ne[3]<=1024 &&
+            rows->ne[1]==q->ne[3] && ggml_is_matrix(rows) &&
+            mask->ne[1]==4 && mask->ne[3]==q->ne[3] && cols>0 && cols<=9216 &&
+            (uintptr_t(rows->data)&15)==0 && ggml_is_contiguous(dst) && dst->type==GGML_TYPE_F32) {
+        for(const auto *p:{q,k,v,mask}) if(p->nb[3]>INT_MAX) return false;
+        float scale=0.0f;
+        memcpy(&scale,dst->op_params,sizeof(scale));
+        flash_attn_ext_f16_locality<<<2*q->ne[3],dim3(32,4),scratch,ctx.stream()>>>(
+            (const float2*)q->data,(const half2*)k->data,(const half2*)v->data,
+            (const half*)mask->data,(const int*)rows->data,(float2*)dst->data,
+            init_fastdiv_values(4),q->ne[3],cols,
+            q->nb[1]/8,q->nb[2]/8,q->nb[3]/8,
+            k->nb[1]/4,k->nb[2]/4,v->nb[1]/4,v->nb[2]/4,mask->nb[1]/2,mask->nb[3]/2,scale,bits);
+        CUDA_CHECK(cudaGetLastError());
+        return true;
+    }
     fattn_kernel_t fn=flash_attn_ext_f16<256,256,4,8,false,false,false,false,GGML_TYPE_F16,GGML_TYPE_F16>;
     launch_fattn<256,4,8,half2,half2>(ctx,dst,fn,4,scratch,32,true,true,true,false,32,false);
     return true;
