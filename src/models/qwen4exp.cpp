@@ -894,6 +894,7 @@ public:
     uint32_t n_sel = 0;
     uint32_t n_kv  = 0;
     uint32_t n_group = 0; // see sel_group
+    ggml_tensor * all_mask = nullptr; // graph-local, never shared between ubatches
 };
 
 llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb) {
@@ -1059,6 +1060,28 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     // scatter the fresh pooled keys into their rep rows, then gather all n_pool of them by cell:
     // the older pools come from the rows earlier ubatches wrote
     ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
+    // All pool IDs fit. Use the existing pool visibility and tail inputs
+    // to form one selection mask shared across the QSA layers. There is
+    // no dependency on the query or the pooled features in this range.
+    // Keep both cache writes above for the first sparse step.
+    // n_pool and n_kv are already graph-reuse keys. The no-memory graph,
+    // capability probe and the multi-sequence case use the normal path.
+    if (cparams.causal_attn && cparams.flash_attn && cparams.fused_kv_rows &&
+            cparams.fused_top_k_mask && !cparams.auto_fkvr && !cparams.auto_ftkm &&
+            ubatch.n_seqs_unq == 1 && inp_kpool->n_group == 0 &&
+            inp_kpool->n_kv <= hparams.indexer_top_k &&
+            n_pool*kpool <= hparams.indexer_top_k) {
+        if (!inp_kpool->all_mask) {
+            ggml_tensor * scores = ggml_cast(ctx0, inp_kpool->pool_mask, GGML_TYPE_F32);
+            ggml_tensor * picks = ggml_top_k(ctx0, scores, n_pool);
+            ggml_tensor * keep = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, GGML_TYPE_F16, inp_kpool->n_kv), 0.f);
+            inp_kpool->all_mask = ggml_top_k_mask(ctx0, keep, picks, scores,
+                inp_kpool->pool_idxs, inp_kpool->tail_idxs);
+            cb(inp_kpool->all_mask, "indexer_shared_mask", il);
+        }
+        return inp_kpool->all_mask;
+    }
+
     ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
     pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
     cb(pooled, "indexer_k", il);
