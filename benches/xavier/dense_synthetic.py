@@ -42,6 +42,9 @@ def write(path):
         ("varied", 1280, 256, "varied"),
         ("mixed", 4096, 512, "mixed"),
         ("shared", 2048, 384, "shared"),
+        ("wide_tail", 768, 1104, "mixed"),
+        ("wide_varied", 1280, 2048, "varied"),
+        ("wide_shared", 2048, 1344, "shared"),
     ]
     header = bytearray(struct.pack("<4sIQQ", b"GGUF", 3, len(tensors), 0))
     data = bytearray()
