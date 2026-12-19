@@ -691,6 +691,145 @@ static __global__ void __launch_bounds__(128,5) sm72_dense_imma(
 #endif
 }
 
+// Narrow BF16 projections on SM72. The operands of HMMA are half
+// precision and the running sums remain in FP32. Convert the small
+// input once per call and expand the weights entirely in registers.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 720
+static __device__ __forceinline__ void sm72_half_mma(float * d, uint2 a, uint2 b) {
+    asm("mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, {%0,%1,%2,%3,%4,%5,%6,%7};"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]),
+          "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7])
+        : "r"(a.x), "r"(a.y), "r"(b.x), "r"(b.y));
+}
+
+template<int Shift>
+static __device__ __forceinline__ unsigned sm72_bf_pair(unsigned pair) {
+    const float gain = float(1 << Shift);
+    const half2 h = __floats2half2_rn(__uint_as_float(pair<<16)*gain, __uint_as_float(pair & 0xffff0000u)*gain);
+    unsigned bits;
+    memcpy(&bits, &h, sizeof(bits));
+    return bits;
+}
+
+// A finite BF16 operand can exceed the FP16 range, especially when
+// scaled to preserve small weights. Recompute an affected 8 x 16 tile
+// from the original operands, with no intermediate narrowing.
+static __device__ __noinline__ void sm72_bf_redo(
+        const uint16_t * w, const float * x, float * dst, int k, int m, int first) {
+    for (int t = threadIdx.x; t < 8*16; t += 32) {
+        const int row = first + t%8, col = t/8;
+        float sum = 0.0f;
+        for (int j = 0; j < k; ++j) {
+            sum = fmaf(__uint_as_float(unsigned(w[size_t(row)*k+j]) << 16), x[col*k+j], sum);
+        }
+        dst[col*m+row] = sum;
+    }
+}
+#endif
+
+template<int Shift, int Unroll, bool Tail>
+static __global__ void sm72_bf_decode(
+        const uint4 * __restrict__ w, const uint4 * __restrict__ x,
+        const float * __restrict__ src, float * __restrict__ dst, int blocks, int m) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 720
+    // Four independent 8x8 products per warp. They compute partial sums
+    // for the same eight output rows on adjacent K slices.
+    const int lane = threadIdx.x, part = (lane/4)%4;
+    const int first = blockIdx.x*8;
+    const auto * original = reinterpret_cast<const uint16_t *>(w);
+    const int sub = (lane/16)*4 + lane%4;
+    w += (first + sub)*blocks;
+    x += sub*blocks;
+    float low[8] = {}, high[8] = {};
+    float dl[8] = {}, dh[8] = {};
+#pragma unroll Unroll
+    for (int i = part; i < blocks; i += 4) {
+        const uint4 raw = w[i], a = x[i], b = x[8*blocks+i];
+        const uint2 u = make_uint2(sm72_bf_pair<Shift>(raw.x),sm72_bf_pair<Shift>(raw.y));
+        const uint2 v = make_uint2(sm72_bf_pair<Shift>(raw.z),sm72_bf_pair<Shift>(raw.w));
+        sm72_half_mma(low,  u, make_uint2(a.x,a.y));
+        sm72_half_mma(low,  v, make_uint2(a.z,a.w));
+        sm72_half_mma(high, u, make_uint2(b.x,b.y));
+        sm72_half_mma(high, v, make_uint2(b.z,b.w));
+        if constexpr (Tail) {
+            const uint4 xr = x[16*blocks+i], yr = x[24*blocks+i];
+            sm72_half_mma(dl, u, make_uint2(xr.x,xr.y));
+            sm72_half_mma(dl, v, make_uint2(xr.z,xr.w));
+            sm72_half_mma(dh, u, make_uint2(yr.x,yr.y));
+            sm72_half_mma(dh, v, make_uint2(yr.z,yr.w));
+        }
+    }
+    bool overflow = false;
+#pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        float v = j<8 ? low[j%8] : high[j%8];
+        if constexpr (Tail) v += (j<8 ? dl[j%8] : dh[j%8])*(1.f/4096);
+        v += __shfl_xor_sync(0xffffffffu, v, 4);
+        v += __shfl_xor_sync(0xffffffffu, v, 8);
+        if (part == 0) {
+            const int row = first + (lane/16)*4 + (lane&1) + (j&2);
+            const int col = (lane&2) + (j&13);
+            dst[col*m+row] = v * (1.f / float(1 << Shift));
+            overflow |= !isfinite(v);
+        }
+    }
+    if (__any_sync(0xffffffffu, overflow)) {
+        __syncwarp();
+        sm72_bf_redo(original, src, dst, blocks*8, m, first);
+    }
+#endif
+}
+
+static __global__ void sm72_bf_split(const float2 * src, half2 * half_in, int pairs) {
+    const int i = blockDim.x*blockIdx.x+threadIdx.x;
+    if (i < pairs) {
+        const float2 x = src[i];
+        const half2 hi = __float22half2_rn(x);
+        const float2 f = __half22float2(hi);
+        half_in[i] = hi;
+        half_in[i+pairs] = __floats2half2_rn((x.x-f.x)*4096, (x.y-f.y)*4096);
+    }
+}
+
+static bool sm72_try_bf(ggml_backend_cuda_context & ctx, const ggml_tensor * w,
+                         const ggml_tensor * x, ggml_tensor * y, int cc) {
+    static const int mode = getenv("GGML_CUDA_SM72_BF") ? atoi(getenv("GGML_CUDA_SM72_BF")) : 0;
+    if (mode < 1 || mode > 3 || !sm72_imma_compiled(cc) || w->type!=GGML_TYPE_BF16 ||
+            x->type!=GGML_TYPE_F32 || y->type!=GGML_TYPE_F32 ||
+            ggml_prec_get_acc(y)!=GGML_PREC_UNDEFINED ||
+            !ggml_is_matrix(w) || !ggml_is_matrix(x) || !ggml_is_matrix(y) ||
+            !ggml_is_contiguous(w) || !ggml_is_contiguous(x) || !ggml_is_contiguous(y) ||
+            w->ne[0]%256 || w->ne[1]%32 || w->ne[0]>65536 || w->ne[1]>32768 ||
+            (uintptr_t(w->data)|uintptr_t(x->data))%16 || x->ne[1]!=16 ||
+            ggml_get_src_scale(y,0) || ggml_get_src_scale(y,1)) return false;
+    const int k = int(w->ne[0]), m = int(w->ne[1]);
+    // The higher gain is useful for projections that compress a
+    // feature vector. Keep expansion layers on the unscaled path.
+    const bool scaled = mode >= 2 && k == 4*m;
+    const bool split = mode == 3 && scaled;
+    ggml_cuda_pool_alloc<half> act(ctx.pool(), (split ? 32 : 16)*k);
+    if (split) {
+        sm72_bf_split<<<(8*k+255)/256,256,0,ctx.stream()>>>(
+            static_cast<const float2 *>(x->data),reinterpret_cast<half2 *>(act.get()),8*k);
+    } else {
+        ggml_get_to_fp16_cuda(GGML_TYPE_F32)(x->data,act.get(),16*k,ctx.stream());
+    }
+    const auto * left = static_cast<const uint4 *>(w->data);
+    const auto * right = reinterpret_cast<const uint4 *>(act.get());
+    float * out = static_cast<float *>(y->data);
+    const auto * src = static_cast<const float *>(x->data);
+    if (split) {
+        sm72_bf_decode<16,2,true><<<m/8,32,0,ctx.stream()>>>(left,right,src,out,k/8,m);
+    } else if (scaled) {
+        sm72_bf_decode<16,8,false><<<m/8,32,0,ctx.stream()>>>(left,right,src,out,k/8,m);
+    } else {
+        sm72_bf_decode<0,8,false><<<m/8,32,0,ctx.stream()>>>(left,right,src,out,k/8,m);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
 static bool sm72_try_dense_imma(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * x,
                                 ggml_tensor * y, int cc) {
     static const int group = getenv("GGML_CUDA_SM72_DA8") ? atoi(getenv("GGML_CUDA_SM72_DA8")) : 0;
@@ -1123,6 +1262,7 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
 
     // from a per-type number of src1 columns up to 24, few-row MMQ is faster than MMVF (F8_E4M3), MMVQ and MMQ
 #if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (sm72_try_bf(ctx,src0,src1,dst,cc)) return false;
     if (sm72_try_dense_imma(ctx,src0,src1,dst,cc)) return false;
 #if CUDART_VERSION >= 11080
     if (sm72_try_lt(ctx,src0,src1,dst,cc)) return false;
