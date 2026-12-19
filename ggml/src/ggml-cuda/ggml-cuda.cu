@@ -89,6 +89,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <unordered_set>
 #include <unordered_map>
 #include <cstdarg>
 #include <cstdio>
@@ -1074,7 +1075,7 @@ struct sm72_resident_state {
     std::atomic<bool> active{false};
     bool disabled = false;
 
-    void restore(int device, bool disable);
+    void restore(int device, bool disable, const std::unordered_set<void *> * subset = nullptr);
     ~sm72_resident_state() {
         if (scratch) CUDA_CHECK(cudaFree(scratch));
     }
@@ -1306,18 +1307,26 @@ static __global__ void sm72_restore_blocks(const uint4 * __restrict__ table,
     }
 }
 
-void sm72_resident_state::restore(int device, bool disable) {
+void sm72_resident_state::restore(int device, bool disable, const std::unordered_set<void *> * subset) {
     if (!active.load()) return;
     std::lock_guard<std::recursive_mutex> guard(sm72_resident_lock);
     if (disable) disabled = true;
     if (entries.empty()) return;
+    if (subset && std::none_of(subset->begin(), subset->end(),
+                              [&](void * key) { return entries.count(key) != 0; })) return;
     const int prior = ggml_cuda_get_device();
     ggml_cuda_set_device(device);
     // At a representation change, all previous readers must be done, even
     // on the other model's stream. No device fence in ordinary replay.
     CUDA_CHECK(cudaDeviceSynchronize());
     const auto stream = cudaStreamPerThread;
-    for (const auto & it : entries) {
+    const size_t old_count = entries.size();
+    for (auto pos = entries.begin(); pos != entries.end();) {
+        const auto & it = *pos;
+        if (subset && !subset->count(it.first)) {
+            ++pos;
+            continue;
+        }
         const int blocks = it.second.blocks, m = it.second.m;
         const auto * data = static_cast<const uint4 *>(it.first);
         const auto * header = reinterpret_cast<const uint2 *>(data + (m/16)*blocks*136);
@@ -1326,11 +1335,11 @@ void sm72_resident_state::restore(int device, bool disable) {
         CUDA_CHECK(cudaGetLastError());
         CUDA_CHECK(cudaMemcpyAsync(it.first, scratch, size_t(m)*blocks*sizeof(block_q4_K),
                                    cudaMemcpyDeviceToDevice, stream));
+        pos = entries.erase(pos);
     }
     CUDA_CHECK(cudaStreamSynchronize(stream));
-    GGML_LOG_INFO("%s: restored %zu Q4_K matrices\n", __func__, entries.size());
-    entries.clear();
-    active.store(false);
+    GGML_LOG_INFO("%s: restored %zu Q4_K matrices, retaining %zu\n", __func__, old_count-entries.size(), entries.size());
+    active.store(!entries.empty());
     sm72_weight_generation.fetch_add(1);
     ggml_cuda_set_device(prior);
 }
@@ -1347,6 +1356,7 @@ static void sm72_resident_plan(ggml_backend_cuda_context * ctx, ggml_cgraph * gr
     const size_t cap = sm72_resident_bytes();
     struct requests {
         bool raw = false;
+        std::unordered_set<void *> plain;
         std::vector<const ggml_tensor *> weights;
     };
     std::unordered_map<ggml_backend_cuda_buffer_context *, requests> buffers;
@@ -1376,9 +1386,16 @@ static void sm72_resident_plan(ggml_backend_cuda_context * ctx, ggml_cgraph * gr
             }
             if (root->type != GGML_TYPE_Q4_K || ggml_nbytes(root) > cap) continue;
             auto & request = buffers[b];
-            if (j != 0 || w != root || w->op != GGML_OP_NONE || node->op != GGML_OP_MUL_MAT ||
-                !sm72_resident_supported(node, cc)) {
+            if (w != root || w->op != GGML_OP_NONE) {
                 request.raw = true;
+                continue;
+            }
+            if (j != 0 || node->op != GGML_OP_MUL_MAT || !sm72_resident_supported(node, cc)) {
+                if (b->sm72_resident.entries.count(w->data) && request.plain.empty()) {
+                    GGML_LOG_INFO("%s: raw reader %s %s rows %lld\n", __func__, w->name, ggml_op_name(node->op),
+                                  (long long)node->ne[1]);
+                }
+                request.plain.insert(w->data);
                 continue;
             }
             const auto it = b->sm72_resident.entries.find(w->data);
@@ -1398,6 +1415,9 @@ static void sm72_resident_plan(ggml_backend_cuda_context * ctx, ggml_cgraph * gr
             s.restore(ctx->device, false);
             continue;
         }
+        // A mixed graph can reduce only its last layer to a single
+        // output token. Revert just the matrices with raw consumers.
+        if (!item.second.plain.empty()) s.restore(ctx->device, false, &item.second.plain);
         if (item.second.weights.empty()) continue;
         if (!s.scratch) {
             size_t free = 0, total = 0;
@@ -1421,7 +1441,7 @@ static void sm72_resident_plan(ggml_backend_cuda_context * ctx, ggml_cgraph * gr
         const size_t prior = s.entries.size();
         s.active.store(true);
         for (const auto * w : item.second.weights) {
-            if (s.entries.count(w->data) || s.rejected.count(w->data)) continue;
+            if (item.second.plain.count(w->data) || s.entries.count(w->data) || s.rejected.count(w->data)) continue;
             const int blocks = int(w->ne[0]/256), m = int(w->ne[1]);
             const int count = blocks*m;
             GGML_ASSERT(size_t(count)*sizeof(block_q4_K) == ggml_nbytes(w) && ggml_nbytes(w) <= cap);
@@ -1571,6 +1591,9 @@ const unsigned char * sm72_compact_lookup(
 // Per-buffer, immutable Q4_K weights. A small table stores only float2
 // coefficients. Large entries also transpose codes for the 16-column IMMA.
 // A miss (including a mixed subblock) falls back to the ordinary matrix.
+bool sm72_resident_packed(const ggml_tensor * w);
+void sm72_resident_export(const ggml_tensor * w, void * dst, cudaStream_t stream);
+
 bool sm72_resident_packed(const ggml_tensor * w) {
     if (!sm72_resident_bytes() || !w->buffer || !ggml_backend_buffer_is_cuda(w->buffer)) return false;
     const auto & s = static_cast<const ggml_backend_cuda_buffer_context *>(w->buffer->context)->sm72_resident;
