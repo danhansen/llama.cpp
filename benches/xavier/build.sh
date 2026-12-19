@@ -15,3 +15,5 @@ done
 "${NVCC:-$cuda/bin/nvcc}" -ccbin "${CXX:-g++}" -O3 -std=c++17 -arch=sm_72 -I"$include" \
     benches/xavier/dense_roof.cu -lcublas -ldl -o "$bin/dense_roof"
 "${CXX:-g++}" "${flags[@]}" benches/xavier/dense_lt.cpp -L"$cuda/lib64" -lcublasLt -lcudart -o "$bin/dense_lt"
+"${NVCC:-$cuda/bin/nvcc}" -ccbin "${CXX:-g++}" -O3 -std=c++17 -arch=sm_72 -I"$include" \
+    benches/xavier/dense_tiles.cu -lcublas -lcublasLt -ldl -o "$bin/dense_tiles"
