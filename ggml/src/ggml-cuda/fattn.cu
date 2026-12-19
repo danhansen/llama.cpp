@@ -867,6 +867,24 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
             }
             break;
         case 192:
+#if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+            // A separate V and one query per KV head need no head grouping.
+            // Preserve the GQA and indexed paths below for other layouts.
+            if (cc == 720 && gqa_ratio == 1 && !kv_rows && !dst->src[4] && !ggml_flash_attn_ext_has_bias(dst) &&
+                Q->ne[0] == 192 && V->ne[0] == 128 && K->ne[2] == V->ne[2] && K->ne[1] == V->ne[1] &&
+                Q->ne[3] == 1 && K->ne[3] == 1 && V->ne[3] == 1 && !V_is_K_view &&
+                K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16 && Q->type == GGML_TYPE_F32 &&
+                mask && mask->type == GGML_TYPE_F16 && mask->ne[0] == n_kv && mask->ne[1] >= Q->ne[1] &&
+                mask->ne[2] == 1 && mask->ne[3] == 1 && max_bias == 0.0f &&
+                n_kv % FATTN_KQ_STRIDE == 0 && ggml_get_op_params_f32(dst, 2) == 0.0f) {
+                for (const ggml_tensor * t : {Q, K, V, mask}) {
+                    if (t->nb[0] != ggml_type_size(t->type) || (t->nb[1] | t->nb[2] | t->nb[3]) % 16 != 0) {
+                        return BEST_FATTN_KERNEL_NONE;
+                    }
+                }
+                return BEST_FATTN_KERNEL_TILE;
+            }
+#endif
             if (V->ne[0] != 128 || !gqa_opt_applies) {
                 return BEST_FATTN_KERNEL_NONE;
             }
@@ -1220,6 +1238,13 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             // Check both the dense and row-list MMA modes before the
             // single/dual-query indexed fallback consumes this request.
             if (sm72_attention_mma(ctx,dst)) break;
+#if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+            if (dst->src[1]->ne[0] == 192 && dst->src[0]->ne[2] == dst->src[1]->ne[2] &&
+                ggml_cuda_info().devices[ctx.device].cc == 720) {
+                launch_fattn_tile_switch_ncols1<192, 128, 1, false, GGML_TYPE_F16, GGML_TYPE_F16, false, false>(ctx, dst);
+                break;
+            }
+#endif
             if (dst->src[5] && dst->src[0]->ne[0] == 256 && !ggml_flash_attn_ext_bias_is_indexed(dst) &&
                     ggml_cuda_info().devices[ctx.device].cc == 720) {
                 launch_fattn_tile_switch_ncols1<256, 256, 8, false, GGML_TYPE_F16, GGML_TYPE_F16, false, true>(ctx, dst);
