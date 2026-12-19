@@ -13,6 +13,8 @@
 #include "mm.cuh"
 #if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
 bool sm72_lt_pair(ggml_backend_cuda_context &,ggml_tensor *,const ggml_tensor *,ggml_tensor *);
+bool sm72_rms_sequence(ggml_backend_cuda_context & ctx, ggml_tensor * post, ggml_tensor * weighted,
+                       ggml_tensor * sum, ggml_tensor * pre, ggml_tensor * dst);
 #endif
 #include "mmq-few.cuh"
 #include "mmvf.cuh"
@@ -2905,6 +2907,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD }, {})) {
+#if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
+        if (i+4 < cgraph->n_nodes && ggml_cuda_can_fuse(cgraph, i+3, { GGML_OP_RMS_NORM, GGML_OP_MUL }, {}) &&
+            sm72_rms_sequence(*cuda_ctx, node, cgraph->nodes[i+1], cgraph->nodes[i+2], cgraph->nodes[i+3], cgraph->nodes[i+4])) {
+            return 4;
+        }
+#endif
         ggml_cuda_op_rms_norm_fused_add(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2]);
         return 2;
     }
