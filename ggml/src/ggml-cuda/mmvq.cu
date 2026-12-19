@@ -5,6 +5,7 @@
 #include "common-fastdiv.cuh"
 #include "common-math.cuh"
 #include "mmvq.cuh"
+#include "sm72-dense.cuh"
 #include "convert.cuh"
 #include "quantize.cuh"
 #include "fusion.cuh"
@@ -2488,6 +2489,26 @@ static __device__ __forceinline__ float sm72_glu_dot(
     return __fmaf_rn(gain.x, sd, -__fmul_rn(gain.y, sm));
 }
 
+struct sm72_vector_q8 {
+    int4 v;
+    float2 d;
+    int2 sum;
+};
+
+static __device__ __forceinline__ sm72_vector_q8 sm72_vector_input(
+        const block_q8_1 * __restrict__ x, int b, int lane) {
+    const int p = lane % 4, group = (lane/4) % 4;
+    const auto * a = x + 8*b + 2*group;
+    const int * lo = reinterpret_cast<const int *>(a[0].qs);
+    const int * hi = reinterpret_cast<const int *>(a[1].qs);
+    const int4 v = make_int4(lo[p], lo[p+4], hi[p], hi[p+4]);
+    const float2 d = make_float2(__low2float(a[0].ds), __low2float(a[1].ds));
+    const int2 sum = make_int2(
+            ggml_cuda_dp4a(0x01010101, v.y, ggml_cuda_dp4a(0x01010101, v.x, 0)),
+            ggml_cuda_dp4a(0x01010101, v.w, ggml_cuda_dp4a(0x01010101, v.z, 0)));
+    return {v, d, sum};
+}
+
 static __global__ void sm72_glu_q4(
         const block_q4_K * __restrict__ up, const block_q4_K * __restrict__ gate,
         const block_q8_1 * __restrict__ act, float * __restrict__ dst, int blocks) {
@@ -2495,17 +2516,10 @@ static __global__ void sm72_glu_q4(
     const int p = lane % 4, group = (lane/4) % 4;
     float u = 0.f, g = 0.f;
     for (int b = 2*warp + lane/16; b < blocks; b += 4) {
-        const auto * x = act + 8*b + 2*group;
-        const int * lo = reinterpret_cast<const int *>(x[0].qs);
-        const int * hi = reinterpret_cast<const int *>(x[1].qs);
-        const int4 v = make_int4(lo[p], lo[p+4], hi[p], hi[p+4]);
-        const float2 d = make_float2(__low2float(x[0].ds), __low2float(x[1].ds));
-        const int2 sum = make_int2(
-                ggml_cuda_dp4a(0x01010101, v.y, ggml_cuda_dp4a(0x01010101, v.x, 0)),
-                ggml_cuda_dp4a(0x01010101, v.w, ggml_cuda_dp4a(0x01010101, v.z, 0)));
+        const auto a = sm72_vector_input(act, b, lane);
         const int i = row*blocks + b;
-        u += sm72_glu_dot(up[i],   group, p, v, d, sum);
-        g += sm72_glu_dot(gate[i], group, p, v, d, sum);
+        u += sm72_glu_dot(up[i],   group, p, a.v, a.d, a.sum);
+        g += sm72_glu_dot(gate[i], group, p, a.v, a.d, a.sum);
     }
     __shared__ float partial[2][2][32];
     if (warp) {
@@ -2531,15 +2545,8 @@ static __global__ void __launch_bounds__(128) sm72_stream_q4(
     float u = 0.f;
 #pragma unroll 1
     for (int b = 2*warp + lane/16; b < blocks; b += 4) {
-        const auto * a = x + 8*b + 2*group;
-        const int * lo = reinterpret_cast<const int *>(a[0].qs);
-        const int * hi = reinterpret_cast<const int *>(a[1].qs);
-        const int4 v = make_int4(lo[p], lo[p+4], hi[p], hi[p+4]);
-        const float2 d = make_float2(__low2float(a[0].ds), __low2float(a[1].ds));
-        const int2 sum = make_int2(
-                ggml_cuda_dp4a(0x01010101, v.y, ggml_cuda_dp4a(0x01010101, v.x, 0)),
-                ggml_cuda_dp4a(0x01010101, v.w, ggml_cuda_dp4a(0x01010101, v.z, 0)));
-        u += sm72_glu_dot(w[b], group, p, v, d, sum);
+        const auto a = sm72_vector_input(x, b, lane);
+        u += sm72_glu_dot(w[b], group, p, a.v, a.d, a.sum);
     }
     __shared__ float partial[2][32];
     if (warp) partial[threadIdx.z][lane] = u;
@@ -2548,6 +2555,111 @@ static __global__ void __launch_bounds__(128) sm72_stream_q4(
     u = warp_reduce_sum<32, true>(u + partial[threadIdx.z][lane]);
     if (!lane) dst[row] = u;
 }
+
+#if CUDART_VERSION >= 11080
+struct sm72_compact_record {
+    uint2 scale;
+    int lo, hi;
+};
+
+struct sm72_compact_pair {
+    sm72_compact_record up, gate;
+};
+
+template<bool Pair>
+static __device__ __forceinline__ sm72_compact_pair sm72_compact_load(
+        const unsigned char * data, int i, int n, int lane) {
+    const int j = 16*i + lane%16;
+    sm72_compact_pair r{};
+    if constexpr (Pair) {
+        const uint4 q = reinterpret_cast<const uint4 *>(data)[j];
+        const uint2 h = reinterpret_cast<const uint2 *>(data + 256*n)[i];
+        const unsigned s = reinterpret_cast<const unsigned short *>(data + 264*n)[i];
+        r.up   = {make_uint2(h.x, s & 63u), int(q.x), int(q.y)};
+        r.gate = {make_uint2(h.y, s >> 8), int(q.z), int(q.w)};
+    } else {
+        const uint2 q = reinterpret_cast<const uint2 *>(data)[j];
+        const unsigned d = reinterpret_cast<const unsigned *>(data)[32*n+i];
+        r.up = {make_uint2(d, data[132*n+i]), int(q.x), int(q.y)};
+    }
+    return r;
+}
+
+static __device__ __forceinline__ float sm72_compact_dot(
+        sm72_compact_record w, int4 x, float2 d, int2 sum) {
+    constexpr int mask = 0x0f0f0f0f;
+    const int lo = ggml_cuda_dp4a(w.hi & mask, x.y, ggml_cuda_dp4a(w.lo & mask, x.x, 0));
+    const int hi = ggml_cuda_dp4a((w.hi>>4) & mask, x.w, ggml_cuda_dp4a((w.lo>>4) & mask, x.z, 0));
+    const int m = int(w.scale.y);
+    const float sd = __fmaf_rn(d.y, float(hi), __fmul_rn(d.x, float(lo)));
+    const float sm = __fmaf_rn(d.y, float(sum.y*m), __fmul_rn(d.x, float(sum.x*m)));
+    half2 dm;
+    memcpy(&dm, &w.scale.x, sizeof(dm));
+    const float2 gain = __half22float2(dm);
+    return __fmaf_rn(gain.x, sd, -__fmul_rn(gain.y, sm));
+}
+
+template<bool Pair>
+static __global__ void __launch_bounds__(128) sm72_compact_q4(
+        const unsigned char * __restrict__ data, const block_q8_1 * __restrict__ x,
+        float * __restrict__ dst, int blocks, int n) {
+    const int lane = threadIdx.x, warp = threadIdx.y, row = 2*blockIdx.x + threadIdx.z;
+    const int off = row*blocks;
+    const int initial = 2*warp + lane/16;
+    float u = 0.f, g = 0.f;
+    if constexpr (Pair) {
+        // Issue the next pair of weight loads while reducing this pair.
+        int b = initial;
+        auto w = sm72_compact_load<true>(data, off+b, n, lane);
+        for (;;) {
+            const auto a = sm72_vector_input(x, b, lane);
+            const int next = b + 4;
+            sm72_compact_pair pending{};
+            if (next < blocks) pending = sm72_compact_load<true>(data, off+next, n, lane);
+            u += sm72_compact_dot(w.up,   a.v, a.d, a.sum);
+            g += sm72_compact_dot(w.gate, a.v, a.d, a.sum);
+            if (next >= blocks) break;
+            b = next;
+            w = pending;
+        }
+    } else {
+        // Retain the short loop and its lower register count for singles.
+#pragma unroll 1
+        for (int b = initial; b < blocks; b += 4) {
+            const auto w = sm72_compact_load<false>(data, off+b, n, lane);
+            const auto a = sm72_vector_input(x, b, lane);
+            u += sm72_compact_dot(w.up, a.v, a.d, a.sum);
+        }
+    }
+    __shared__ float partial[2][Pair ? 2 : 1][32];
+    if (warp) {
+        partial[threadIdx.z][0][lane] = u;
+        if constexpr (Pair) partial[threadIdx.z][1][lane] = g;
+    }
+    __syncthreads();
+    if (warp) return;
+    u = warp_reduce_sum<32, true>(u + partial[threadIdx.z][0][lane]);
+    if constexpr (Pair) g = warp_reduce_sum<32, true>(g + partial[threadIdx.z][1][lane]);
+    if (!lane) dst[row] = Pair ? u * ggml_cuda_op_silu_single(g) : u;
+}
+
+static bool sm72_try_compact(ggml_backend_cuda_context & ctx, const ggml_tensor * w,
+        const ggml_tensor * gate, const void * q, ggml_tensor * y) {
+    if (w->ne[0] < 1024 || w->ne[0] % 512 || w->ne[1] < 2) return false;
+    const auto * data = sm72_compact_lookup(w, gate, ctx.stream());
+    if (!data) return false;
+    const auto * x = static_cast<const block_q8_1 *>(q);
+    auto * dst = static_cast<float *>(y->data);
+    const int nb = w->ne[0]/256, m = w->ne[1];
+    if (gate) {
+        sm72_compact_q4<true><<<m/2,dim3(32,2,2),0,ctx.stream()>>>(data, x, dst, nb, nb*m);
+    } else {
+        sm72_compact_q4<false><<<m/2,dim3(32,2,2),0,ctx.stream()>>>(data, x, dst, nb, nb*m);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+#endif
 
 static bool sm72_try_stream(
         ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * x,
@@ -2559,6 +2671,9 @@ static bool sm72_try_stream(
         x->ne[0] != w->ne[0] || y->ne[0] != w->ne[1] || w->ne[0] % 512 || w->ne[0] < 1024 ||
         w->ne[0] > 65536 || w->ne[1] < 2 || w->ne[1] % 2 || w->ne[1] > 524288 ||
         uintptr_t(w->data) % 16 || ggml_cuda_info().devices[ctx.device].cc != 720) return false;
+#if CUDART_VERSION >= 11080
+    if (sm72_try_compact(ctx, w, nullptr, q, y)) return true;
+#endif
     sm72_stream_q4<<<w->ne[1]/2, dim3(32,2,2), 0, ctx.stream()>>>(
             static_cast<const block_q4_K *>(w->data), static_cast<const block_q8_1 *>(q),
             static_cast<float *>(y->data), int(w->ne[0]/256));
@@ -2580,6 +2695,9 @@ static bool sm72_try_glu_q4(
         w->ne[1] % 2 || w->ne[1] > 524288 || ggml_cuda_info().devices[ctx.device].cc != 720 ||
         f->gate->type != w->type || !ggml_are_same_shape(w, f->gate) || !ggml_is_contiguous(f->gate) ||
         (uintptr_t(w->data) | uintptr_t(f->gate->data)) % 16) return false;
+#if CUDART_VERSION >= 11080
+    if (sm72_try_compact(ctx, w, f->gate, q, y)) return true;
+#endif
     sm72_glu_q4<<<w->ne[1]/2, dim3(32,2,2), 0, ctx.stream()>>>(
             static_cast<const block_q4_K *>(w->data), static_cast<const block_q4_K *>(f->gate->data),
             static_cast<const block_q8_1 *>(q), static_cast<float *>(y->data), int(w->ne[0]/256));

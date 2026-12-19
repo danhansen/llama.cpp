@@ -53,6 +53,9 @@ struct ggml_cuda_graph {
     bool disable_due_to_gpu_arch = false;
     bool warmup_complete = false;
     uint64_t uid = 0;
+#if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
+    uint64_t sm72_generation = 0;
+#endif
     int64_t last_used_time = 0;
     struct node_properties {
         ggml_tensor node;

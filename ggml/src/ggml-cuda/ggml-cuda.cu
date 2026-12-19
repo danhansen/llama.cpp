@@ -1048,6 +1048,12 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
 
 // cuda buffer
 
+#if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
+// Only actual cache invalidations advance this generation. On the next
+// use, an older capture must be refreshed before its kernels can run.
+static std::atomic<uint64_t> sm72_weight_generation{0};
+#endif
+
 struct ggml_backend_cuda_buffer_context {
 #if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
     // For opt-in immutable inference weights, keep the per-row scale and
@@ -1073,6 +1079,27 @@ struct ggml_backend_cuda_buffer_context {
             }
         }
     } sm72;
+    // Opt-in single-token layout. Published entries own non-overlapping
+    // storage for the lifetime of the original (read-only) weight buffer.
+    struct compact_weights {
+        struct entry {
+            const void * gate;
+            int k, m;
+            const unsigned char * data;
+        };
+        std::mutex mutex;
+        std::atomic<bool> active{false};
+        bool tried = false;
+        cudaStream_t stream = nullptr;
+        std::thread::id owner;
+        unsigned char * memory = nullptr;
+        size_t offset = 256;
+        std::unordered_map<const void *, entry> entries;
+
+        ~compact_weights() {
+            if (memory) CUDA_CHECK(cudaFree(memory));
+        }
+    } sm72_compact;
 #endif
     void sm72_modified() {
 #if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
@@ -1080,6 +1107,9 @@ struct ggml_backend_cuda_buffer_context {
         // permanently disable hits. No cache slot is ever overwritten.
         if (sm72.active.load(std::memory_order_relaxed)) {
             sm72.active.store(false);
+        }
+        if (sm72_compact.active.load(std::memory_order_relaxed) && sm72_compact.active.exchange(false)) {
+            sm72_weight_generation.fetch_add(1);
         }
 #endif
     }
@@ -1168,6 +1198,7 @@ struct ggml_backend_cuda_buffer_context {
     }
 
     ~ggml_backend_cuda_buffer_context() {
+        sm72_modified();
 #ifdef GGML_USE_HIP
         if (staged_host_buf != nullptr) {
             CUDA_CHECK(cudaFreeHost(staged_host_buf));
@@ -1190,6 +1221,122 @@ static bool ggml_backend_buffer_is_cuda(ggml_backend_buffer_t buffer) {
 }
 
 #if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
+// Keep both half coefficients and the exact integer multiplier. The
+// 32-value groups must all have scale 1 and identical 6-bit minima.
+// The generic Q4_K path remains available if even one block disagrees.
+static __device__ __forceinline__ uint2 sm72_read_record(
+        const block_q4_K & w, int lane, uint2 & meta, int * invalid) {
+    const int p = (lane/4)*8 + lane%4;
+    const auto * q = reinterpret_cast<const unsigned *>(w.qs);
+    const uint4 h = *reinterpret_cast<const uint4 *>(&w);
+    const unsigned t = h.z & 63u;
+    const bool valid = h.y == 0x01010101u && h.z == (t | ((t>>4)<<6))*0x01010101u &&
+                       h.w == (1u | ((t&15u)<<4))*0x01010101u;
+    if (lane == 0 && !valid) atomicExch(invalid, 1);
+    meta = make_uint2(h.x, t);
+    return make_uint2(q[p], q[p+4]);
+}
+
+// A 16-lane group reads one 256-value block. Its two words per lane
+// already have the order used by the Q4_K x Q8_1 dot. Interleave the
+// two weight streams of a SwiGLU so each lane issues one 128-bit load.
+template<bool Pair>
+static __global__ void sm72_compact_pack(
+        const block_q4_K * __restrict__ up, const block_q4_K * __restrict__ gate,
+        unsigned char * __restrict__ dst, int n, int * invalid) {
+    const int b = blockIdx.x*8 + threadIdx.x/16, lane = threadIdx.x%16;
+    if (b >= n) return;
+    uint2 a, c;
+    const uint2 u = sm72_read_record(up[b], lane, a, invalid);
+    if constexpr (Pair) {
+        const uint2 g = sm72_read_record(gate[b], lane, c, invalid);
+        reinterpret_cast<uint4 *>(dst)[16*b + lane] = make_uint4(u.x, u.y, g.x, g.y);
+        if (!lane) {
+            reinterpret_cast<uint2 *>(dst + 256*n)[b] = make_uint2(a.x, c.x);
+            reinterpret_cast<unsigned short *>(dst + 264*n)[b] = a.y | (c.y << 8);
+        }
+    } else {
+        reinterpret_cast<uint2 *>(dst)[16*b + lane] = u;
+        if (!lane) {
+            reinterpret_cast<unsigned *>(dst + 128*n)[b] = a.x;
+            dst[132*n+b] = a.y;
+        }
+    }
+}
+
+// Only the submission thread and stream that prepared a weight may use
+// it. A capture can reuse a published entry but cannot allocate or pack.
+const unsigned char * sm72_compact_lookup(
+        const ggml_tensor * w, const ggml_tensor * gate, cudaStream_t stream) {
+    static const int mib = std::getenv("GGML_CUDA_SM72_COMPACT_MIB") ?
+            std::atoi(std::getenv("GGML_CUDA_SM72_COMPACT_MIB")) : 0;
+    static const int kinds = std::getenv("GGML_CUDA_SM72_COMPACT_KIND") ?
+            std::atoi(std::getenv("GGML_CUDA_SM72_COMPACT_KIND")) : 3;
+    const size_t unit = size_t(1) << 20;
+    if (mib < 16 || mib > 10240 || !(kinds & (gate ? 1 : 2)) ||
+        w->op != GGML_OP_NONE || w->view_src || !w->buffer || !ggml_backend_buffer_is_cuda(w->buffer) ||
+        ggml_backend_buffer_get_usage(w->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
+        (gate && (gate->buffer != w->buffer || gate->op != GGML_OP_NONE || gate->view_src))) {
+        return nullptr;
+    }
+    const size_t limit = size_t(mib)*unit;
+    const int k = w->ne[0], m = w->ne[1];
+    const int64_t count = int64_t(k/256)*m;
+    // Keep kernel byte offsets and grid dimensions within signed int.
+    if (count < 1 || count > INT_MAX/(gate ? 266 : 133)) return nullptr;
+    const int n = int(count);
+    const size_t bytes = GGML_PAD(size_t(n)*(gate ? 266 : 133), 256);
+    if (bytes + 256 > limit) return nullptr;
+    auto & s = static_cast<ggml_backend_cuda_buffer_context *>(w->buffer->context)->sm72_compact;
+    std::lock_guard<std::mutex> guard(s.mutex);
+    cudaStreamCaptureStatus capture;
+    CUDA_CHECK(cudaStreamIsCapturing(stream, &capture));
+    if (!s.tried) {
+        if (capture != cudaStreamCaptureStatusNone) return nullptr;
+        s.tried = true;
+        size_t free = 0, total = 0;
+        CUDA_CHECK(cudaMemGetInfo(&free, &total));
+        if (free > limit + 2048*unit) {
+            const auto rc = cudaMalloc(reinterpret_cast<void **>(&s.memory), limit);
+            if (rc == cudaErrorMemoryAllocation) {
+                cudaGetLastError();
+                return nullptr;
+            }
+            CUDA_CHECK(rc);
+            s.stream = stream;
+            s.owner = std::this_thread::get_id();
+            s.active.store(true);
+            GGML_LOG_INFO("%s: using %d MiB for compact Q4_K weights\n", __func__, mib);
+        }
+    }
+    if (!s.active.load() || stream != s.stream || s.owner != std::this_thread::get_id()) return nullptr;
+    const void * other = gate ? gate->data : nullptr;
+    const auto it = s.entries.find(w->data);
+    if (it != s.entries.end()) {
+        const auto & e = it->second;
+        return e.gate == other && e.k == k && e.m == m ? e.data : nullptr;
+    }
+    if (capture != cudaStreamCaptureStatusNone || s.offset + bytes > limit) return nullptr;
+    auto * packed = s.memory + s.offset;
+    auto * status = reinterpret_cast<int *>(s.memory);
+    const auto * up = static_cast<const block_q4_K *>(w->data);
+    CUDA_CHECK(cudaMemsetAsync(status, 0, sizeof(int), stream));
+    if (gate) {
+        sm72_compact_pack<true><<<(n+7)/8,128,0,stream>>>(
+                up, static_cast<const block_q4_K *>(other), packed, n, status);
+    } else {
+        sm72_compact_pack<false><<<(n+7)/8,128,0,stream>>>(up, nullptr, packed, n, status);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    int invalid = 0;
+    CUDA_CHECK(cudaMemcpyAsync(&invalid, status, sizeof(invalid), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    s.entries[w->data] = {other, k, m, invalid ? nullptr : packed};
+    if (invalid) return nullptr;
+    s.offset += bytes;
+    return packed;
+}
+
 bool sm72_lt_saved(const ggml_tensor * w, cudaStream_t stream, float2 ** gains, unsigned ** codes) {
     static const int mib = std::getenv("GGML_CUDA_SM72_IMMUTABLE_MIB") ?
             std::atoi(std::getenv("GGML_CUDA_SM72_IMMUTABLE_MIB")) : 0;
@@ -2624,6 +2771,15 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
 
     const void * graph_key = ggml_cuda_graph_get_key(cgraph);
     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
+
+#if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
+    const uint64_t generation = sm72_weight_generation.load();
+    if (graph->sm72_generation != generation) {
+        graph->sm72_generation = generation;
+        graph->uid = 0;
+        res = true;
+    }
+#endif
 
     if (cgraph->uid != 0 &&
         cgraph->uid == graph->uid) {

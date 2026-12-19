@@ -27,5 +27,8 @@ bool sm72_lt_norm(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const 
 bool sm72_rms_sequence(ggml_backend_cuda_context & ctx, ggml_tensor * post, ggml_tensor * weighted,
                        ggml_tensor * sum, ggml_tensor * pre, ggml_tensor * dst);
 
+const unsigned char * sm72_compact_lookup(
+        const ggml_tensor * w, const ggml_tensor * gate, cudaStream_t stream);
+
 bool sm72_lt_saved(const ggml_tensor * w, cudaStream_t stream, float2 ** gains, unsigned ** codes);
 #endif
