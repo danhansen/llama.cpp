@@ -70,6 +70,26 @@ On two single-image requests to a loaded server, tree drafting with the three im
 
 For a larger **text** slot, add `--context 65536` to the client. The default is 32,768. With the 3,072 MiB verifier cap, 65,408 input tokens and 128 output tokens filled one slot. The server reported 175.82 prefill and 11.74 decode tok/s. FP16 KV grew from 1,510 to 1,926 MiB including the draft, with about 2.22 GiB of system memory available at the timed low point. This is a capacity check. The large slot and image projector were tested separately.
 
+### Short video clips
+
+Use the same target, draft and projector as for images. The build needs `MTMD_VIDEO=ON` and `LLAMA_SUBPROCESS=ON`. Make both FFmpeg and ffprobe available on PATH, or pass `--video-ffmpeg-dir /path/to/bin`. The directory option also works in server mode. The decoder needs to read `cache:pipe:0` and emit RGB24. Check that it can decode the actual container and video codec.
+
+```bash
+# First set MODEL, DRAFT, DIR and the local inference exports above.
+PROJECTOR="$DIR/mmproj-Muse-Glimmer-1.5-30B-INT4.gguf"
+export GGML_CUDA_SM72_LT8_OUTLIERS=7 GGML_CUDA_SM72_VISION_HALF=1
+export GGML_CUDA_SM72_VISION_WINDOW=1 GGML_CUDA_SM72_MHA96=64 GGML_CUDA_SM72_VISION_GELU=1
+export GGML_CUDA_SM72_RESIDENT_MIB=120 GGML_CUDA_SM72_RESIDENT_VECTOR=1
+export GGML_CUDA_SM72_VERIFY_MIB=704 GGML_CUDA_SM72_VERIFY_KIND=2
+export GGML_CUDA_SM72_VERIFY_WINDOW=1
+python3 benches/xavier/muse_chat.py --model "$MODEL" --draft "$DRAFT" --batch 2048 \
+    --mmproj "$PROJECTOR" --video clip.mp4 --timings "Describe the changes in order."
+```
+
+Use `--video clip.mp4 --chat` for follow-up questions. The client encodes one local file as a `video_url` data URI in the initial user message. MTMD decodes it, samples frame pairs, adds their timestamps and applies the model's video pooling. This preserves the native video format. It also means the whole clip must fit in a request, and a follow-up can repeat encoding. Start with short clips. Run `python3 -B benches/xavier/test_muse_chat.py` to check message formatting and argument handling without a model.
+
+Two silent 480×270 H.264 clips each showed the same three squares, in opposite orders. Each clip lasted 3 seconds and contained 30 frames. The server processed three pairs of frames with 45 projected tokens per pair. Both responses correctly named the colors and positions in order. The loaded-server times were 9.49 and 8.28 seconds including generation. Encoder time summed to 2.27 and 2.16 seconds. A separate Nsight run reproduced both full responses and showed 150 fused activations per request. These are short, controlled visual tests. Audio, long clips and other codecs are untested.
+
 ## Xavier measurements
 
 The prompts contain CUDA source followed by a programming question. The earlier fast preset used 512-token batches. The current version uses 2,048. We measured cold prompt evaluation inside a warm, single-slot server and replayed each test separately with Nsight Systems. The table uses the median of the timing samples. First output can include reasoning. For the two longest prompts only the newer preset was measured.
