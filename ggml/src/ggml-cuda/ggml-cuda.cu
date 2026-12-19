@@ -1086,6 +1086,7 @@ struct ggml_backend_cuda_buffer_context {
             const void * gate;
             int k, m;
             const unsigned char * data;
+            bool codes = false;
         };
         std::mutex mutex;
         std::atomic<bool> active{false};
@@ -1094,12 +1095,14 @@ struct ggml_backend_cuda_buffer_context {
         std::thread::id owner;
         unsigned char * memory = nullptr;
         size_t offset = 256;
+        size_t limit = 0;
+        size_t code_bytes = 0;
         std::unordered_map<const void *, entry> entries;
 
         ~compact_weights() {
             if (memory) CUDA_CHECK(cudaFree(memory));
         }
-    } sm72_compact;
+    } sm72_compact, sm72_verifier;
 #endif
     void sm72_modified() {
 #if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
@@ -1109,6 +1112,10 @@ struct ggml_backend_cuda_buffer_context {
             sm72.active.store(false);
         }
         if (sm72_compact.active.load(std::memory_order_relaxed) && sm72_compact.active.exchange(false)) {
+            sm72_weight_generation.fetch_add(1);
+        }
+        if (sm72_verifier.active.load(std::memory_order_relaxed) && sm72_verifier.active.exchange(false)) {
+            GGML_LOG_DEBUG("%s: invalidated the narrow Q4_K layout\n", __func__);
             sm72_weight_generation.fetch_add(1);
         }
 #endif
@@ -1335,6 +1342,87 @@ const unsigned char * sm72_compact_lookup(
     if (invalid) return nullptr;
     s.offset += bytes;
     return packed;
+}
+
+// Per-buffer, immutable Q4_K weights. A small table stores only float2
+// coefficients. Large entries also transpose codes for the 16-column IMMA.
+// A miss (including a mixed subblock) falls back to the ordinary matrix.
+const uint4 * sm72_verify_lookup(const ggml_tensor * w, cudaStream_t stream, bool & packed) {
+    static const int mib = std::getenv("GGML_CUDA_SM72_VERIFY_MIB") ?
+            std::atoi(std::getenv("GGML_CUDA_SM72_VERIFY_MIB")) : 0;
+    static const int kind = std::getenv("GGML_CUDA_SM72_VERIFY_KIND") ?
+            std::atoi(std::getenv("GGML_CUDA_SM72_VERIFY_KIND")) : 3;
+    constexpr size_t unit = size_t(1) << 20;
+    if (mib < 1 || mib > 10240 || kind < 1 || kind > 3 ||
+        w->op != GGML_OP_NONE || w->view_src || !w->buffer || !ggml_backend_buffer_is_cuda(w->buffer) ||
+        ggml_backend_buffer_get_usage(w->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+        return nullptr;
+    }
+    auto * buffer = static_cast<ggml_backend_cuda_buffer_context *>(w->buffer->context);
+    if (buffer->device != ggml_cuda_get_device()) return nullptr;
+    auto & s = buffer->sm72_verifier;
+    std::lock_guard<std::mutex> guard(s.mutex);
+    const int k = int(w->ne[0]), m = int(w->ne[1]);
+    if (s.tried) {
+        // A draft and a target can share the same output matrix on distinct
+        // streams. Publication is serialized by the buffer mutex and follows
+        // the producing stream's completed validation copy.
+        if (!s.active.load()) return nullptr;
+        const auto it = s.entries.find(w->data);
+        if (it != s.entries.end()) {
+            const auto & e = it->second;
+            if (e.k != k || e.m != m || !e.data) return nullptr;
+            packed = e.codes;
+            return reinterpret_cast<const uint4 *>(e.data);
+        }
+    }
+    // Never synchronize or add a layout conversion to a captured graph.
+    cudaStreamCaptureStatus capture;
+    CUDA_CHECK(cudaStreamIsCapturing(stream, &capture));
+    if (capture != cudaStreamCaptureStatusNone) return nullptr;
+    const size_t count = size_t(k/256)*m;
+    if (!s.tried) {
+        s.tried = true;
+        // Cap small allocations by the size of their original buffer.
+        // Even when packing code bytes, leave space for all other scales.
+        const size_t all = w->buffer->size / sizeof(block_q4_K);
+        const size_t cost = kind & 2 ? 136 : 8;
+        s.limit = std::min(size_t(mib)*unit, GGML_PAD(all*cost + 256, unit));
+        s.code_bytes = s.limit > 256 + all*8 ? s.limit - 256 - all*8 : 0;
+        if (!(kind & 1)) s.code_bytes = s.limit;
+        size_t free = 0, total = 0;
+        CUDA_CHECK(cudaMemGetInfo(&free, &total));
+        if (free <= s.limit + 2048*unit) return nullptr;
+        const auto rc = cudaMalloc(reinterpret_cast<void **>(&s.memory), s.limit);
+        if (rc == cudaErrorMemoryAllocation) {
+            cudaGetLastError();
+            return nullptr;
+        }
+        CUDA_CHECK(rc);
+        s.active.store(true);
+        GGML_LOG_INFO("%s: using %zu MiB for narrow Q4_K weights (kind %d, first %s)\n", __func__, s.limit/unit, kind, w->name);
+    }
+    const size_t left = s.limit - s.offset;
+    packed = (kind & 2) && count*128 <= s.code_bytes && count*136 <= left;
+    if (!packed && (!(kind & 1) || count*8 > left)) return nullptr;
+    // For an integral number of 64-row blocks all sizes are multiples
+    // of 256 bytes. A single rejected header discards the entire entry.
+    auto * dst = s.memory + s.offset;
+    auto * status = reinterpret_cast<int *>(s.memory);
+    CUDA_CHECK(cudaMemsetAsync(status, 0, sizeof(int), stream));
+    sm72_verify_prepare(w, reinterpret_cast<uint4 *>(dst), status, packed, stream);
+    CUDA_CHECK(cudaGetLastError());
+    int invalid = 0;
+    CUDA_CHECK(cudaMemcpyAsync(&invalid, status, sizeof(int), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    s.entries[w->data] = {nullptr, k, m, invalid ? nullptr : dst, packed};
+    if (s.entries.size() == 1 || s.entries.size() == 16 || s.entries.size() == 128) {
+        GGML_LOG_INFO("%s: %zu checked, at %s, valid=%d, codes=%d\n", __func__, s.entries.size(), w->name, !invalid, packed);
+    }
+    if (invalid) return nullptr;
+    s.offset += count*(packed ? 136 : 8);
+    if (packed) s.code_bytes -= count*128;
+    return reinterpret_cast<const uint4 *>(dst);
 }
 
 bool sm72_lt_saved(const ggml_tensor * w, cudaStream_t stream, float2 ** gains, unsigned ** codes) {

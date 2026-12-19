@@ -852,6 +852,163 @@ static bool sm72_try_bf(ggml_backend_cuda_context & ctx, const ggml_tensor * w,
     return true;
 }
 
+#if CUDART_VERSION >= 11080
+// One 16-column IMMA tile. For a uniform Q4_K matrix store one
+// coefficient pair per 256 values. Where memory allows, group the
+// original nibbles by load instruction and warp as well.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 720
+// Signed dot magnitude <= 32*15*128. Every integer in this interval,
+// including the partials, is exactly representable around 1.5 * 2^23.
+static constexpr int sm72_v_bias = 0x4b400000;
+template<int Convert>
+static __device__ __forceinline__ float sm72_v_float(int v) {
+    if constexpr (Convert==1) return __fsub_rn(__int_as_float(v),12582912.f);
+    if constexpr (Convert==2) return __fsub_rn(__int_as_float(v+sm72_v_bias),12582912.f);
+    return float(v);
+}
+
+template<int Shift,int Convert>
+static __device__ __forceinline__ void sm72_v_group(
+        const uint4 raw, const uint4 codes, const float4 scale, float * partial) {
+    sm72_dense_acc acc;
+    nvcuda::wmma::fill_fragment(acc,Convert==1 ? sm72_v_bias : 0);
+    sm72_dense_32<Shift>(acc,raw,codes);
+#pragma unroll
+    for (int i=0;i<8;++i) {
+        const int token=(i/4)*2+i%2;
+        partial[i]+=sm72_v_float<Convert>(acc.x[i])*sm72_dense_lane(scale,token);
+    }
+}
+#endif
+
+template<int Bits> struct sm72_t_size {
+    static constexpr int pairs = (Bits&1)+((Bits>>1)&1)+((Bits>>2)&1)+((Bits>>3)&1);
+    static constexpr int words = pairs*32+8;
+};
+
+template<int Stripe> static __device__ __forceinline__ int sm72_t_index(int tile,int j,int blocks) {
+    return (tile/Stripe*blocks+j)*Stripe+tile%Stripe;
+}
+
+template<int Bits,int Stripe,int Order>
+static __global__ void sm72_t_prepare(const block_q4_K * __restrict__ w, uint4 * __restrict__ table,
+                                      int blocks, int * rejected) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 720
+    const int lane=threadIdx.x,p=lane%4,g=lane/4;
+    const int tile=blockIdx.x*4+threadIdx.y, j=blockIdx.y;
+    const int row=tile*16;
+    const auto & u=w[(row+g)*blocks+j], & v=w[(row+g+8)*blocks+j];
+    const uint4 lh=*reinterpret_cast<const uint4 *>(&u);
+    const uint4 rh=*reinterpret_cast<const uint4 *>(&v);
+    if (!__all_sync(0xffffffffu,sm72_dense_shared(lh) && sm72_dense_shared(rh))) {
+        if (!lane) atomicExch(rejected,1);
+        return;
+    }
+    constexpr int size=sm72_t_size<Bits>::words;
+    const int index=sm72_t_index<Stripe>(tile,j,blocks);
+    uint4 * const base=table+index*size;
+    uint4 * const codes=Order==2 ? table+index*(size-8) : base+(Order==1?8:0);
+    float4 * const coef=reinterpret_cast<float4 *>(Order==2 ?
+            table+gridDim.x*4*blocks*(size-8)+index*8 : base+(Order==1?0:size-8));
+    const unsigned * a=reinterpret_cast<const unsigned *>(u.qs)+2*p;
+    const unsigned * b=reinterpret_cast<const unsigned *>(v.qs)+2*p;
+    int word=0;
+#pragma unroll
+    for(int t=0;t<4;++t) {
+        if(Bits&(1<<t)) {
+            codes[(word++)*32+lane]=sm72_dense_words(a,b,t);
+        }
+    }
+    if(!p) {
+        float2 dl=sm72_dense_dm(lh,0),dr=sm72_dense_dm(rh,0);
+        coef[g]=make_float4(dl.x,dl.y,dr.x,dr.y);
+    }
+#endif
+}
+
+template<int Warps,int Residency,int Bits,int Convert,int Stripe,int Order,int Preload>
+static __global__ void __launch_bounds__(32*Warps,Residency) sm72_tile_q4(
+        const block_q4_K * __restrict__ w, const uint4 * __restrict__ table,
+        const sm72_dense_inputs * __restrict__ x, float * __restrict__ y, int blocks,int m,int n) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 720
+    const int lane=threadIdx.x,g=lane/4,p=lane%4;
+    const int tile=blockIdx.x*Warps+threadIdx.y, row=tile*16;
+    if(row>=m) return;
+    constexpr int size=sm72_t_size<Bits>::words;
+    float result[8]={};
+#pragma unroll 1
+    for (int j=0;j<blocks;++j) {
+        const int index=sm72_t_index<Stripe>(tile,j,blocks);
+        const auto * base=table+index*size;
+        const auto * codes=Order==2?table+index*(size-8):base+(Order==1?8:0);
+        const auto * coef=reinterpret_cast<const float4 *>(Order==2?
+                table+(m/16)*blocks*(size-8)+index*8 : base+(Order==1?0:size-8));
+        const auto * a=reinterpret_cast<const unsigned *>(w[(row+g)*blocks+j].qs)+2*p;
+        const auto * b=reinterpret_cast<const unsigned *>(w[(row+g+8)*blocks+j].qs)+2*p;
+        const auto & inp=x[j];
+        float partial[8]={};
+        int offset=0;
+        float4 dm;
+        if constexpr (Preload>0) dm=coef[g];
+        constexpr int step=Preload<0?-Preload:Preload;
+#pragma unroll
+        for (int z=0;z<4;z+=step) {
+            uint4 raw[step];
+#pragma unroll
+            for (int t=0;t<step;++t) {
+                if (Bits&(1<<(z+t))) raw[t]=codes[(offset++)*32+lane];
+                else raw[t]=sm72_dense_words(a,b,z+t);
+            }
+#pragma unroll
+            for (int t=0;t<step;++t) {
+                const int d=2*(z+t);
+                sm72_v_group<0,Convert>(raw[t],inp.x[d][lane],inp.scale[d][p],partial);
+                sm72_v_group<4,Convert>(raw[t],inp.x[d+1][lane],inp.scale[d+1][p],partial);
+            }
+        }
+        if constexpr (Preload<0) dm=coef[g];
+        const float4 sum=inp.sum_block[p];
+#pragma unroll
+        for (int i=0;i<8;++i) {
+            const float d=(i&2)?dm.z:dm.x, t=(i&2)?dm.w:dm.y;
+            result[i]+=d*partial[i]-t*sm72_dense_lane(sum,2*(i/4)+i%2);
+        }
+    }
+#pragma unroll
+    for (int i=0;i<8;++i) {
+        const int col=2*p+8*(i/4)+i%2;
+        if (col<n) y[col*m+row+g+8*((i/2)%2)]=result[i];
+    }
+#endif
+}
+
+void sm72_verify_prepare(const ggml_tensor * w, uint4 * dst, int * status, bool packed, cudaStream_t stream) {
+    const int blocks=int(w->ne[0]/256), m=int(w->ne[1]);
+    const auto * src=static_cast<const block_q4_K *>(w->data);
+    const dim3 grid(m/64,blocks), threads(32,4);
+    if (packed) {
+        sm72_t_prepare<15,1,0><<<grid,threads,0,stream>>>(src,dst,blocks,status);
+    } else {
+        sm72_t_prepare<0,1,0><<<grid,threads,0,stream>>>(src,dst,blocks,status);
+    }
+}
+
+static bool sm72_verify_mat(const ggml_tensor * w, const sm72_dense_inputs * x, float * y,
+                            int blocks, int m, int n, cudaStream_t stream) {
+    if (n>16 || m%64!=0) return false;
+    bool packed=false;
+    const auto * data=sm72_verify_lookup(w,stream,packed);
+    if (!data) return false;
+    const auto * src=static_cast<const block_q4_K *>(w->data);
+    if (packed) {
+        sm72_tile_q4<4,5,15,1,1,0,-1><<<m/64,dim3(32,4),0,stream>>>(src,data,x,y,blocks,m,n);
+    } else {
+        sm72_tile_q4<4,4,0,1,1,0,1><<<m/64,dim3(32,4),0,stream>>>(src,data,x,y,blocks,m,n);
+    }
+    return true;
+}
+#endif
+
 static bool sm72_try_dense_imma(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * x,
                                 ggml_tensor * y, int cc) {
     static const int group = getenv("GGML_CUDA_SM72_DA8") ? atoi(getenv("GGML_CUDA_SM72_DA8")) : 0;
@@ -880,6 +1037,11 @@ static bool sm72_try_dense_imma(ggml_backend_cuda_context & ctx, const ggml_tens
             // The packer zeroes missing columns in the final group.
             sm72_dense_pack<G><<<dim3(nb,groups*T*4),dim3(32,4),0,stream>>>(
                 static_cast<const float4 *>(x->data),tmp.get(),nb,n);
+#if CUDART_VERSION >= 11080
+            if constexpr (G==32 && T==1) {
+                if (sm72_verify_mat(w,tmp.get(),static_cast<float *>(y->data),nb,m,n,stream)) return;
+            }
+#endif
             sm72_dense_imma<G,T,R><<<dim3((m+63)/64,groups),dim3(32,4),0,stream>>>(
                 static_cast<const block_q4_K *>(w->data),tmp.get(),static_cast<float *>(y->data),nb,m,n);
         };

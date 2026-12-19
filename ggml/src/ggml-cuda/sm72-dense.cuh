@@ -30,5 +30,10 @@ bool sm72_rms_sequence(ggml_backend_cuda_context & ctx, ggml_tensor * post, ggml
 const unsigned char * sm72_compact_lookup(
         const ggml_tensor * w, const ggml_tensor * gate, cudaStream_t stream);
 
+// The verifier publishes a layout only after checking all Q4_K headers.
+// The original CUDA weight buffer owns the derived data and its generation.
+const uint4 * sm72_verify_lookup(const ggml_tensor * w, cudaStream_t stream, bool & packed);
+void sm72_verify_prepare(const ggml_tensor * w, uint4 * dst, int * status, bool packed, cudaStream_t stream);
+
 bool sm72_lt_saved(const ggml_tensor * w, cudaStream_t stream, float2 ** gains, unsigned ** codes);
 #endif
