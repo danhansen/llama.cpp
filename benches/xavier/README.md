@@ -2,6 +2,8 @@
 
 This branch targets a single 32K sequence on a 32 GB Xavier, CUDA 12.6 and SM72. Its starting point is `8142a9c76663bf117b3583eea5c25f170f9e47f6`. The tests use Qwen4 35B A3B with F16 KV, full GPU offload and lazy access to the second GGUF shard. Keep both shards together. A 32,640-token prompt leaves room for 128 generated tokens.
 
+For the dense text model, see [Muse Glimmer 1.5 on Xavier](MUSE.md). Its guide includes prefill and DFlash2 switches, kernel checks and paired accuracy measurements.
+
 ## Build
 
 ```bash
