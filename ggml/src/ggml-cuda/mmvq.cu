@@ -1374,14 +1374,19 @@ static __global__ void sm72_q8_dense(const block_q8_0 * __restrict__ w,
     }
 }
 
-// Two or three columns for the target's verification pass. Read each
+static bool sm72_four() {
+    static const bool enabled=!getenv("GGML_CUDA_SM72_FOUR") || atoi(getenv("GGML_CUDA_SM72_FOUR"))!=0;
+    return enabled;
+}
+
+// Two to four columns for the target's verification pass. Read each
 // quantized Q8 weight once and keep the baseline warp partials in
 // the same addition order as mul_mat_vec_q. Match the FMA boundaries too.
 template<int K, int N>
 static __global__ void sm72_q8_verify(const block_q8_0 * __restrict__ w,
         const block_q8_1 * __restrict__ y, float * __restrict__ dst,
         int stride_row, int stride_y, int stride_dst) {
-    static_assert((K == 512 || K == 256) && (N == 2 || N == 3));
+    static_assert((K == 512 || K == 256) && (N >= 2 && N <= 4));
     const int row = blockIdx.x * 4 + threadIdx.y;
     w += size_t(row) * stride_row;
     const int part = (threadIdx.x % 4) * 2;
@@ -1437,11 +1442,16 @@ static __global__ void sm72_pack_verify(const block_q8_1 * __restrict__ y,
         packed[i]=make_int4(a0,a1,get_int_b4(b.qs,p),get_int_b4(b.qs,p+1));
         int4 last=make_int4(0,0,int(__half_as_ushort(__low2half(a.ds))) |
                             (int(__half_as_ushort(__low2half(b.ds)))<<16),0);
-        if constexpr (N==3) {
+        if constexpr (N>=3) {
             const block_q8_1 &c = y[2*stride_y+k];
             last.x=get_int_b4(c.qs,p);
             last.y=get_int_b4(c.qs,p+1);
             last.w=__float_as_int(__half2float(__low2half(c.ds)));
+        }
+        if constexpr (N==4) {
+            const block_q8_1 &d = y[3*stride_y+k];
+            packed[size*2+i]=make_int4(get_int_b4(d.qs,p),get_int_b4(d.qs,p+1),
+                                       __float_as_int(__low2float(d.ds)),0);
         }
         packed[size+i]=last;
     }
@@ -1477,7 +1487,11 @@ static __global__ void __launch_bounds__(128,6) sm72_wide_verify(
                     const float db=__half2float(__ushort_as_half((unsigned short)(unsigned(b.z)>>16)));
                     v[0]={a.x,a.y,da};
                     v[1]={a.z,a.w,db};
-                    if constexpr (N==3) v[2]={b.x,b.y,__int_as_float(b.w)};
+                    if constexpr (N>=3) v[2]={b.x,b.y,__int_as_float(b.w)};
+                    if constexpr (N==4) {
+                        const int4 c=y[K/4+i];
+                        v[3]={c.x,c.y,__int_as_float(c.z)};
+                    }
                 }
             } else {
 #pragma unroll
@@ -1928,7 +1942,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
 
 #if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     if constexpr (type == GGML_TYPE_Q8_0) {
-        if (cc == 720 && (ncols_dst == 2 || ncols_dst == 3) && type_dst == GGML_TYPE_F32 &&
+        if (cc == 720 && (ncols_dst == 2 || ncols_dst == 3 || (ncols_dst==4 && sm72_four())) && type_dst == GGML_TYPE_F32 &&
                 nsamples_x == 1 && nsamples_dst == 1 && nrows_x == nrows_dst &&
                 !ids && nchannels_x == 1 && nchannels_y == 1 && nchannels_dst == 1 &&
                 !fusion.gate && !fusion.shared_up && !fusion.x_bias && !fusion.gate_bias &&
@@ -1938,7 +1952,10 @@ static void mul_mat_vec_q_switch_ncols_dst(
             const auto * y = (const block_q8_1 *) vy;
             const auto launch = [&](auto k) {
                 constexpr int K = decltype(k)::value;
-                if (ncols_dst == 3) {
+                if (ncols_dst == 4) {
+                    sm72_q8_verify<K,4><<<nrows_x/4,block,0,stream>>>(
+                        w,y,(float *) dst,stride_row_x,stride_col_y,stride_col_dst);
+                } else if (ncols_dst == 3) {
                     sm72_q8_verify<K,3><<<nrows_x/4,block,0,stream>>>(
                         w,y,(float *) dst,stride_row_x,stride_col_y,stride_col_dst);
                 } else {
@@ -2457,7 +2474,7 @@ void ggml_cuda_mul_mat_vec_q(
 #if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     static const int mode72=getenv("GGML_CUDA_SM72_SLOTS")?atoi(getenv("GGML_CUDA_SM72_SLOTS")):3;
     if ((mode72&1) && src0->type==GGML_TYPE_Q5_K && ids && dst->type==GGML_TYPE_F32 &&
-            ne02==256 && ne03==1 && ne13==1 && ne3==1 && ne1==8 && ne2>=2 && ne2<=3 &&
+            ne02==256 && ne03==1 && ne13==1 && ne3==1 && ne1==8 && ne2>=2 && (ne2<=3 || (ne2==4 && sm72_four())) &&
             ne10==ne00 && ne0==ne01 && ne12==ne2 && s11*32==ne00 &&
             !fusion_local.shared_up && !fusion_local.x_bias && !fusion_local.gate_bias &&
             !fusion_local.x_scale && !fusion_local.gate_scale &&
@@ -2474,7 +2491,7 @@ void ggml_cuda_mul_mat_vec_q(
         }
     }
     if (src0->type==GGML_TYPE_Q6_K && ids && dst->type==GGML_TYPE_F32 &&
-            ne02==256 && ne03==1 && ne13==1 && ne3==1 && ne1==8 && ne2>=2 && ne2<=3 &&
+            ne02==256 && ne03==1 && ne13==1 && ne3==1 && ne1==8 && ne2>=2 && (ne2<=3 || (ne2==4 && sm72_four())) &&
             ne10==ne00 && ne0==ne01 && ne12==ne2 && s11*32==ne00 &&
             !fusion_local.shared_up && !fusion_local.x_bias && !fusion_local.gate_bias &&
             !fusion_local.x_scale && !fusion_local.gate_scale &&
@@ -2509,7 +2526,7 @@ void ggml_cuda_mul_mat_vec_q(
     if (src0->type == GGML_TYPE_Q8_0 && !ids && !fusion && dst->type == GGML_TYPE_F32 &&
             ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 && ne2 == 1 && ne3 == 1 &&
             ne11 == ne1 && ne10 == ne00 && ne01 == ne0 && s01 == ne00/32 &&
-            ne1 >= 1 && ne1 <= 3 && ((uintptr_t)src0->data & 3u) == 0 &&
+            ne1 >= 1 && (ne1 <= 3 || (ne1==4 && sm72_four())) && ((uintptr_t)src0->data & 3u) == 0 &&
             ne00==2048 && (ne0==12288 || ne0==8192 || ne0==248320 || ne0==512 ||
                 // Single-proposal view of the Qwen4 Q8_0 vocabulary head.
                 (ne1==1 && src0->view_src && src0->view_src->ne[0]==2048 &&
@@ -2526,7 +2543,7 @@ void ggml_cuda_mul_mat_vec_q(
                 sm72_wide_verify<K,N,1,false><<<ne0/4,block,0,stream>>>(w,y,(float *)dst_d,s11,s1);
                 return;
             }
-            ggml_cuda_pool_alloc<int4> packed(ctx.pool(),(K/8)*(N==1 ? 1 : 2));
+            ggml_cuda_pool_alloc<int4> packed(ctx.pool(),(K/8)*(N==1 ? 1 : N==4 ? 3 : 2));
             sm72_pack_verify<N><<<K/1024,128,0,stream>>>(y,packed.get(),s11);
             if constexpr(N==3) {
                 if (ne0==248320) {
@@ -2538,6 +2555,7 @@ void ggml_cuda_mul_mat_vec_q(
             sm72_wide_verify<K,N,1,true><<<ne0/4,block,0,stream>>>(
                 w,packed.get(),(float *)dst_d,s11,s1);
         };
+        if (ne1==4) return launch(std::integral_constant<int,4>{});
         if (ne1==3) return launch(std::integral_constant<int,3>{});
         if (ne1==2) return launch(std::integral_constant<int,2>{});
         return launch(std::integral_constant<int,1>{});
