@@ -76,3 +76,21 @@ done
 ```
 
 Only use the counts if the token IDs and every final logit agree byte for byte. The first 39 layers route every row. The last layer has a single output at the end of each prompt, so a 32,640-token request contributes 625 records. The four prompts together have 862 records. Check the model, backend, token list, microbatch size, context and first token against the separate timed server. To verify a kernel change, repeat capture with that change enabled. Compare the CSV containing the ordered-ID hashes and counts as well as all output logits.
+
+## Interpreting expert counts
+
+[The summary tool](route_summary.py) checks all 256 counts, layer coverage, and the row totals. It pools counts including zeros across the 39 full layers at each position. Use the optional `--candidate` argument to check that a second capture agrees on the count vectors and ordered ID hashes. Also compare the saved logits as shown above.
+
+```bash
+python3 -B benches/xavier/route_summary.py "$experiment/capture.csv"
+```
+
+A narrow tile holds 1–16 assignments and a wide tile holds 17–32. The last column of the summary shows how many arithmetic columns could be avoided by using an eight-column increment for the final tile. Reading the weights and applying their scales still costs time.
+
+## Effect of expert balance in the controlled replay
+
+In two orders on Xavier the original assignments averaged 10.946, 17.104 and 29.332 ms per representative layer at widths 512, 1,024 and 2,048 respectively. Sorting by first expert changed these figures by +0.28%, +0.32% and −0.33%. Shuffling tokens changed them by +0.20%, −0.10% and +0.50%. Both exclude the cost of permuting the tokens. The four control measurements at width 2,048 were also close, with the two starting and two ending runs averaging 29.423 and 29.241 ms respectively.
+
+A diagnostic that kept the active expert set and reassigned tokens in groups of 16 saved 25.08%, 18.41% and 10.14% of layer time, respectively. Reassigning evenly without alignment instead increased time by 10.40% at width 1,024. There were more tiles to process. These synthetic reassignments change the model's predictions. They help isolate kernel costs and cannot serve as generation optimizations.
+
+The graph calibration uses the raw text capture and callbacks. Use the separate fused replay above to inspect production-style routing. In the 8,192-token example with 2,048-token batches, the mean was 64 assignments per expert, the median was 28 and the maximum was 1,971. The busiest eight experts at each layer accounted for 25.23% of assignments across the prompt. Useful columns accounted for 89.45% of the columns in active tiles. These statistics exclude the final single-row output projection.
