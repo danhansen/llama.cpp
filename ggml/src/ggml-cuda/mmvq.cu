@@ -2599,9 +2599,6 @@ static __device__ __forceinline__ float sm72_compact_dot(
     return __fmaf_rn(gain.x, sd, -__fmul_rn(gain.y, sm));
 }
 
-bool sm72_resident_packed(const ggml_tensor * w);
-void sm72_resident_export(const ggml_tensor * w, void * dst, cudaStream_t stream);
-
 // Decode a single token without converting an entire resident buffer back
 // to Q4_K for the last target call. Each warp owns one of four 64-code
 // groups. The low/high row pair shares the same 16-byte transaction.

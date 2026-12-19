@@ -35,5 +35,11 @@ const unsigned char * sm72_compact_lookup(
 const uint4 * sm72_verify_lookup(const ggml_tensor * w, cudaStream_t stream, bool & packed);
 void sm72_verify_prepare(const ggml_tensor * w, uint4 * dst, int * status, bool packed, cudaStream_t stream);
 
+// Reversible, GPU-only tables. All readers must support the current
+// tensor and arithmetic policy before the graph can retain a table.
+bool sm72_resident_supported(const ggml_tensor * y, int cc);
+bool sm72_resident_packed(const ggml_tensor * w);
+void sm72_resident_export(const ggml_tensor * w, void * dst, cudaStream_t stream);
+
 bool sm72_lt_saved(const ggml_tensor * w, cudaStream_t stream, float2 ** gains, unsigned ** codes);
 #endif

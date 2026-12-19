@@ -1347,8 +1347,6 @@ void sm72_resident_state::restore(int device, bool disable, const std::unordered
 // Only evaluate in-place layouts in a single-device inference session.
 // All readers of a transformed buffer must support its current layout.
 // Inspect the whole graph before capture, including all source aliases.
-bool sm72_resident_supported(const ggml_tensor * y, int cc);
-
 static void sm72_resident_plan(ggml_backend_cuda_context * ctx, ggml_cgraph * graph) {
     constexpr size_t unit = size_t(1) << 20;
     static const int mib = std::getenv("GGML_CUDA_SM72_VERIFY_MIB") ?
@@ -1593,9 +1591,6 @@ const unsigned char * sm72_compact_lookup(
 // Per-buffer, immutable Q4_K weights. A small table stores only float2
 // coefficients. Large entries also transpose codes for the 16-column IMMA.
 // A miss (including a mixed subblock) falls back to the ordinary matrix.
-bool sm72_resident_packed(const ggml_tensor * w);
-void sm72_resident_export(const ggml_tensor * w, void * dst, cudaStream_t stream);
-
 bool sm72_resident_packed(const ggml_tensor * w) {
     if (!sm72_resident_bytes() || !w->buffer || !ggml_backend_buffer_is_cuda(w->buffer)) return false;
     const auto & s = static_cast<const ggml_backend_cuda_buffer_context *>(w->buffer->context)->sm72_resident;

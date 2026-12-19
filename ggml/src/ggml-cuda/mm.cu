@@ -1098,9 +1098,6 @@ static bool sm72_dense_supported(const ggml_tensor * w, const ggml_tensor * x, c
 }
 
 #if CUDART_VERSION >= 11080
-bool sm72_resident_packed(const ggml_tensor * w);
-void sm72_resident_export(const ggml_tensor * w, void * dst, cudaStream_t stream);
-bool sm72_resident_supported(const ggml_tensor * y, int cc);
 static bool sm72_lt_supports(const ggml_tensor * w, const ggml_tensor * x, const ggml_tensor * y, int cc, int policy);
 
 bool sm72_resident_supported(const ggml_tensor * y, int cc) {
