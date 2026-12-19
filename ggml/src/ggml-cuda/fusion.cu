@@ -3227,7 +3227,16 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
         }
         // sized for the largest MMVQ batch, so the size does not depend on the batch size
         const int64_t ne0_padded = GGML_PAD(producer->ne[0], MATRIX_ROW_PADDING);
-        const size_t  nbytes     = (size_t) MMVQ_MAX_BATCH_SIZE * ne0_padded/QK8_1 * sizeof(block_q8_1);
+        size_t nbytes = (size_t) MMVQ_MAX_BATCH_SIZE * ne0_padded/QK8_1 * sizeof(block_q8_1);
+#if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
+        // Reserve the auxiliary matrix only for rows supported by the
+        // SM72 RMS packer. Keep capacity independent of the current batch.
+        static const bool packed = getenv("GGML_CUDA_SM72_RMS") && atoi(getenv("GGML_CUDA_SM72_RMS"));
+        if (packed && producer->type == GGML_TYPE_F32 && producer->ne[0] > 4096 &&
+            producer->ne[0] <= 8192 && producer->ne[0]%256 == 0 && ggml_is_matrix(producer)) {
+            nbytes = std::max(nbytes, 2048*(size_t(producer->ne[0]) + sizeof(float)));
+        }
+#endif
         ggml_tensor * scratch = params->add_scratch(params->user_data, nbytes, cgraph->nodes[info.norm], cgraph->nodes[info.last]);
         const_cast<ggml_tensor *>(producer)->extra = scratch;
         scratch->extra = const_cast<ggml_tensor *>(producer);

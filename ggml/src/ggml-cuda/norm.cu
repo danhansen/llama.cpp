@@ -5,7 +5,12 @@
 #include "common-math.cuh"
 #include "norm.cuh"
 #include "convert.cuh"
+#include "mmvq.cuh"
 #include <cstdint>
+
+#if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
+bool sm72_lt_norm(ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, ggml_tensor *, ggml_tensor *, float);
+#endif
 
 template <int block_size, bool do_multiply = false, bool do_add = false>
 static __global__ void norm_f32(const float * x,
@@ -1001,13 +1006,18 @@ void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * 
     if (scratch != nullptr && ctx.curr_stream_no == 0) {
         const int64_t nrows = ne01*ne02*ne03;
 
+#if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
+        if (sm72_lt_norm(ctx, rms_norm_src, mul_src, mul_tensor, scratch, eps)) {
+            return;
+        }
+#endif
         rms_norm_convert_dst<block_q8_1> convert;
         convert.data           = (block_q8_1 *) scratch->data;
         convert.stride_row     = GGML_PAD(ne00, MATRIX_ROW_PADDING)/QK8_1;
         convert.stride_channel = convert.stride_row*ne01;
         convert.stride_sample  = convert.stride_channel*ne02;
 
-        if (nrows*convert.stride_row*(int64_t) sizeof(block_q8_1) <= (int64_t) ggml_nbytes(scratch) &&
+        if (nrows <= MMVQ_MAX_BATCH_SIZE && nrows*convert.stride_row*(int64_t) sizeof(block_q8_1) <= (int64_t) ggml_nbytes(scratch) &&
                 ggml_is_contiguous(mul_tensor) && ggml_are_same_shape(mul_tensor, rms_norm_src)) {
             bool written = false;
             rms_norm_launch_typed(mul_tensor, [&](auto * dst_d) {

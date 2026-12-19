@@ -1,5 +1,6 @@
 #include "common-arch.cuh"
 #include "common-context.cuh"
+#include "common-reduce.cuh"
 #include "mm.cuh"
 #include "convert.cuh"
 #include "fp8.cuh"
@@ -1109,6 +1110,82 @@ static __global__ void sm72_lt_swiglu(const int * __restrict__ up,const int * __
     }
 }
 
+bool sm72_lt_norm(ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, ggml_tensor *, ggml_tensor *, float);
+// Keep the same sum order as the vectorized 1024-thread RMS kernel.
+// The FP32 result remains available to every graph consumer. In parallel,
+// produce one signed activation matrix in cuBLASLt COL4_4R2_8C layout.
+static __global__ void __launch_bounds__(1024) sm72_rms_pack(
+        const float4 * x, const float4 * mul, float4 * y, unsigned * __restrict__ codes,
+        float * __restrict__ gains, int k, int n, int valid, float eps) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 720
+    const int r = blockIdx.x, tid = threadIdx.x;
+    const int offset = r*(k/4);
+    __shared__ float sums[32], maxima[32];
+    float4 v[2];
+    float sum = 0.f;
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const int i = tid + j*1024;
+        if (r < valid && i < k/4) {
+            const float4 f = x[offset+i];
+            v[j] = f;
+            sum += f.x*f.x + f.y*f.y + f.z*f.z + f.w*f.w;
+        }
+    }
+    sum = block_reduce<block_reduce_method::SUM, 1024>(sum, sums);
+    const float scale = rsqrtf(sum / k + eps);
+    float top = 0.f;
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const int i = tid + j*1024;
+        if (r < valid && i < k/4) {
+            const float4 a = mul[i], f = v[j];
+            const float4 u = make_float4(scale*f.x*a.x, scale*f.y*a.y, scale*f.z*a.z, scale*f.w*a.w);
+            y[offset+i] = u;
+            v[j] = u;
+            top = fmaxf(top, sm72_dense_amax(u));
+        }
+    }
+    top = block_reduce<block_reduce_method::MAX, 1024>(top, maxima);
+    const float inv = top ? __fdiv_rn(127.f, top) : 0.f;
+    if (!tid) gains[r] = top*(1.f/127.f);
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const int i = tid + j*1024;
+        if (i < k/4) {
+            const int pos = (i/8*n+(r&~7))*8+((r%2)*8+i%8)*4+(r%8/2);
+            codes[pos] = r < valid ? sm72_dense_codes(v[j], inv) : 0u;
+        }
+    }
+#endif
+}
+
+bool sm72_lt_norm(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_tensor * mul,
+                  ggml_tensor * dst, ggml_tensor * scratch, float eps) {
+    static const bool enabled = getenv("GGML_CUDA_SM72_RMS") && atoi(getenv("GGML_CUDA_SM72_RMS"));
+    static const int policy = getenv("GGML_CUDA_SM72_LT8") ? atoi(getenv("GGML_CUDA_SM72_LT8")) : 0;
+    static const int cut = getenv("GGML_CUDA_SM72_LT8_MIN") ? atoi(getenv("GGML_CUDA_SM72_LT8_MIN")) : 128;
+    if (!enabled || (policy != 1 && policy != 2) || !sm72_imma_compiled(ggml_cuda_info().devices[ctx.device].cc) ||
+        x->ne[1] < 17 || x->ne[1] < cut || x->ne[1] > 2048 || x->ne[0] <= 4096 || x->ne[0] > 8192 || x->ne[0]%256 ||
+        x->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
+        !ggml_is_matrix(x) || !ggml_are_same_shape(x, dst) || !ggml_is_vector(mul) || mul->ne[0] != x->ne[0] ||
+        !ggml_is_contiguous(x) || !ggml_is_contiguous(mul) || !ggml_is_contiguous(dst) ||
+        ((uintptr_t(x->data)|uintptr_t(mul->data)|uintptr_t(dst->data)|uintptr_t(scratch->data)) & 15)) {
+        return false;
+    }
+    const int k = x->ne[0], valid = x->ne[1], n = GGML_PAD(valid, 32);
+    if (ggml_nbytes(scratch) < n*(k + sizeof(float))) {
+        return false;
+    }
+    auto * codes = static_cast<unsigned *>(scratch->data);
+    sm72_rms_pack<<<n, 1024, 0, ctx.stream()>>>(
+        static_cast<const float4 *>(x->data), static_cast<const float4 *>(mul->data),
+        static_cast<float4 *>(dst->data), codes, reinterpret_cast<float *>(codes + n*(k/4)), k, n, valid, eps);
+    CUDA_CHECK(cudaGetLastError());
+    ctx.convert_scratch_set(scratch, valid, GGML_TYPE_I8);
+    return true;
+}
+
 template<bool Alternate,int Words>
 static bool sm72_lt_run(ggml_backend_cuda_context & ctx,const ggml_tensor * w,const ggml_tensor * x,ggml_tensor * y, const ggml_tensor * gate=nullptr) {
     const int k=w->ne[0],m=w->ne[1],valid=x->ne[1],n=((valid+31)/32)*32;
@@ -1142,24 +1219,32 @@ static bool sm72_lt_run(ggml_backend_cuda_context & ctx,const ggml_tensor * w,co
     if (flags&CUBLASLT_NUMERICAL_IMPL_FLAGS_IMMA) {
         cudaStream_t stream=ctx.stream();
         ggml_cuda_pool_alloc<float2> wg(ctx.pool(),m);
-        ggml_cuda_pool_alloc<float> xg(ctx.pool(),n);
-        ggml_cuda_pool_alloc<unsigned> wt(ctx.pool(),m*(k/4)), xt(ctx.pool(),n*(k/4));
+        // The scratch is valid only in this graph evaluation, and only
+        // when the producer wrote the requested number of packed rows.
+        const auto * packed = Alternate ? nullptr : static_cast<const unsigned *>(
+                ggml_cuda_convert_lookup(ctx, x, GGML_TYPE_I8));
+        ggml_cuda_pool_alloc<float> xg(ctx.pool());
+        const float * gains = packed ? reinterpret_cast<const float *>(packed + n*(k/4)) : xg.alloc(n);
+        ggml_cuda_pool_alloc<unsigned> wt(ctx.pool(), m*(k/4)), xt(ctx.pool());
+        const unsigned * input = packed ? packed : xt.alloc(n*(k/4));
         ggml_cuda_pool_alloc<int> z(ctx.pool(),m*n);
         const auto * weights=static_cast<const block_q4_K *>(w->data);
         sm72_lt_weight_scale<<<m/4,dim3(32,4),0,stream>>>(weights,wg.get(),k/256);
         sm72_lt_weights<Words,Alternate><<<dim3(m/(4*Words),k/256),128,0,stream>>>(
             weights,wg.get(),wt.get(),k/256,m);
-        const auto * activations=static_cast<const float4 *>(x->data);
-        if (Alternate || k<2048 || k>20480) {
-            sm72_lt_inputs<Alternate><<<n,256,0,stream>>>(activations,xt.get(),xg.get(),k,n,valid);
-        } else if (k<=8192) {
-            sm72_lt_quad<256,8><<<n/4,256,0,stream>>>(
-                activations,reinterpret_cast<uint4 *>(xt.get()),xg.get(),k,n,valid);
-        } else {
-            sm72_lt_cache<1024,5><<<n,1024,0,stream>>>(activations,xt.get(),xg.get(),k,n,valid);
+        if (!packed) {
+            const auto * activations=static_cast<const float4 *>(x->data);
+            if (Alternate || k<2048 || k>20480) {
+                sm72_lt_inputs<Alternate><<<n,256,0,stream>>>(activations,xt.get(),xg.get(),k,n,valid);
+            } else if (k<=8192) {
+                sm72_lt_quad<256,8><<<n/4,256,0,stream>>>(
+                    activations,reinterpret_cast<uint4 *>(xt.get()),xg.get(),k,n,valid);
+            } else {
+                sm72_lt_cache<1024,5><<<n,1024,0,stream>>>(activations,xt.get(),xg.get(),k,n,valid);
+            }
         }
         const int one=1,zero=0;
-        CUBLAS_CHECK(cublasLtMatmul(lt,op,&one,Alternate?xt.get():wt.get(),a,Alternate?wt.get():xt.get(),b,
+        CUBLAS_CHECK(cublasLtMatmul(lt,op,&one,Alternate?input:wt.get(),a,Alternate?wt.get():input,b,
                                     &zero,z.get(),c,z.get(),c,&choice.algo,nullptr,0,stream));
         if (gate) {
             ggml_cuda_pool_alloc<float2> gg(ctx.pool(),m);
@@ -1168,16 +1253,16 @@ static bool sm72_lt_run(ggml_backend_cuda_context & ctx,const ggml_tensor * w,co
             sm72_lt_weight_scale<<<m/4,dim3(32,4),0,stream>>>(gw,gg.get(),k/256);
             sm72_lt_weights<Words,false><<<dim3(m/(4*Words),k/256),128,0,stream>>>(
                 gw,gg.get(),wt.get(),k/256,m);
-            CUBLAS_CHECK(cublasLtMatmul(lt,op,&one,wt.get(),a,xt.get(),b,&zero,
+            CUBLAS_CHECK(cublasLtMatmul(lt,op,&one,wt.get(),a,input,b,&zero,
                                         gz.get(),c,gz.get(),c,&choice.algo,nullptr,0,stream));
             sm72_lt_swiglu<<<dim3(m/32,n/32),dim3(32,8),0,stream>>>(
-                z.get(),gz.get(),static_cast<float *>(y->data),wg.get(),gg.get(),xg.get(),m,valid);
+                z.get(),gz.get(),static_cast<float *>(y->data),wg.get(),gg.get(),gains,m,valid);
         } else if constexpr (Alternate) {
             sm72_lt_output_nt<<<dim3(m/32,n/8),dim3(32,8),0,stream>>>(
-                z.get(),static_cast<float *>(y->data),wg.get(),xg.get(),m,n,valid);
+                z.get(),static_cast<float *>(y->data),wg.get(),gains,m,n,valid);
         } else {
             sm72_lt_output<<<dim3(m/32,n/32),dim3(32,8),0,stream>>>(
-                z.get(),static_cast<float *>(y->data),wg.get(),xg.get(),m,valid);
+                z.get(),static_cast<float *>(y->data),wg.get(),gains,m,valid);
         }
         CUDA_CHECK(cudaGetLastError());
         used=true;
