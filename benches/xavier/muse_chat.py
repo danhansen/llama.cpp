@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Single-user text chat with the official Muse GGUF and an optional DFlash2 draft."""
+"""Single-user Muse chat with an optional image projector and DFlash2 draft."""
 import argparse
+from base64 import b64encode
 import contextlib
 import http.client
 import json
@@ -41,17 +42,21 @@ def command(args, sock):
     cmd = [
         str(args.server), "--host", str(sock), "--no-ui", "--no-slots", "--threads-http", "2",
         "-m", str(args.model), "-ngl", "99", "-lm", "dio", "-lzm", "on", "-fit", "off",
-        "-np", "1", "-c", "32768", "-b", str(args.batch), "-ub", str(args.batch), "-fa", "on", "-t", "4",
+        "-np", "1", "-c", str(getattr(args, "context", 32768)), "-b", str(args.batch), "-ub", str(args.batch), "-fa", "on", "-t", "4",
         "--ctx-checkpoints", "0", "--cache-ram", "0", "--no-context-shift", "--no-mmproj",
         "--jinja", "--reasoning-effort", args.effort, "--temp", "0", "-s", "72",
     ]
-    if os.environ.get("LLAMA_DFLASH_TREE", "0") in ("0", "1"):
+    projector = getattr(args, "mmproj", None)
+    if projector:
+        i = cmd.index("--no-mmproj")
+        cmd[i:i+1] = ["--mmproj", str(projector)]
+    if not projector and os.environ.get("LLAMA_DFLASH_TREE", "0") in ("0", "1"):
         cmd.append("--backend-sampling")
     if args.draft:
         cmd += ["--spec-type", "draft-dflash2", "-md", str(args.draft), "-ngld", "99",
                 "--spec-draft-n-max", str(args.draft_tokens), "--spec-draft-n-min", "1",
                 "--spec-draft-p-min", "0"]
-    if not args.chat:
+    if not args.chat or projector:
         cmd.append("--no-cache-prompt")
     return cmd
 
@@ -144,10 +149,33 @@ def answer(sock, history, args):
     return result
 
 
+def image_url(path):
+    data = path.read_bytes()
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        mime = "image/png"
+    elif data.startswith(b"\xff\xd8\xff"):
+        mime = "image/jpeg"
+    else:
+        raise ValueError("Expected a PNG or JPEG image")
+    return "data:" + mime + ";base64," + b64encode(data).decode("ascii")
+
+
+def user_turn(text, image=None):
+    if image:
+        text = [
+            dict(type="image_url", image_url=dict(url=image)),
+            dict(type="text", text=text),
+        ]
+    return dict(role="user", content=text)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--server", type=Path, default=Path("build/bin/llama-server"))
     p.add_argument("--model", type=Path, required=True)
+    p.add_argument("--mmproj", type=Path, help="Enable the matching image projector.")
+    p.add_argument("--image", type=Path, help="Attach a local PNG or JPEG to the initial user message.")
+    p.add_argument("--context", type=int, choices=(32768, 65536), default=32768)
     p.add_argument("--draft", type=Path, help="DFlash2 GGUF. Omit for direct generation.")
     p.add_argument("--draft-tokens", type=int, choices=range(1, 16), default=15)
     p.add_argument("--batch", type=int, choices=(256, 512, 1024, 2048), default=512)
@@ -162,11 +190,17 @@ def main():
         p.error("Provide exactly one of a prompt, --chat or --serve PORT")
     if args.serve is not None and not 1024 <= args.serve <= 65535:
         p.error("Expected a local port in 1024..65535")
-    if not 1 <= args.tokens < 32768:
-        p.error("Expected a generation limit in 1..32767")
-    for path in (args.model, args.server, args.draft):
+    if not 1 <= args.tokens < args.context:
+        p.error(f"Expected a generation limit in 1..{args.context-1}")
+    if args.image and (not args.mmproj or args.serve is not None):
+        p.error("--image needs --mmproj and a prompt or --chat")
+    for path in (args.model, args.server, args.draft, args.mmproj, args.image):
         if path is not None and not path.is_file():
             p.error(f"Missing {path}")
+    try:
+        image = image_url(args.image) if args.image else None
+    except ValueError as exc:
+        p.error(str(exc))
     args.server = args.server.resolve()
     if args.serve is not None:
         args.chat = True
@@ -179,7 +213,7 @@ def main():
         p.error("Empty prompt")
     with serve(args) as sock:
         if not args.chat:
-            answer(sock, [dict(role="user", content=args.prompt)], args)
+            answer(sock, [user_turn(args.prompt, image)], args)
             return
         history = []
         while True:
@@ -193,12 +227,13 @@ def main():
             if line.strip() == "/clear":
                 history.clear()
                 continue
-            turn = dict(role="user", content=line.rstrip("\n"))
+            turn = user_turn(line.rstrip("\n"), image)
             try:
                 text = answer(sock, history+[turn], args)
             except RuntimeError as e:
                 print(f"{e}\nUse /clear to reset the conversation.", file=sys.stderr)
                 continue
+            image = None
             history.extend((turn, dict(role="assistant", content=text)))
 
 
