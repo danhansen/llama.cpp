@@ -317,7 +317,7 @@ int get_mmvq_mmid_max_batch(ggml_type type, int cc) {
     if (GGML_CUDA_CC_IS_NVIDIA(cc)) {
         // The five- and six-row verification kernels are in MMVQ.
         // Xavier falls through to the Pascal thresholds otherwise.
-        if (cc == 720 && (type==GGML_TYPE_Q5_K || type==GGML_TYPE_Q6_K)) {
+        if (cc == 720 && (type==GGML_TYPE_Q4_K || type==GGML_TYPE_Q5_K || type==GGML_TYPE_Q6_K)) {
             return 6;
         }
         cc = ggml_cuda_highest_compiled_arch(cc);
@@ -513,7 +513,7 @@ static constexpr __device__ int get_mmvq_mmid_max_batch_for_device() {
 #elif defined(GCN)
     return get_mmvq_mmid_max_batch_gcn(type);
 #elif !defined(GGML_USE_MUSA) && __CUDA_ARCH__ == 720
-    if constexpr (type==GGML_TYPE_Q5_K || type==GGML_TYPE_Q6_K) return 6;
+    if constexpr (type==GGML_TYPE_Q4_K || type==GGML_TYPE_Q5_K || type==GGML_TYPE_Q6_K) return 6;
     return get_mmvq_mmid_max_batch_pascal_older(type);
 #elif !defined(GGML_USE_MUSA) && (__CUDA_ARCH__ == GGML_CUDA_CC_PASCAL || __CUDA_ARCH__ == GGML_CUDA_CC_VOLTA || __CUDA_ARCH__ >= GGML_CUDA_CC_ADA_LOVELACE)
     return MMVQ_MAX_BATCH_SIZE;
@@ -1781,16 +1781,21 @@ struct sm72_q5_parts {
     unsigned sc,mn;
     float d,m;
 };
+template<class W>
 static __device__ __forceinline__ sm72_q5_parts sm72_q5_read(
-        const block_q5_K *w,int k,int lane) {
+        const W *w,int k,int lane) {
     const auto &b=w[k];
     const int pair=(lane%16)/4;
     const auto *low=(const unsigned *)b.qs+8*pair+(lane%4);
-    const auto *high=(const unsigned *)b.qh+(lane%4);
-    const unsigned a=low[0],c=low[4],u=high[0]>>(pair*2),v=high[4]>>(pair*2);
-    // Q5_K begins with two halves and 12 scale bytes. Each 176-byte
-    // block preserves 16-byte alignment, checked once at dispatch.
-    static_assert(sizeof(block_q5_K)==176 && offsetof(block_q5_K,scales)==4);
+    const unsigned a=low[0],c=low[4];
+    unsigned u=0,v=0;
+    if constexpr (std::is_same_v<W,block_q5_K>) {
+        const auto *high=(const unsigned *)b.qh+(lane%4);
+        u=high[0]>>(pair*2);
+        v=high[4]>>(pair*2);
+    }
+    // Both 144- and 176-byte blocks preserve 16-byte alignment.
+    static_assert(sizeof(W)%16==0 && offsetof(W,scales)==4);
     const uint4 header=*reinterpret_cast<const uint4 *>(&b);
     const unsigned st=__byte_perm(header.y,header.z,0x5410u+(pair%2)*0x2222u);
     const unsigned q=(header.w>>((pair%2)*16))&0xffffu;
@@ -1813,7 +1818,7 @@ static __device__ __forceinline__ float sm72_q5_part(
     return w.d*sum-w.m*off;
 }
 
-template<int Count,class Mask>
+template<class W,int Count,class Mask>
 static __device__ __forceinline__ void sm72_q5_rows(
         const void * __restrict__ w, const void * __restrict__ gate,
         const int4 * __restrict__ y, float * __restrict__ dst,
@@ -1836,8 +1841,8 @@ static __device__ __forceinline__ void sm72_q5_rows(
 #pragma unroll 1
     for (int k=threadIdx.x/16; k<8; k+=2) {
         const int off=k*32 + (part/4)*8 + part%4;
-        const auto up=sm72_q5_read((const block_q5_K *)w+base,k,part);
-        const auto gt=sm72_q5_read((const block_q5_K *)gate+base,k,part);
+        const auto up=sm72_q5_read((const W *)w+base,k,part);
+        const auto gt=sm72_q5_read((const W *)gate+base,k,part);
 #pragma unroll
         for (int j=0; j<Count; ++j) {
             int4 a=col[j][off], b=col[j][off+4];
@@ -1853,8 +1858,8 @@ static __device__ __forceinline__ void sm72_q5_rows(
     }
 }
 
-template<bool Wide>
-static __global__ void __launch_bounds__(128,4) sm72_q5_gate_sorted(
+template<class W,bool Wide>
+static __global__ void __launch_bounds__(128,4) sm72_affine_gate(
         const void * __restrict__ w, const void * __restrict__ gate,
         const int4 * __restrict__ y, const int32_t * __restrict__ ids, float * __restrict__ dst,
         int n, int ids_stride, int stride_row, int stride_x, int y_col, int out_chan, int out_col) {
@@ -1873,14 +1878,14 @@ static __global__ void __launch_bounds__(128,4) sm72_q5_gate_sorted(
     for (;;) {
         const int count = sm72_count(mask);
         if (count==1) {
-            sm72_q5_rows<1>(w,gate,y,dst,row,id,mask,stride_row,stride_x,y_col,out_chan,out_col);
+            sm72_q5_rows<W,1>(w,gate,y,dst,row,id,mask,stride_row,stride_x,y_col,out_chan,out_col);
             return;
         }
         if (count==2) {
-            sm72_q5_rows<2>(w,gate,y,dst,row,id,mask,stride_row,stride_x,y_col,out_chan,out_col);
+            sm72_q5_rows<W,2>(w,gate,y,dst,row,id,mask,stride_row,stride_x,y_col,out_chan,out_col);
             return;
         }
-        sm72_q5_rows<3>(w,gate,y,dst,row,id,mask,stride_row,stride_x,y_col,out_chan,out_col);
+        sm72_q5_rows<W,3>(w,gate,y,dst,row,id,mask,stride_row,stride_x,y_col,out_chan,out_col);
         if (count==3) return;
 #pragma unroll
         for (int j=0; j<3; ++j) mask &= mask-1;
@@ -1889,6 +1894,59 @@ static __global__ void __launch_bounds__(128,4) sm72_q5_gate_sorted(
 
 // One pair of adjacent Q6 down rows per warp and unique expert.
 // Each occurrence has its own route-specific activation and output.
+template<class W,int Count,class Mask>
+static __device__ __forceinline__ void sm72_affine_down_rows(
+        const W *w,const int4 *y,float *dst,int row,int id,Mask matches,
+        int stride_row,int stride_x,int out_chan,int out_col) {
+    const int k=threadIdx.x/16,part=threadIdx.x%16;
+    const int off=k*32+(part/4)*8+part%4;
+    const int base=id*stride_x+row*stride_row;
+    const auto r0=sm72_q5_read(w+base,k,part);
+    const auto r1=sm72_q5_read(w+base+stride_row,k,part);
+#pragma unroll
+    for(int j=0;j<Count;j++) {
+        const int slot=sm72_first(matches)-1;
+        matches&=matches-1;
+        const int4 a=y[slot*64+off],b=y[slot*64+off+4];
+        const float x=warp_reduce_sum<32,true>(sm72_q5_part(r0,a,b));
+        const float z=warp_reduce_sum<32,true>(sm72_q5_part(r1,a,b));
+        if(threadIdx.x==0){
+            const int index=(slot/8)*out_col+(slot%8)*out_chan+row;
+            dst[index]=x;
+            dst[index+1]=z;
+        }
+    }
+}
+template<class W,bool Wide>
+static __global__ void __launch_bounds__(128,4) sm72_affine_down(
+        const W *w,const int4 *y,const int *ids,float *dst,
+        int n,int stride_row,int stride_x,int id_stride,int out_chan,int out_col) {
+    const int lane=threadIdx.x,slot=blockIdx.y;
+    const int row=2*(blockIdx.x*4+threadIdx.y);
+    int id;
+    auto mask=sm72_routes<Wide>(ids,n,id_stride,slot,id);
+    if(id<0){
+        if(lane<2) dst[(slot/8)*out_col+(slot%8)*out_chan+row+lane]=0.f;
+        return;
+    }
+    if(sm72_first(mask)-1!=slot)return;
+    for(;;){
+        const int count=sm72_count(mask);
+        if(count==1){
+            sm72_affine_down_rows<W,1>(w,y,dst,row,id,mask,stride_row,stride_x,out_chan,out_col);
+            return;
+        }
+        if(count==2){
+            sm72_affine_down_rows<W,2>(w,y,dst,row,id,mask,stride_row,stride_x,out_chan,out_col);
+            return;
+        }
+        sm72_affine_down_rows<W,3>(w,y,dst,row,id,mask,stride_row,stride_x,out_chan,out_col);
+        if(count==3)return;
+#pragma unroll
+        for(int j=0;j<3;j++)mask&=mask-1;
+    }
+}
+
 template<int Count,class Mask>
 static __device__ __forceinline__ void sm72_q6_down_rows(
         const block_q6_K *w,const int4 *y,float *dst,int row,int id,Mask matches,
@@ -2538,27 +2596,39 @@ void ggml_cuda_mul_mat_vec_q(
 
 #if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     static const int mode72=getenv("GGML_CUDA_SM72_SLOTS")?atoi(getenv("GGML_CUDA_SM72_SLOTS")):3;
-    if ((mode72&1) && src0->type==GGML_TYPE_Q5_K && ids && dst->type==GGML_TYPE_F32 &&
+    if ((mode72&1) && (src0->type==GGML_TYPE_Q5_K || src0->type==GGML_TYPE_Q4_K) && ids && dst->type==GGML_TYPE_F32 &&
             ne02==256 && ne03==1 && ne13==1 && ne3==1 && ne1==8 && ne2>=2 && (ne2<=3 || (ne2<=6 && sm72_four())) &&
             ne10==ne00 && ne0==ne01 && ne12==ne2 && s11*32==ne00 &&
             !fusion_local.shared_up && !fusion_local.x_bias && !fusion_local.gate_bias &&
             !fusion_local.x_scale && !fusion_local.gate_scale &&
             !((s01|s02)&1) && !(((uintptr_t)src0->data|(uintptr_t)fusion_local.gate)&3u) &&
             ggml_cuda_info().devices[ctx.device].cc==720) {
-        if (ne00==2048 && ne01==512 && ne11==1 && fusion_local.gate &&
-                fusion_local.glu_op==GGML_GLU_OP_SWIGLU &&
-                !(((uintptr_t)src0->data|(uintptr_t)fusion_local.gate)&15u)) {
-            ggml_cuda_pool_alloc<int4> packed(ctx.pool(),size_t(256)*ne12);
-            sm72_q5_prepare<<<2*ne12,128,0,stream>>>((const block_q8_1 *)src1_q8_1_d,packed.get());
-            if (ne12<=4) {
-                sm72_q5_gate_sorted<false><<<dim3(ne01/4,8*ne12),dim3(32,4),0,stream>>>(
-                    src0->data,fusion_local.gate,packed.get(),ids_d,(float *)dst_d,ne12,ids_stride,
-                    s01,s02,ne00/8,s1,s2);
-            } else {
-                sm72_q5_gate_sorted<true><<<dim3(ne01/4,8*ne12),dim3(32,4),0,stream>>>(
-                    src0->data,fusion_local.gate,packed.get(),ids_d,(float *)dst_d,ne12,ids_stride,
-                    s01,s02,ne00/8,s1,s2);
-            }
+        const bool up=ne00==2048 && ne01==512 && ne11==1 && fusion_local.gate &&
+                      fusion_local.glu_op==GGML_GLU_OP_SWIGLU;
+        const bool down=ne00==512 && ne01==2048 && ne11==8 && !fusion_local.gate;
+        if ((up || down) && !(((uintptr_t)src0->data|(uintptr_t)fusion_local.gate)&15u)) {
+            const int count=ne00/8*ne11*ne12;
+            ggml_cuda_pool_alloc<int4> packed(ctx.pool(),count);
+            sm72_q5_prepare<<<count/128,128,0,stream>>>((const block_q8_1 *)src1_q8_1_d,packed.get());
+            auto run=[&](auto *weights,auto wide) {
+                using W=std::remove_cv_t<std::remove_pointer_t<decltype(weights)>>;
+                constexpr bool Wide=decltype(wide)::value;
+                if(up) {
+                    sm72_affine_gate<W,Wide><<<dim3(ne01/4,8*ne12),dim3(32,4),0,stream>>>(
+                        weights,fusion_local.gate,packed.get(),ids_d,(float *)dst_d,ne12,ids_stride,
+                        s01,s02,ne00/8,s1,s2);
+                } else {
+                    sm72_affine_down<W,Wide><<<dim3(ne01/8,8*ne12),dim3(32,4),0,stream>>>(
+                        weights,packed.get(),ids_d,(float *)dst_d,ne12,s01,s02,ids_stride,s1,s2);
+                }
+            };
+            auto select=[&](auto *weights) {
+                if(ne12<=4)run(weights,std::false_type{});
+                else run(weights,std::true_type{});
+            };
+            if(src0->type==GGML_TYPE_Q4_K)select((const block_q4_K *)src0->data);
+            else select((const block_q5_K *)src0->data);
+            CUDA_CHECK(cudaGetLastError());
             return;
         }
     }
