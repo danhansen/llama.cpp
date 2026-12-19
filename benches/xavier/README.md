@@ -86,3 +86,22 @@ DeepSeek-Coder-V2-Lite-Instruct Q4_K_M uses 64 experts, six selected routes, a h
 | On | On | 546.6 |
 
 The first row used commit `ff83be2`, the second used `da8b5c1` and the final two used `a11870a` with the grouped products disabled and enabled respectively. Both features together reduced the scheduler's graph splits from 56 to two. The 27 scored positions agreed on the most likely token in all four runs. Scores changed, so this short smoke test cannot establish generation quality. The figures cover fixed-input forward passes and exclude model loading and text generation overhead.
+
+## Optional rolling replay for scalar Gated DeltaNet
+
+Set `LLAMA_SM72_REPLAY=8` before starting the process to try the output-only recurrence in [ReplaySSM](https://arxiv.org/abs/2610.13778). Leave it unset for the normal path. The capacity can be 3 through 32 updates per bank. There are two banks. When a step would overflow, the kernel commits the accepted history, then appends the new corrections to the other bank. The convolution window advances by the accepted part of the most recent batch.
+
+Use one sequence, GPU state, 128-wide scalar-decay heads, FP32 recurrent state, and zero through two rollback slots. Use the same build and capacity when loading saved state. The checkpoint and keys are packed by lane. Output-only reduction changes floating point results. Recheck quality and throughput on each workload. The number of updates in a bank stays bounded as total prompt length grows.
+
+```bash
+bash benches/xavier/build.sh build
+build/bin/replay_lab time 3 16
+build/bin/replay_lab profile 3 16
+LLAMA_SM72_REPLAY=8 build/bin/sequence_lab time "$MODEL" ggml/src/ggml-cuda/ggml-cuda.cu rollback 128 2
+```
+
+Use the profile invocation under Nsight as above. The first numeric argument selects packed layout 3. The second controls the maximum number of independent kernel sequences. The model path still requires one sequence. For the direct comparison, use `direct` in place of `rollback` and repeat both workloads with replay unset.
+
+With an eight-update bank on Xavier the kernel averaged 43.21 µs for one token versus 51.03 µs for ordinary direct updates. It averaged 74.44 µs for three verified tokens versus 91.48 µs with ordinary pending updates. These are means over a steady cycle, including flushes and assuming full acceptance. The sampled checkpoint and output relative L2 error versus the CPU recurrence was below 1.35e-7 in all 158 profiled configurations.
+
+A fixed-input Qwen4 check agreed on the top token at 73 of 74 scored verification positions and 40 of 41 direct positions. With a 512-token physical batch, a two-token MTP draft and 128 generated tokens, an 8,192-token prompt gave 33.15 generated tokens/s with replay and 33.38 without. A 32,640-token prompt gave 33.24 and 33.58 respectively. These are single runs. The shorter recurrent kernel did not give a demonstrated end-to-end gain.
