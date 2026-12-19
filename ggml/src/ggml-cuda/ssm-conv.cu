@@ -194,6 +194,53 @@ static __global__ void ssm_conv_state_f32(const ggml_cuda_ssm_conv_state args, c
     }
 }
 
+// Use the native [channel, time] activation directly, even for long
+// prompts. Only time tile zero reads the old state, and its thread for
+// channel c owns all writes to that same channel. Later tiles get their
+// three history values from x, so no cross-block synchronization is needed.
+static __global__ void sm72_conv_prompt(ggml_cuda_ssm_conv_state args,
+        const float * __restrict__ w, int stride_w, float * __restrict__ dst,
+        int stride_dst, int n) {
+    const int c = blockIdx.x*128 + threadIdx.x;
+    const int start = blockIdx.y*32;
+    const float * x = args.x + c;
+    const float * state = args.state + c*args.state_sc;
+    w += c*stride_w;
+    float win[3];
+#pragma unroll
+    for (int j=0;j<3;j++) {
+        if (start == 0) {
+            const int t = args.cols ? args.cols[j] : j;
+            win[j] = state[t*args.state_sj];
+        } else {
+            win[j] = x[(start+j-3)*args.x_st];
+        }
+    }
+    const float w0=w[0], w1=w[1], w2=w[2], w3=w[3];
+    float x0=win[0], x1=win[1], x2=win[2];
+#pragma unroll 8
+    for (int j=0;j<32;++j) {
+        int t=start+j;
+        if (t>=n) break;
+        const float x3 = x[t*args.x_st];
+        float sum=0.f;
+        sum+=x0*w0;
+        sum+=x1*w1;
+        sum+=x2*w2;
+        sum+=x3*w3;
+        dst[t*stride_dst+c] = ggml_cuda_op_silu_single(sum+0.f);
+        x0=x1;
+        x1=x2;
+        x2=x3;
+    }
+    if (start == 0) {
+        float * store = args.store + c*args.store_sc;
+        for (int j=0;j<args.n_dst;++j) {
+            store[j*args.store_sj] = x[(n-args.n_dst+j)*args.x_st];
+        }
+    }
+}
+
 void ggml_cuda_op_ssm_conv_state(ggml_backend_cuda_context & ctx, const ggml_cuda_ssm_conv_state & args, const ggml_tensor * conv_w, ggml_tensor * silu_dst) {
     const int64_t nc  = conv_w->ne[0];
     const int64_t nr  = silu_dst->ne[0];
@@ -202,11 +249,19 @@ void ggml_cuda_op_ssm_conv_state(ggml_backend_cuda_context & ctx, const ggml_cud
 
     const int threads = 128;
 
-    GGML_ASSERT(nc == 4 && n_t <= 32 && nr % threads == 0);
+    GGML_ASSERT(nc == 4 && nr % threads == 0);
     GGML_ASSERT(args.n_dst >= 1 && args.n_dst <= nc - 1 + n_t);
     GGML_ASSERT(conv_w->type == GGML_TYPE_F32 && conv_w->nb[0] == sizeof(float));
     GGML_ASSERT(silu_dst->type == GGML_TYPE_F32 && silu_dst->nb[0] == sizeof(float));
 
+    if (n_t > 32) {
+        GGML_ASSERT(n_s==1 && nr==8192 && n_t<=2048 && args.n_dst<=n_t);
+        sm72_conv_prompt<<<dim3(nr/128,(n_t+31)/32),128,0,ctx.stream()>>>(
+            args,(const float *)conv_w->data,int(conv_w->nb[1]/sizeof(float)),
+            (float *)silu_dst->data,int(silu_dst->nb[1]/sizeof(float)),n_t);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     const dim3 blocks(n_s, nr / threads, 1);
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks, threads, 0, ctx.stream());
     ggml_cuda_kernel_launch(ssm_conv_state_f32<threads, 4>, launch_params, args, (const float *) conv_w->data, (int) conv_w->nb[1],
