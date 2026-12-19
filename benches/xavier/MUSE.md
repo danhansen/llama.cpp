@@ -88,6 +88,43 @@ for lt in 1 2; do
 done
 ```
 
+## DFlash2 verification on Xavier
+
+These additional settings keep Balanced prefill and reuse prepared weights during verification. The optimization is opt-in. Use the model paths, draft tree, clocks and other switches above.
+
+```bash
+GGML_CUDA_SM72_LT8_OUTLIERS=7 GGML_CUDA_SM72_VERIFY_MIB=3072 GGML_CUDA_SM72_VERIFY_KIND=3 \
+    python3 benches/xavier/muse_chat.py --model "$MODEL" --draft "$DRAFT" --batch 2048 --timings --chat
+```
+
+The cap applies **per CUDA weight buffer**. A 3,072 MiB cap cost 3,072 MiB for the target and 1,686 MiB for the draft. The shared output occupies one entry. The 32,768-token tree server also reserved 1,430 MiB of FP16 KV for the target and 80 MiB for the draft. With a 2,048-token microbatch, one slot and 12 paths, the target's sliding cache used 26,624 cells. Extra context above 32K requires 13 KiB per token in the full-attention layers plus any change in workspace. The weight table is separate from KV and from the direct decode option below. A failed allocation or the 2 GiB free-memory guard can leave a buffer on the standard implementation. Check the allocation log and the kernels in the replay.
+
+The table supports contiguous Q4_K matrices with an integral number of 64-row groups. Every 256-weight block must have unit scale multipliers and a single shared minimum. Any exception rejects that entire matrix. Kind 1 keeps two FP32 coefficients per block (8 bytes). Kind 2 adds 128 bytes of codes and stops when the cap is exhausted. Kind 3 reserves space for all coefficients and uses the remaining space for codes. The FP16 fields and the 4-bit weights have the same numerical interpretation as in the ordinary narrow kernel. This changes the order in which a warp loads its inputs. It also removes repeated unpacking of scale fields.
+
+The first eligible graph prepares entries outside capture. A second stream can use a completed entry. Creating a read-only view preserves it. Backend writes to the buffer invalidate it and force dependent graphs to refresh before reuse. Use immutable inference weights and the backend accessors.
+
+| Input tokens | Returned tokens | Balanced decode (tok/s) | With table (tok/s) | Request time before / after |
+|---:|---:|---:|---:|---:|
+| 176 | 443 | 24.62 | 27.95 | 19.31 / 17.19 s |
+| 4,096 | 434 | 22.62 | 25.36, 25.40 | 35.06 / 33.04, 32.87 s |
+| 8,192 | 413 | 18.88 | 20.84 | 54.66 / 52.86 s |
+| 32,640 | 128 | 14.52 | 15.36 | 159.81 / 160.26 s |
+
+The first three responses ended naturally. The last filled the remaining 128 positions. All IDs matched their corresponding controls. The 4,096-token prompt took 61 verification steps in each run with 372 of 915 proposed tokens accepted. The first timed test went from 314 to 280 ms per step. Its separate 128-token Nsight replay showed 119 fully packed and 345 coefficient-only multiplications per complete step. The matrix kernels went from 244 to 213 ms per step. Short outputs following a long prompt may see little change in overall latency. The measurements exclude loading and the first warmup request.
+
+Use [tile_probe](tile_probe.cu) to test matrix layouts independently. Run [check_stream](check_stream.cpp) on the device to compare all FP32 outputs before and after weight updates. The verifier test includes nonuniform weights, two backends, aliases, and partial output tiles.
+
+```bash
+out=$(mktemp -d)
+export GGML_CUDA_SM72_DA8=32
+GGML_CUDA_SM72_VERIFY_MIB=0 build/bin/check_stream "$out/original" --verifier
+for mib in 2 16; do
+    GGML_CUDA_SM72_VERIFY_MIB=$mib GGML_CUDA_SM72_VERIFY_KIND=3 \
+        build/bin/check_stream "$out/packed-$mib" --verifier
+    cmp "$out/original" "$out/packed-$mib"
+done
+```
+
 ## Direct decode with optional compact weights
 
 For one-token generation, the following keeps the Balanced prefill corrections, disables the draft tree and uses the raw GGUF weights for every matrix. This path needs no additional persistent weight cache.
