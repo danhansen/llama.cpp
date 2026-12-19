@@ -985,6 +985,12 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
 struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     common_params_speculative_draft params;
 
+    // The anchor and all masks share one fixed-width decode. Skip only the
+    // sequence that cannot fit so the other sequences can still draft.
+    bool block_fits(llama_pos pos, int32_t count) const {
+        return pos >= 0 && count > 0 && uint64_t(pos) + uint64_t(count) <= llama_n_ctx_seq(params.ctx_dft);
+    }
+
     common_batch batch;        // noise tokens
     common_batch batch_inject; // target features for KV cache injection
 
@@ -1350,6 +1356,10 @@ public:
 
             const int32_t n_draft = params.n_max;
             const int32_t n_block_tokens = n_draft + 1;
+            if (!block_fits(dp.pos0, n_block_tokens)) {
+                continue;
+            }
+
             i_block_beg[seq_id] = batch.size();
             n_block    [seq_id] = n_block_tokens;
             for (int32_t i = 0; i < n_block_tokens; ++i) {
@@ -1561,8 +1571,7 @@ public:
             const int32_t n_draft = params.n_max;
             const int32_t n_block_tokens = n_draft + (sample_from_anchor ? 0 : 1);
 
-            // all blocks share one decode: a block that does not fit in the draft context fails every sequence's draft
-            if ((uint64_t) dp.pos0 + n_block_tokens > llama_n_ctx_seq(ctx_dft)) {
+            if (!block_fits(dp.pos0, n_block_tokens)) {
                 continue;
             }
 
@@ -1739,6 +1748,10 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
             const int32_t n_draft = params.n_max;
             const int32_t n_block_tokens = n_draft + 1;
+            if (!block_fits(dp.pos0, n_block_tokens)) {
+                continue;
+            }
+
             i_block_beg[seq_id] = batch.size();
             n_block    [seq_id] = n_block_tokens;
             for (int32_t i = 0; i < n_block_tokens; ++i) {
