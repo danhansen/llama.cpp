@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Single-user Muse chat with an optional image projector and DFlash2 draft."""
+"""Single-user Muse chat with an optional vision projector and DFlash2 draft."""
 import argparse
 from base64 import b64encode
 import contextlib
@@ -7,6 +7,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
 import subprocess
 import sys
@@ -50,6 +51,8 @@ def command(args, sock):
     if projector:
         i = cmd.index("--no-mmproj")
         cmd[i:i+1] = ["--mmproj", str(projector)]
+        if getattr(args, "video_ffmpeg_dir", None):
+            cmd.extend(("--video-ffmpeg-dir", str(args.video_ffmpeg_dir)))
     if not projector and os.environ.get("LLAMA_DFLASH_TREE", "0") in ("0", "1"):
         cmd.append("--backend-sampling")
     if args.draft:
@@ -160,12 +163,26 @@ def image_url(path):
     return "data:" + mime + ";base64," + b64encode(data).decode("ascii")
 
 
-def user_turn(text, image=None):
-    if image:
-        text = [
-            dict(type="image_url", image_url=dict(url=image)),
-            dict(type="text", text=text),
-        ]
+def video_url(path):
+    # The server probes and decodes this buffer using the MTMD video path.
+    # Pass one local clip as a single media part, preserving temporal pooling.
+    data = path.read_bytes()
+    if len(data) >= 12 and data[4:8] == b"ftyp":
+        mime = "video/mp4"
+    elif data.startswith(b"\x1a\x45\xdf\xa3"):
+        mime = "video/webm" if path.suffix.lower() == ".webm" else "video/x-matroska"
+    else:
+        raise ValueError("Expected an MP4, MOV, WebM or Matroska clip")
+    return "data:" + mime + ";base64," + b64encode(data).decode("ascii")
+
+
+def user_turn(text, image=None, video=None):
+    if image and video:
+        raise ValueError("Use a single image or video")
+    if image or video:
+        attachment = (dict(type="video_url", video_url=dict(url=video)) if video else
+                      dict(type="image_url", image_url=dict(url=image)))
+        text = [attachment, dict(type="text", text=text)]
     return dict(role="user", content=text)
 
 
@@ -173,8 +190,11 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--server", type=Path, default=Path("build/bin/llama-server"))
     p.add_argument("--model", type=Path, required=True)
-    p.add_argument("--mmproj", type=Path, help="Enable the matching image projector.")
-    p.add_argument("--image", type=Path, help="Attach a local PNG or JPEG to the initial user message.")
+    p.add_argument("--mmproj", type=Path, help="Enable the matching vision projector.")
+    p.add_argument("--video-ffmpeg-dir", type=Path, help="Directory with ffmpeg and ffprobe (default: PATH).")
+    media = p.add_mutually_exclusive_group()
+    media.add_argument("--video", type=Path, help="Attach one local MP4, MOV, WebM or MKV clip to the first message.")
+    media.add_argument("--image", type=Path, help="Attach a local PNG or JPEG to the initial user message.")
     p.add_argument("--context", type=int, choices=(32768, 65536), default=32768)
     p.add_argument("--draft", type=Path, help="DFlash2 GGUF. Omit for direct generation.")
     p.add_argument("--draft-tokens", type=int, choices=range(1, 16), default=15)
@@ -194,11 +214,23 @@ def main():
         p.error(f"Expected a generation limit in 1..{args.context-1}")
     if args.image and (not args.mmproj or args.serve is not None):
         p.error("--image needs --mmproj and a prompt or --chat")
-    for path in (args.model, args.server, args.draft, args.mmproj, args.image):
+    if args.video and (not args.mmproj or args.serve is not None):
+        p.error("--video needs --mmproj and a prompt or --chat")
+    if args.video_ffmpeg_dir:
+        if not args.mmproj or not args.video_ffmpeg_dir.is_dir():
+            p.error("--video-ffmpeg-dir needs --mmproj and an existing directory")
+        args.video_ffmpeg_dir = args.video_ffmpeg_dir.resolve()
+    if args.video or args.video_ffmpeg_dir:
+        search = str(args.video_ffmpeg_dir) if args.video_ffmpeg_dir else None
+        for tool in ("ffmpeg", "ffprobe"):
+            if not shutil.which(tool, path=search):
+                p.error(f"Missing {tool} for video. Check PATH or pass --video-ffmpeg-dir")
+    for path in (args.model, args.server, args.draft, args.mmproj, args.image, args.video):
         if path is not None and not path.is_file():
             p.error(f"Missing {path}")
     try:
         image = image_url(args.image) if args.image else None
+        video = video_url(args.video) if args.video else None
     except ValueError as exc:
         p.error(str(exc))
     args.server = args.server.resolve()
@@ -213,7 +245,7 @@ def main():
         p.error("Empty prompt")
     with serve(args) as sock:
         if not args.chat:
-            answer(sock, [user_turn(args.prompt, image)], args)
+            answer(sock, [user_turn(args.prompt, image, video)], args)
             return
         history = []
         while True:
@@ -227,13 +259,13 @@ def main():
             if line.strip() == "/clear":
                 history.clear()
                 continue
-            turn = user_turn(line.rstrip("\n"), image)
+            turn = user_turn(line.rstrip("\n"), image, video)
             try:
                 text = answer(sock, history+[turn], args)
             except RuntimeError as e:
                 print(f"{e}\nUse /clear to reset the conversation.", file=sys.stderr)
                 continue
-            image = None
+            image = video = None
             history.extend((turn, dict(role="assistant", content=text)))
 
 
