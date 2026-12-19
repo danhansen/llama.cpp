@@ -168,6 +168,49 @@ static __global__ void dequantize_block_q3_K(const void * __restrict__ vx, dst_t
     dequantize_q3_K(vx, i, yy + i*QK_K, threadIdx.x);
 }
 
+#if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// Aligned Q4_K -> FP16 for Volta. Each lane decodes a consecutive word
+// group from each half of a 64-value pair. Keep scales, minima and the
+// affine transform in float, matching the scalar converter's rounding.
+template<int Words>
+static __global__ void __launch_bounds__(128) sm72_expand_q4_k(
+        const block_q4_K * __restrict__ src, half * __restrict__ dst, int blocks) {
+    static_assert(Words == 1 || Words == 2 || Words == 4);
+    static_assert(sizeof(block_q4_K) == 144 && offsetof(block_q4_K,qs) == 16);
+    constexpr int lanes = 32 / Words;
+    const int index = blockIdx.x*(128/lanes) + threadIdx.x/lanes;
+    if (index >= blocks) return;
+
+    const int word = threadIdx.x%lanes*Words;
+    const int pair = word/8;
+    const block_q4_K & b = src[index];
+    const uint4 header = *reinterpret_cast<const uint4 *>(&b);
+    const int shift = (pair & 1)*16;
+    const unsigned u = header.y >> shift, v = header.z >> shift, w = header.w >> shift;
+    const unsigned sc = pair < 2 ? u & 0x3f3fu : ((w & 0x0f0fu) | ((u >> 2) & 0x3030u));
+    const unsigned mn = pair < 2 ? v & 0x3f3fu : (((w >> 4) & 0x0f0fu) | ((v >> 2) & 0x3030u));
+    const float d = __low2float(b.dm), m = __high2float(b.dm);
+    const float dl = d*(sc & 63), dh = d*(sc >> 8);
+    const float ml = m*(mn & 63), mh = m*(mn >> 8);
+    struct alignas(4*Words) packed { unsigned x[Words]; };
+    const packed q = *reinterpret_cast<const packed *>(b.qs+4*word);
+    struct alignas(Words == 1 ? 8 : 16) group { half2 x[2*Words]; };
+    group low, high;
+#pragma unroll
+    for (int j = 0; j < Words; ++j) {
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const unsigned a = q.x[j] >> (16*i);
+            low.x[2*j+i]  = __floats2half2_rn(dl*float(a & 15) - ml,        dl*float((a >> 8) & 15) - ml);
+            high.x[2*j+i] = __floats2half2_rn(dh*float((a >> 4) & 15) - mh, dh*float((a >> 12) & 15) - mh);
+        }
+    }
+    half * out = dst + int64_t(index)*QK_K + pair*64 + 4*(word%8);
+    *reinterpret_cast<group *>(out) = low;
+    *reinterpret_cast<group *>(out+32) = high;
+}
+#endif
+
 template<typename dst_t>
 static __global__ void dequantize_block_q4_K(const void * __restrict__ vx, dst_t * __restrict__ yy) {
     const int64_t i = blockIdx.x;
@@ -341,6 +384,20 @@ static void dequantize_row_q4_1_cuda(const void * vx, dst_t * y, const int64_t k
 template<typename dst_t>
 static void dequantize_row_q4_K_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
     const int nb = k / QK_K;
+#if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if constexpr (std::is_same_v<dst_t,half>) {
+        static const int width = getenv("GGML_CUDA_SM72_DQ4") ? atoi(getenv("GGML_CUDA_SM72_DQ4")) : 0;
+        if (width && nb > 0 && (uintptr_t(vx) | uintptr_t(y)) % 16 == 0 &&
+            ggml_cuda_info().devices[ggml_cuda_get_device()].cc == 720) {
+            auto * src = static_cast<const block_q4_K *>(vx);
+            switch (width) {
+                case 1: sm72_expand_q4_k<1><<<(nb+3)/4,128,0,stream>>>(src,y,nb); return;
+                case 2: sm72_expand_q4_k<2><<<(nb+7)/8,128,0,stream>>>(src,y,nb); return;
+                case 4: sm72_expand_q4_k<4><<<(nb+15)/16,128,0,stream>>>(src,y,nb); return;
+            }
+        }
+    }
+#endif
     dequantize_block_q4_K<<<nb, 32, 0, stream>>>(vx, y);
 }
 
