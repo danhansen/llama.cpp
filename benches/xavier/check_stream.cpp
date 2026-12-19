@@ -1,4 +1,4 @@
-// Compare one-token Q4_K and fused SwiGLU outputs byte-for-byte across
+// Compare narrow Q4_K output and fused one-token SwiGLU byte-for-byte across
 // fresh processes. Exercise graph warmup, replay, writes and replay after
 // invalidation. This needs the CUDA backend but no model or network.
 #include "ggml.h"
@@ -49,8 +49,9 @@ std::vector<uint8_t> contents(int k, int m, unsigned seed, bool mixed) {
 }
 
 size_t exercise(ggml_backend_t gpu, std::ofstream & dump, int how, bool pair,
-                int k=6656, int m=512, bool mixed=false) {
-    const auto label=std::to_string(k)+"_"+std::to_string(m)+"_"+std::to_string(how)+
+                int k=6656, int m=512, bool mixed=false, int n=1) {
+    const std::string prefix=n==1?"":std::to_string(n)+"_";
+    const auto label=prefix+std::to_string(k)+"_"+std::to_string(m)+"_"+std::to_string(how)+
                      (pair ? "_pair" : "_single")+(mixed ? "_mixed" : "");
     const size_t row = 144*(k/256);
     auto * model_ctx = ggml_init({4<<20,nullptr,true});
@@ -59,7 +60,7 @@ size_t exercise(ggml_backend_t gpu, std::ofstream & dump, int how, bool pair,
     auto * up = ggml_new_tensor_2d(model_ctx, GGML_TYPE_Q4_K, k, m);
     auto * gate = pair ? ggml_new_tensor_2d(model_ctx, GGML_TYPE_Q4_K, k, m) : nullptr;
     auto * source = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, k, m);
-    auto * input = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, 1);
+    auto * input = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
     auto * y = ggml_mul_mat(ctx, up, input);
     if (pair) y = ggml_swiglu_split(ctx, ggml_mul_mat(ctx, gate, input), y);
     auto * graph = ggml_new_graph(ctx);
@@ -76,12 +77,14 @@ size_t exercise(ggml_backend_t gpu, std::ofstream & dump, int how, bool pair,
     ggml_backend_tensor_set(up, first.data(), 0, first.size());
     if (pair) ggml_backend_tensor_set(gate, other.data(), 0, other.size());
     ggml_backend_tensor_set(source, second.data(), 0, second.size());
-    std::vector<float> a(k), result(m), before;
+    std::vector<float> a(k*n), result(m*n), before;
+    auto * other_gpu=how==12 ? ggml_backend_cuda_init(0) : nullptr;
+    require(how!=12 || other_gpu,"second CUDA context");
     auto test = [&](int step, bool changed) {
-        for (int j=0; j<k; ++j) a[j] = float((13*j+11*step)%101-50)/128;
+        for (int j=0; j<k*n; ++j) a[j] = float((13*j+11*step)%101-50)/128;
         ggml_backend_tensor_set(input, a.data(), 0, ggml_nbytes(input));
         nvtxRangePushA((label+(changed ? "_after_" : "_before_")+std::to_string(step)).c_str());
-        require(ggml_backend_graph_compute(gpu, graph) == GGML_STATUS_SUCCESS, "graph");
+        require(ggml_backend_graph_compute(other_gpu && (step&1) ? other_gpu : gpu, graph) == GGML_STATUS_SUCCESS, "graph");
         ggml_backend_tensor_get(y, result.data(), 0, ggml_nbytes(y));
         nvtxRangePop();
         require(std::all_of(result.begin(),result.end(),[](float v){return std::isfinite(v);}),"non-finite");
@@ -89,15 +92,25 @@ size_t exercise(ggml_backend_t gpu, std::ofstream & dump, int how, bool pair,
             if (changed) require(before!=result,"write had no effect");
             else before=result;
         }
-        dump.write(reinterpret_cast<const char *>(result.data()),m*sizeof(float));
+        dump.write(reinterpret_cast<const char *>(result.data()),m*n*sizeof(float));
         require(dump.good(),"write result");
     };
-    for (int i=0; i<4; ++i) test(i,false);
     auto * weights = pair && (how&1) ? gate : up;
+    for (int i=0; i<4; ++i) {
+        if (i==1 && (how==10 || how==11)) {
+            auto * view=ggml_view_tensor(model_ctx,weights);
+            require(view && ggml_backend_view_init(view)==GGML_STATUS_SUCCESS && view->data==weights->data,"weight alias");
+            weights=view;
+        }
+        test(i,false);
+    }
     const size_t offset = 0, size = second.size();
     const ggml_tensor * src = source;
     switch (how) {
+        case 10:
+        case 12:
         case 0: ggml_backend_tensor_set(weights, second.data(), 0, second.size()); break;
+        case 11:
         case 1: ggml_backend_tensor_set_async(gpu, weights, second.data(), 0, second.size()); break;
         case 2: ggml_backend_tensor_set_2d(weights, second.data(), 0, row, m, row, row); break;
         case 3: ggml_backend_tensor_set_2d_async(gpu, weights, second.data(), 0, row, m, row, row); break;
@@ -110,16 +123,18 @@ size_t exercise(ggml_backend_t gpu, std::ofstream & dump, int how, bool pair,
     }
     ggml_backend_synchronize(gpu);
     for (int i=0; i<4; ++i) test(i,true);
+    if (other_gpu) ggml_backend_free(other_gpu);
     ggml_backend_buffer_free(work);
     ggml_backend_buffer_free(model);
     ggml_free(ctx);
     ggml_free(model_ctx);
-    return 8*m;
+    return 8*m*n;
 }
 }
 
 int main(int argc,char ** argv) try {
-    require(argc==2,"check_stream NEW_OUTPUT_FILE");
+    const bool narrow=argc==3 && std::string(argv[2])=="--verifier";
+    require(argc==2 || narrow,"check_stream NEW_OUTPUT_FILE [--verifier]");
     require(!std::ifstream(argv[1]).good(),"use a fresh output file");
     std::ofstream dump(argv[1],std::ios::binary);
     require(dump.is_open(),"open results");
@@ -127,7 +142,16 @@ int main(int argc,char ** argv) try {
     require(gpu,"CUDA");
     size_t floats = 0;
     require(cudaProfilerStart()==cudaSuccess,"profile start");
-    for (bool pair : {false,true}) {
+    if (narrow) {
+        for (int how=0; how<13; ++how) floats+=exercise(gpu,dump,how,false,6656,512,false,16);
+        for (int n : {4,13,16}) {
+            floats+=exercise(gpu,dump,0,false,6656,256,false,n);
+            floats+=exercise(gpu,dump,0,false,4096,64,false,n);
+            floats+=exercise(gpu,dump,0,false,19968,768,false,n);
+            floats+=exercise(gpu,dump,0,false,6656,512,true,n);
+            floats+=exercise(gpu,dump,0,false,4096,80,false,n);
+        }
+    } else for (bool pair : {false,true}) {
         for (int how=0; how<10; ++how) floats+=exercise(gpu,dump,how,pair);
         floats+=exercise(gpu,dump,0,pair,19968,128,true);
         floats+=exercise(gpu,dump,0,pair,1024,64);
