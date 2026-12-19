@@ -1,10 +1,10 @@
 # Muse Glimmer 1.5 on AGX Xavier
 
-These tests use one 32 GB Jetson AGX Xavier, SM72, CUDA 12.6, one text stream and a 32,768-token context. The baseline and optimized runs use the same official INT4 Q4_K weights. The model files are unmodified.
+These tests use one 32 GB Jetson AGX Xavier, SM72, CUDA 12.6 and one request stream. Unless otherwise specified, the context is 32,768 tokens. The baseline and optimized runs use the same official INT4 Q4_K weights. The model files are unmodified.
 
 ## Files and build
 
-Follow [the build instructions](README.md#build) with `CMAKE_CUDA_ARCHITECTURES=72`. Use the two files from [Meta's GGUF release](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/tree/916bf4e6737f6e99751310a7d4c569f21da516aa). The target works by itself. DFlash2 also requires the draft. The text client uses no multimodal projector.
+Follow [the build instructions](README.md#build) with `CMAKE_CUDA_ARCHITECTURES=72`. For text, use the two files from [Meta's GGUF release](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/tree/916bf4e6737f6e99751310a7d4c569f21da516aa). The target works by itself. DFlash2 also requires the draft. The optional image projector is listed below.
 
 | File | SHA-256 |
 |---|---|
@@ -42,6 +42,33 @@ LLAMA_DFLASH_TREE=0 python3 benches/xavier/muse_chat.py --model "$MODEL" --batch
 ```
 
 Use `LLAMA_DFLASH_TREE=0` with a draft for linear DFlash2. The tree requires all 15 draft positions. The setter for the proposal temperature only changes the branching policy. Leave it independent of the target sampling temperature.
+
+## Single images and longer text contexts
+
+For a single image, download the matching [INT4 projector](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/resolve/916bf4e6737f6e99751310a7d4c569f21da516aa/mmproj-Muse-Glimmer-1.5-30B-INT4.gguf). Its SHA-256 is `7b7ccaf0d05732d42c6c41add16616086cffdf426c7c55b9460db82429da2827`. Start from the local inference exports above. The command sends a local JPEG or PNG to the server over the private socket. The projector, target and optional draft all use the same device. A prompt without `--mmproj` keeps the text-only behavior.
+
+```bash
+PROJECTOR="$DIR/mmproj-Muse-Glimmer-1.5-30B-INT4.gguf"
+GGML_CUDA_SM72_LT8_OUTLIERS=7 GGML_CUDA_SM72_VISION_HALF=1 \
+GGML_CUDA_SM72_VISION_WINDOW=1 GGML_CUDA_SM72_MHA96=64 \
+    python3 benches/xavier/muse_chat.py --model "$MODEL" --draft "$DRAFT" --batch 2048 \
+    --mmproj "$PROJECTOR" --image tools/mtmd/tests/test-1-positive.png --timings \
+    "Transcribe the article headline, the author's full name and the first sentence. No extra commentary."
+```
+
+Use `--image FILE --chat` to attach an image to the first turn. Use `--mmproj "$PROJECTOR" --serve 8095` without `--image` for a loopback API accepting image parts. The multimodal tree requires scalar text positions and disabled context shifting. The ordinary embedding callback handles the image prompt. Branches are created only for greedy text generation. Set `LLAMA_DFLASH_TREE=0` to test linear drafting or omit the draft as well for direct generation.
+
+Each option can be removed independently.
+
+* `GGML_CUDA_SM72_VISION_HALF=1` uses FP16 operands, FP32 accumulation and FP32 output in eligible BF16-precision matrix products on SM72. Mode 2 leaves BF16 weights on the standard path. These switches assume the converted operands fit in FP16. Avoid using them on untested models.
+* `GGML_CUDA_SM72_VISION_WINDOW=1` batches equal local windows after applying rotary positions. Uneven windows keep their mask. The global blocks still see the full image.
+* `GGML_CUDA_SM72_MHA96=64` uses 64-column Volta attention for eligible 96-wide heads. The value 32 selects a smaller tile. Leave it unset for the original attention math.
+
+On a deterministic 896×896 RGB pattern, median encoder time was 24.67 s originally, 7.83 s with FP16 inputs, 5.86 s with window batching added and 4.48 s with all three switches. The last step changed the mean per-token embedding cosine against the original from 0.99976 to 0.99673 and the minimum from 0.95866 to 0.82211. The underlying traces cover three warm runs plus a separate repeat under Nsight Systems.
+
+On two single-image requests to a loaded server, tree drafting with the three image switches produced the expected newspaper fields and landscape features. The newspaper used 420 image tokens and produced 200 completion tokens at 35.17 tok/s in 12.07 s overall. The landscape used 247 image tokens and produced 203 completion tokens at 19.24 tok/s in 14.84 s. Output lengths include reasoning. These are smoke tests. They give little information about general vision accuracy or video.
+
+For a larger **text** slot, add `--context 65536` to the client. The default is 32,768. With the 3,072 MiB verifier cap, 65,408 input tokens and 128 output tokens filled one slot. The server reported 175.82 prefill and 11.74 decode tok/s. FP16 KV grew from 1,510 to 1,926 MiB including the draft, with about 2.22 GiB of system memory available at the timed low point. This is a capacity check. The large slot and image projector were tested separately.
 
 ## Xavier measurements
 
