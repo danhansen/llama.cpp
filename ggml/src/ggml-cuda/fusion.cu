@@ -2352,7 +2352,19 @@ static int sm72_try_gdn_final(ggml_backend_cuda_context *ctx,ggml_cgraph *g,int 
 #endif
 
 // try and fuse nodes and return the number of nodes to skip
+#if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+extern bool sm72_vision_ffn(ggml_backend_cuda_context &,ggml_tensor *,ggml_tensor *,ggml_tensor *);
+#endif
+
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+#if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    static const bool sm72_image_gelu=getenv("GGML_CUDA_SM72_VISION_GELU") &&
+                                      atoi(getenv("GGML_CUDA_SM72_VISION_GELU"))==1;
+    if (sm72_image_gelu && i+2<cgraph->n_nodes && cgraph->nodes[i]->op==GGML_OP_ADD &&
+        cgraph->nodes[i+1]->op==GGML_OP_UNARY && cgraph->nodes[i+2]->op==GGML_OP_MUL_MAT &&
+        ggml_can_fuse_subgraph(cgraph,i,{GGML_OP_ADD,GGML_OP_UNARY,GGML_OP_MUL_MAT},{i+2}) &&
+        sm72_vision_ffn(*cuda_ctx,cgraph->nodes[i],cgraph->nodes[i+1],cgraph->nodes[i+2])) return 2;
+#endif
 #if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     if (cgraph->nodes[i]->op==GGML_OP_RMS_NORM) {
         if (int n=sm72_try_gdn_final(cuda_ctx,cgraph,i)) return n;

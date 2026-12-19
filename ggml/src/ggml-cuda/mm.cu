@@ -366,6 +366,57 @@ static void ggml_cuda_mul_mat_via_type(ggml_backend_cuda_context & ctx, ggml_ten
     }
 }
 
+#if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+static __device__ __forceinline__ float sm72_exact_gelu(float v) {
+    return 0.5f*v*(1.0f + erff(v*0.70710678118654752440084436210484f));
+}
+
+// Match ADD + GELU_ERF + the cuBLAS activation conversion. Never
+// materialize the bias sum or the GELU tensor in global memory.
+static __global__ void sm72_gelu_to_half(const float4 * __restrict__ x,
+        const float4 * __restrict__ bias, half2 * __restrict__ out, int stride) {
+    const int col=blockIdx.x*blockDim.x+threadIdx.x;
+    if (col>=stride) return;
+    const int i=blockIdx.y*stride+col;
+    const float4 a=x[i], b=bias[col];
+    out[2*i  ]=__floats2half2_rn(sm72_exact_gelu(a.x+b.x),sm72_exact_gelu(a.y+b.y));
+    out[2*i+1]=__floats2half2_rn(sm72_exact_gelu(a.z+b.z),sm72_exact_gelu(a.w+b.w));
+}
+
+bool sm72_vision_ffn(ggml_backend_cuda_context & ctx, ggml_tensor * add, ggml_tensor * act, ggml_tensor * dst);
+bool sm72_vision_ffn(ggml_backend_cuda_context & ctx, ggml_tensor * add, ggml_tensor * act, ggml_tensor * dst) {
+    static const int mode=getenv("GGML_CUDA_SM72_VISION_HALF") ? atoi(getenv("GGML_CUDA_SM72_VISION_HALF")) : 0;
+    if ((mode!=1 && mode!=2) || ggml_cuda_info().devices[ctx.device].cc!=720 ||
+        getenv("GGML_CUDA_CUBLAS_COMPUTE_TYPE") || ggml_prec_get_acc(dst)!=GGML_PREC_BF16 ||
+        act->src[0]!=add || dst->src[1]!=act || ggml_get_unary_op(act)!=GGML_UNARY_OP_GELU_ERF ||
+        ggml_get_src_scale(dst,0) || ggml_get_src_scale(dst,1)) return false;
+    const auto * x=add->src[0], * bias=add->src[1], * w=dst->src[0];
+    if (x->type!=GGML_TYPE_F32 || bias->type!=GGML_TYPE_F32 || add->type!=GGML_TYPE_F32 ||
+        act->type!=GGML_TYPE_F32 || dst->type!=GGML_TYPE_F32 || w->type!=GGML_TYPE_Q8_0 ||
+        !ggml_is_matrix(w) || !ggml_is_matrix(x) || !ggml_is_matrix(dst) || !ggml_is_vector(bias) ||
+        x->ne[0]!=bias->ne[0] || x->ne[0]!=w->ne[0] || x->ne[0]%32 || w->ne[1]%32 ||
+        x->ne[0]>16384 || w->ne[1]>16384 || x->ne[1]<32 || x->ne[1]>16384 ||
+        !ggml_are_same_shape(x,add) || !ggml_are_same_shape(x,act) ||
+        !ggml_is_contiguous(w) || !ggml_is_contiguous(x) || !ggml_is_contiguous(bias) ||
+        !ggml_is_contiguous(add) || !ggml_is_contiguous(act) || !ggml_is_contiguous(dst) ||
+        (uintptr_t(x->data)|uintptr_t(bias->data))%16) return false;
+
+    const int stride=int(x->ne[0]/4);
+    ggml_cuda_pool_alloc<half> input(ctx.pool(),ggml_nelements(x));
+    sm72_gelu_to_half<<<dim3((stride+127)/128,x->ne[1]),128,0,ctx.stream()>>>(
+        static_cast<const float4 *>(x->data),static_cast<const float4 *>(bias->data),
+        reinterpret_cast<half2 *>(input.get()),stride);
+    CUDA_CHECK(cudaGetLastError());
+    ggml_tensor tmp=*act;
+    tmp.type=GGML_TYPE_F16;
+    tmp.data=input.get();
+    tmp.nb[0]=sizeof(half);
+    for (int i=1;i<GGML_MAX_DIMS;++i) tmp.nb[i]=tmp.nb[i-1]*tmp.ne[i-1];
+    ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_F16>(ctx,w,&tmp,dst);
+    return true;
+}
+#endif
+
 // returns true if the GEMM applied the weight scale of dst
 static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
