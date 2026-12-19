@@ -94,3 +94,27 @@ In two orders on Xavier the original assignments averaged 10.946, 17.104 and 29.
 A diagnostic that kept the active expert set and reassigned tokens in groups of 16 saved 25.08%, 18.41% and 10.14% of layer time, respectively. Reassigning evenly without alignment instead increased time by 10.40% at width 1,024. There were more tiles to process. These synthetic reassignments change the model's predictions. They help isolate kernel costs and cannot serve as generation optimizations.
 
 The graph calibration uses the raw text capture and callbacks. Use the separate fused replay above to inspect production-style routing. In the 8,192-token example with 2,048-token batches, the mean was 64 assignments per expert, the median was 28 and the maximum was 1,971. The busiest eight experts at each layer accounted for 25.23% of assignments across the prompt. Useful columns accounted for 89.45% of the columns in active tiles. These statistics exclude the final single-row output projection.
+
+## Measuring the dense QKV and gate projection
+
+The wide 12,288 × 2,048 Q8_0 projection in the linear attention layers is separate from the experts. The finite inputs saved above at layers 0 and 20 allow a direct comparison. The probe uses FP32 accumulation after conversion to FP16 as the baseline. Three INT8 layouts use the same rounded values with a single scale for each token and each weight row. This adds a second rounding step to the original Q8_0 block quantization. Use those methods for the cost and error study only.
+
+```bash
+run="$experiment/projection"
+build/bin/qkv_probe time "$MODEL" "$experiment/capture" > "$run.csv"
+nsys profile --trace=cuda,nvtx,cublas --sample=none --cpuctxsw=none \
+    --capture-range=cudaProfilerApi --capture-range-end=stop -o "$run" \
+    build/bin/qkv_probe profile "$MODEL" "$experiment/capture" > "$run.log" 2>&1
+nsys export --type=sqlite -o "$run.sqlite" "$run.nsys-rep"
+diff -u <(tail -n +2 "$run.csv" | cut -d, -f1-10) \
+    <(grep -E '^(fp16|int8|packed|reverse)(Sw)?_' "$run.log" | cut -d, -f1-10)
+```
+
+[The probe](qkv_probe.cu) checks 4,096 sampled coordinates per input and layer against a double precision calculation. All INT8 methods compare the entire output to each other. The FP16 methods do the same within their group. Timed runs take 11 CUDA event measurements after warmup. Separate NVTX ranges capture one pass under Nsight. The second pass reverses the layer, input length and method order.
+
+* `all` includes weight conversion, activation packing, multiplication and final conversion as needed.
+* `saved` prepares the weight operand once outside the interval. Additional memory and preparation would be needed to keep it available in the model.
+* `core` includes only the matrix multiplication. The probe still expands and verifies the result after timing.
+* `int8` uses ordinary row-major signed bytes. `packed` and `reverse` use the two supported operand orientations with COL32 and COL4_4R2_8C. The optional `Sw` versions request a different CUDA thread block order when cuBLASLt accepts it.
+
+At 2,048 positions the default FP16 path took 13.35 ms including conversion. Ordinary byte multiplication took 22.21 ms. The packed version with a cuBLASLt thread block swizzle took 9.58 ms end to end for this projection, including 6.66 ms in the product itself. At 512 positions the corresponding figures were 3.79, 5.92 and 2.78 ms including conversion. These are means of the per-case medians over layers 0 and 20 and the two passes. The sampled relative L2 error at width 2,048 increased from roughly 0.01% for FP16 to 1.06% for the integer paths. Treat this as a performance and error tradeoff on one projection. It does not establish model accuracy.
