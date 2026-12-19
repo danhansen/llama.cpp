@@ -2121,8 +2121,63 @@ static int sm72_try_hc_residual(ggml_backend_cuda_context *ctx,ggml_cgraph *g,in
 }
 #endif
 
+#if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// One warp per 128-value GDN head. Keep the same float4 sum and gamma
+// order as RMSNorm. Read the gate directly at the QKVZ token stride.
+static __global__ void sm72_gdn_final(const float4 *x,const float4 *w,const float4 *z,
+        float4 *out,float eps,int step) {
+    const int head=blockIdx.x*4+threadIdx.y;
+    const int token=blockIdx.y,l=threadIdx.x;
+    const int i=(token*32+head)*32+l;
+    float4 a=x[i],g=z[token*step+head*32+l],gamma=w[l];
+    const float q=a.x*a.x+a.y*a.y+a.z*a.z+a.w*a.w;
+    const float d=rsqrtf(warp_reduce_sum<32>(q)/128.f+eps);
+    out[i]=make_float4((d*a.x)*gamma.x*(1.f/(1.f+expf(-g.x))),
+                       (d*a.y)*gamma.y*(1.f/(1.f+expf(-g.y))),
+                       (d*a.z)*gamma.z*(1.f/(1.f+expf(-g.z))),
+                       (d*a.w)*gamma.w*(1.f/(1.f+expf(-g.w))));
+}
+static int sm72_try_gdn_final(ggml_backend_cuda_context *ctx,ggml_cgraph *g,int i) {
+    static const bool enabled=!getenv("GGML_CUDA_SM72_ZGATE")||atoi(getenv("GGML_CUDA_SM72_ZGATE"))!=0;
+    const auto *rms=g->nodes[i];
+    if (!enabled || rms->ne[0]!=128 || rms->ne[1]!=32 || rms->ne[3]!=1 || i+3>=g->n_nodes ||
+            g->nodes[i+1]->op!=GGML_OP_MUL || ggml_cuda_info().devices[ctx->device].cc!=720) return 0;
+    const int n=rms->ne[2];
+    const auto *mul=g->nodes[i+1];
+    if (mul->src[0]!=rms || mul->extra || n<1 || n>2048) return 0;
+    int j=i+2;
+    // Gate and QKVZ are often connected by view-only metadata.
+    while (j+1<g->n_nodes && (g->nodes[j]->op==GGML_OP_VIEW || g->nodes[j]->op==GGML_OP_RESHAPE)) ++j;
+    if (j+1>=g->n_nodes || g->nodes[j]->op!=GGML_OP_UNARY ||
+            ggml_get_unary_op(g->nodes[j])!=GGML_UNARY_OP_SIGMOID || g->nodes[j+1]->op!=GGML_OP_MUL) return 0;
+    const auto *sig=g->nodes[j],*dst=g->nodes[j+1];
+    if (dst->src[0]!=mul || dst->src[1]!=sig) return 0;
+    const auto *x=rms->src[0],*w=mul->src[1],*z=sig->src[0];
+    for (auto t:{x,w,z,dst,mul,rms,sig}) {
+        if (t->type!=GGML_TYPE_F32 || (uintptr_t(t->data)&15) || (t!=z && !ggml_is_contiguous(t))) return 0;
+        if (t!=w && !ggml_are_same_shape(t,rms)) return 0;
+    }
+    if (w->ne[0]!=128 || ggml_nelements(w)!=128 || z->nb[0]!=4 || z->nb[1]!=128*4 ||
+            z->nb[2]!=12288*4 || ggml_cuda_tensors_overlap(z,dst) || ggml_cuda_tensors_overlap(w,dst) ||
+            (x->data!=dst->data && ggml_cuda_tensors_overlap(x,dst))) return 0;
+    const int idx[]={i,i+1,j,j+1};
+    const ggml_op ops[]={GGML_OP_RMS_NORM,GGML_OP_MUL,GGML_OP_UNARY,GGML_OP_MUL};
+    if (!ggml_can_fuse_subgraph_ext(g,idx,4,ops,&idx[3],1)) return 0;
+    sm72_gdn_final<<<dim3(8,n),dim3(32,4),0,ctx->stream()>>>(
+        (const float4 *)x->data,(const float4 *)w->data,(const float4 *)z->data,(float4 *)dst->data,
+        ggml_get_op_params_f32(rms,0),z->nb[2]/16);
+    CUDA_CHECK(cudaGetLastError());
+    return j+1-i;
+}
+#endif
+
 // try and fuse nodes and return the number of nodes to skip
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+#if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (cgraph->nodes[i]->op==GGML_OP_RMS_NORM) {
+        if (int n=sm72_try_gdn_final(cuda_ctx,cgraph,i)) return n;
+    }
+#endif
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
         return n;
     }
