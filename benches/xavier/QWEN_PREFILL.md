@@ -35,3 +35,44 @@ done
 The [shorter graph replay](chain_lab.cpp) uses the captured assignments for 1, 3, 128, 512, 1,024 and 2,048 rows. Use it to compare kernel changes. Each timing cell takes the median of 15 samples with eight repetitions per sample at 1 or 3 rows and one elsewhere. The [comparison script](route_compare.py) checks that the two runs agree on cases and output hashes. It also checks which SM72 kernels ran inside the NVTX ranges. To compare two versions, preserve the first timing CSV, repeat the timing and profiling on the same inputs and add `--control /path/to/first.csv` to the second comparison. This rejects different outputs, including signed zero differences. Full-model checks additionally compare the GPU-selected router IDs through their sequence hashes, exact counts for every expert and all 248,320 float logits at 11 batch boundaries. Use `cmp` on the two counts files and separately on the two logits files.
 
 The summary covers the three widest batch sizes. Each row combines the measured medians for layers 0, 20 and 34 with weights of 16, 8 and 15. That represents the frequency of the three gate/down type pairs in the first 39 layers. The last layer can process just the final token. Treat this as a sampling estimate for comparing kernels. The actual distribution and speed of each layer can differ. Only a server measurement can establish the change in prompt rate.
+
+## Connecting the prompt and its expert counts
+
+For a source excerpt of exactly 512, 2,048, 8,192 or 32,640 total prompt tokens, use [the prompt checker](route_live.cpp). It uses a 32K context, 2,048-token microbatches, FP16 KV, and Qwen4-35B-A3B with the Q4_K_XL expert mix. Supply a source file long enough for the largest prompt and short prefix and suffix files. It recognizes special tokens in both wrappers and adds initial special tokens only to the prefix. Keep input IDs, activation files and logits private.
+
+The usual ggml evaluation callbacks can change fusion and therefore logits. This test uses [a separate build overlay](observe_routes.patch) that reads the selected IDs after the fused CUDA kernel and can also save four dense inputs. It synchronizes the CUDA stream during capture. Exclude these runs from performance measurements. Use a clean checkout and an existing CUDA build with the benchmark programs built. Repeat the same test after rebuilding the CUDA library with the overlay. Keep both the model and executable fixed and ensure the runtime loads the rebuilt library.
+
+```bash
+set -euo pipefail
+umask 077
+experiment=$(mktemp -d)
+export GGML_CUDA_SM72_MMA=7
+export LD_LIBRARY_PATH="$PWD/build/bin${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+check_prompt() {
+    local mode=$1 output=$2
+    mkdir "$experiment/$output"
+    SM72_QKVZ_CAPTURE=1 build/bin/route_live "$mode" "$MODEL" "$PUBLIC_TEXT" \
+        "$PREFIX_FILE" "$SUFFIX_FILE" "$experiment/$output" 512 2048 8192 32640 \
+        > "$experiment/$output.csv"
+}
+check_prompt control unmodified
+overlay=benches/xavier/observe_routes.patch
+git apply --check "$overlay"
+git apply "$overlay"
+trap 'git apply -R "$overlay"' EXIT
+cmake --build build --target ggml-cuda
+check_prompt capture capture
+check_prompt control control
+git apply -R "$overlay"
+trap - EXIT
+cmake --build build --target ggml-cuda
+for n in 512 2048 8192 32640; do
+    for ext in i32 f32; do
+        for run in unmodified control; do
+            cmp "$experiment/$run/pp$n.$ext" "$experiment/capture/pp$n.$ext"
+        done
+    done
+done
+```
+
+Only use the counts if the token IDs and every final logit agree byte for byte. The first 39 layers route every row. The last layer has a single output at the end of each prompt, so a 32,640-token request contributes 625 records. The four prompts together have 862 records. Check the model, backend, token list, microbatch size, context and first token against the separate timed server. To verify a kernel change, repeat capture with that change enabled. Compare the CSV containing the ordered-ID hashes and counts as well as all output logits.
