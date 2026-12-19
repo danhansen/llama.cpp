@@ -1355,6 +1355,21 @@ static bool sm72_lt_run(ggml_backend_cuda_context & ctx,const ggml_tensor * w,co
     }
     bool used=false;
     if (flags&CUBLASLT_NUMERICAL_IMPL_FLAGS_IMMA) {
+        // On long rectangular projections, changing CTA order can reuse
+        // more of the weight panel while it is still in cache. Keep the
+        // selected algorithm unless the alternate order is supported.
+        static const bool reorder = getenv("GGML_CUDA_SM72_SWIZZLE") && atoi(getenv("GGML_CUDA_SM72_SWIZZLE"));
+        if (!Alternate && reorder && n >= 768 && m >= 4096 && k >= 4096 && (m >= 2*k || k >= 2*m)) {
+            auto test = choice.algo;
+            const uint32_t swizzle = 1;
+            cublasLtMatmulHeuristicResult_t checked{};
+            if (cublasLtMatmulAlgoConfigSetAttribute(&test, CUBLASLT_ALGO_CONFIG_CTA_SWIZZLING,
+                                                     &swizzle, sizeof(swizzle)) == CUBLAS_STATUS_SUCCESS &&
+                cublasLtMatmulAlgoCheck(lt, op, a, b, c, c, &test, &checked) == CUBLAS_STATUS_SUCCESS &&
+                checked.state == CUBLAS_STATUS_SUCCESS && checked.workspaceSize == 0) {
+                choice.algo = test;
+            }
+        }
         cudaStream_t stream=ctx.stream();
         ggml_cuda_pool_alloc<float2> wg(ctx.pool(),m);
         // The scratch is valid only in this graph evaluation, and only
