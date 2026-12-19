@@ -44,8 +44,42 @@ static __device__ __forceinline__ float gdn_rms_norm_scale(const float * row, co
 }
 
 // T: type of q, k and v
+#if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// On Xavier the normal GDN prologue repeats both RMS reductions for
+// every group of four state columns. Compute each only once per K/Q row
+// during prompt processing. Store four successive values of each of the
+// eight reductions together so a lane can read a float4 at a time.
+static __global__ void sm72_recurrent_inputs(
+        const float * q, const float * k, const float * alpha, const float * beta,
+        const float * dt, const float * a, float * Q, float * K, float * G, float * B,
+        int heads, int64_t sq1, int64_t sq2, int64_t sb1, int64_t sb2,
+        float eps, float factor) {
+    const int lane=threadIdx.x, h=4*blockIdx.y+threadIdx.y, t=blockIdx.x;
+    if (h==0) {
+        const int64_t i=t*sb2+lane*sb1;
+        const float x=alpha[i]+dt[lane];
+        G[t*32+lane]=(x>20.f ? x : log1pf(expf(x)))*a[lane];
+        B[t*32+lane]=1.f/(1.f+expf(-beta[i]));
+    }
+    const int64_t pos=t*sq2+h*sq1;
+    const float *u=q+pos, *v=k+pos;
+    const float sq=gdn_rms_norm_scale(u,lane,eps);
+    const float sk=gdn_rms_norm_scale(v,lane,eps);
+    const int idx=(lane/8)*32 + lane%8;
+    float q4[4],k4[4];
+#pragma unroll
+    for (int l=0;l<4;l++) {
+        q4[l]=(u[idx+8*l]*sq)*factor;
+        k4[l]=(v[idx+8*l]*sk)*factor;
+    }
+    const int dest=(t*heads+h)*32+lane;
+    ((float4 *) Q)[dest]=make_float4(q4[0],q4[1],q4[2],q4[3]);
+    ((float4 *) K)[dest]=make_float4(k4[0],k4[1],k4[2],k4[3]);
+}
+#endif
+
 // prologue: q and k are the raw rows, beta the logits and g the alpha of the gate (see ggml_cuda_gated_delta_net_prologue)
-template <typename T, int S_v, bool KDA, bool keep_rs_t, bool replay = false, int cols_per_warp = gdn_cols_per_warp, bool prologue = false>
+template <typename T, int S_v, bool KDA, bool keep_rs_t, bool replay = false, int cols_per_warp = gdn_cols_per_warp, bool prologue = false, bool packed_qk = false>
 __global__ void __launch_bounds__((ggml_cuda_get_physical_warp_size() < S_v ? ggml_cuda_get_physical_warp_size() : S_v) * 4, 2)
 gated_delta_net_cuda(const T *     q,
                                      const T *     k,
@@ -174,11 +208,23 @@ gated_delta_net_cuda(const T *     q,
         // Cache k and q in registers
         float k_reg[rows_per_lane];
         float q_reg[rows_per_lane];
+        if constexpr (packed_qk) {
+            static_assert(S_v == 128 && rows_per_lane == 16 && !KDA && !keep_rs_t &&
+                          !prologue && std::is_same_v<T,float>);
 #pragma unroll
-        for (int r = 0; r < rows_per_lane; r++) {
-            const int i = r * lanes_per_col + lane_in_col;
-            k_reg[r] = ggml_cuda_cast<float>(k_t[i]);
-            q_reg[r] = ggml_cuda_cast<float>(q_t[i]);
+            for (int r = 0; r < 4; ++r) {
+                float4 x=((const float4 *) k_t)[8*r+lane_in_col];
+                float4 y=((const float4 *) q_t)[8*r+lane_in_col];
+                k_reg[4*r+0]=x.x; k_reg[4*r+1]=x.y; k_reg[4*r+2]=x.z; k_reg[4*r+3]=x.w;
+                q_reg[4*r+0]=y.x; q_reg[4*r+1]=y.y; q_reg[4*r+2]=y.z; q_reg[4*r+3]=y.w;
+            }
+        } else {
+#pragma unroll
+            for (int r = 0; r < rows_per_lane; r++) {
+                const int i = r * lanes_per_col + lane_in_col;
+                k_reg[r] = ggml_cuda_cast<float>(k_t[i]);
+                q_reg[r] = ggml_cuda_cast<float>(q_t[i]);
+            }
         }
 
         [[maybe_unused]] float g_log = 0.0f;
@@ -576,6 +622,29 @@ static void ggml_cuda_op_gated_delta_net_t(
         rep.qk_scale = pro->qk_scale;
         rep.dt       = pro->dt;
         rep.a        = pro->a;
+#if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+        if constexpr (std::is_same_v<T, float>) {
+            if (ggml_cuda_info().devices[ctx.device].cc == 720 && S_v == 128 && H == 32 &&
+                    (neqk1==8 || neqk1==16 || neqk1==32) && n_seqs==1 && n_tokens>=32 &&
+                    n_tokens<=2048 && !kda && !keep_rs && rq3==1) {
+                const int elems=128*neqk1*n_tokens;
+                ggml_cuda_pool_alloc<float> scratch(ctx.pool(),2*elems+2*H*n_tokens);
+                float *Q=scratch.get(), *K0=Q+elems, *G=K0+elems, *B=G+H*n_tokens;
+                sm72_recurrent_inputs<<<dim3(n_tokens,neqk1/4),dim3(32,4),0,stream>>>(
+                    q_d,k_d,g_d,b_d,rep.dt,rep.a,Q,K0,G,B,neqk1,sq1,sq2,sb1,sb2,rep.eps,rep.qk_scale);
+                const dim3 grid(H,1,8), block(32,4);
+                const auto run = [&](auto replay) {
+                    constexpr bool R=decltype(replay)::value;
+                    gated_delta_net_cuda<float,128,false,false,R,4,false,true><<<grid,block,0,stream>>>(
+                        Q,K0,v_d,G,B,s_d,dst_d,state_d,H,n_tokens,1,128,128*neqk1,elems,sv1,sv2,sv3,
+                        1,H,H*n_tokens,init_fastdiv_values(neqk1),init_fastdiv_values(1),scale,state_slot_stride,K,rep);
+                };
+                if (src_pend) run(std::true_type{});
+                else run(std::false_type{});
+                return;
+            }
+        }
+#endif
         if (src_pend) {
             launch_gated_delta_net<T, false, false, true>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
                 S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
