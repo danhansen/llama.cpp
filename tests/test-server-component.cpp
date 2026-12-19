@@ -867,6 +867,31 @@ static void test_server_prompt_reuse(testing & t) {
         t.assert_equal("cut at 50, pos_next", 0, res.pos_next);
     });
 
+    t.test("swa complete prefix before the first eviction", [&](testing & t) {
+        const auto prompt = make_prompt({});
+        // All positions through 109 are live. The window extends before
+        // the start of the conversation, where there is no history to load.
+        auto res = prompt.get_reuse(80, true, 2048, 0);
+        t.assert_equal("reuse retained prefix", 80, res.n_past);
+        t.assert_equal("next absolute position", 80, res.pos_next);
+        t.assert_true("no restore", res.ckpt == nullptr);
+
+        res = prompt.get_reuse(110, false, 2048, 0);
+        t.assert_equal("identical prompt before final logit handling", 110, res.n_past);
+        res = prompt.get_reuse(80, true, 2048, 1);
+        t.assert_equal("first position missing", 0, res.n_past);
+        res = prompt.get_reuse(1, true, 2048, 0);
+        t.assert_equal("first shared token", 1, res.n_past);
+        res = prompt.get_reuse(6, true, 8, 0);
+        t.assert_equal("just below first full window", 6, res.n_past);
+        res = prompt.get_reuse(7, true, 8, 0);
+        t.assert_equal("first full window", 7, res.n_past);
+        res = prompt.get_reuse(8, true, 8, 1);
+        t.assert_equal("later full window", 8, res.n_past);
+        res = prompt.get_reuse(8, false, 8, 1);
+        t.assert_equal("re-evaluating token needs older position", 0, res.n_past);
+    });
+
     t.test("swa", [&](testing & t) {
         // n_swa is 8: the live state starts at 102, the checkpoint holds the positions 92 to 99
         const auto prompt = make_prompt({{92, 99}});
