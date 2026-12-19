@@ -19,7 +19,7 @@ done
 "${NVCC:-$cuda/bin/nvcc}" -ccbin "${CXX:-g++}" -O3 -std=c++17 -arch=sm_72 -I"$include" \
     benches/xavier/dense_roof.cu -lcublas -ldl -o "$bin/dense_roof"
 "${CXX:-g++}" "${flags[@]}" benches/xavier/dense_lt.cpp -L"$cuda/lib64" -lcublasLt -lcudart -o "$bin/dense_lt"
-for unit in dense_tiles dense_paths; do
+for unit in dense_tiles dense_paths dense_half; do
     "${NVCC:-$cuda/bin/nvcc}" -ccbin "${CXX:-g++}" -O3 -std=c++17 -arch=sm_72 -I"$include" \
         "benches/xavier/$unit.cu" -lcublas -lcublasLt -ldl -o "$bin/$unit"
 done

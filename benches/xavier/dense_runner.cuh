@@ -1,4 +1,4 @@
-// Deterministic GEMM inputs and a CUDA-event harness shared by both Xavier tests.
+// Deterministic GEMM inputs and a CUDA-event harness shared by the Xavier tests.
 #pragma once
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
@@ -45,13 +45,15 @@ struct measurement {
     void * b;
     void * c;
 
-    explicit measurement(bool trace) : profile(trace) {
+    explicit measurement(bool trace,int columns=N,int inner=M) : profile(trace) {
         cudaDeviceProp prop{};
         CUDA_SAFE(cudaGetDeviceProperties(&prop,0));
         check(prop.major==7 && prop.minor==2 && prop.multiProcessorCount==8,"requires SM72 Xavier");
+        check(columns>0 && columns<=2*N,"column capacity");
+        check(inner>0 && inner<=5*K,"inner capacity");
         CUDA_SAFE(cudaMalloc(&a,bytes));
-        CUDA_SAFE(cudaMalloc(&b,2*N*M));
-        CUDA_SAFE(cudaMalloc(&c,4*N*M));
+        CUDA_SAFE(cudaMalloc(&b,2*columns*inner));
+        CUDA_SAFE(cudaMalloc(&c,4*columns*M));
         BLAS_SAFE(cublasCreate(&h));
         CUDA_SAFE(cudaEventCreate(&begin));
         CUDA_SAFE(cudaEventCreate(&end));
