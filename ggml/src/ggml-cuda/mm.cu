@@ -831,6 +831,96 @@ static __global__ void sm72_lt_inputs(const float4 * __restrict__ src, unsigned 
 #endif
 }
 
+// Read the activation once. Keep the FP32 vectors live across the
+// maximum reduction. A padded token consumes no input and emits zeros.
+template<int Threads,int Iterations>
+static __global__ void __launch_bounds__(Threads) sm72_lt_cache(
+        const float4 * __restrict__ src, unsigned * __restrict__ out,
+        float * __restrict__ gain,int k,int n,int valid) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 720
+    constexpr int warps=Threads/32;
+    static_assert(warps==8 || warps==16 || warps==32);
+    __shared__ float tops[warps];
+    const int row=blockIdx.x, t=threadIdx.x;
+    float4 v[Iterations];
+    float cap=0.f;
+#pragma unroll
+    for (int i=0;i<Iterations;++i) {
+        const int j=i*Threads+t;
+        v[i]=row<valid && j<k/4 ? src[row*(k/4)+j] : make_float4(0,0,0,0);
+        cap=fmaxf(cap,sm72_dense_amax(v[i]));
+    }
+#pragma unroll
+    for (int j=16;j>0;j>>=1) cap=fmaxf(cap,__shfl_xor_sync(0xffffffffu,cap,j));
+    if (t%32==0) tops[t/32]=cap;
+    __syncthreads();
+    cap=tops[t%warps];
+#pragma unroll
+    for (int j=warps/2;j>0;j>>=1) cap=fmaxf(cap,__shfl_xor_sync(0xffffffffu,cap,j));
+    const float inv=cap ? __fdiv_rn(127.f,cap) : 0.f;
+    if (!t) gain[row]=cap*(1.f/127.f);
+#pragma unroll
+    for (int i=0;i<Iterations;++i) {
+        const int j=i*Threads+t;
+        if (j<k/4) {
+            const int pos=(j/8*n+(row&~7))*8+((row%2)*8+j%8)*4+(row%8/2);
+            out[pos]=sm72_dense_codes(v[i],inv);
+        }
+    }
+#endif
+}
+
+// Pack the four rows occupying the same aligned 16 bytes of a permuted
+// column. Reductions use the same token-wise scale as the scalar scatter.
+template<int Threads,int Iterations>
+static __global__ void __launch_bounds__(Threads) sm72_lt_quad(
+        const float4 * __restrict__ src, uint4 * __restrict__ out,
+        float * __restrict__ gain,int k,int n,int valid) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 720
+    constexpr int warps=Threads/32;
+    __shared__ float tops[4][warps];
+    const int row=(blockIdx.x/2)*8+blockIdx.x%2, t=threadIdx.x;
+    float4 v[Iterations][4];
+    float cap[4]={};
+#pragma unroll
+    for (int i=0;i<Iterations;++i) {
+        const int j=i*Threads+t;
+#pragma unroll
+        for (int r=0;r<4;r++) {
+            const int token=row+2*r;
+            const float4 p=token<valid && j<k/4 ? src[token*(k/4)+j] : make_float4(0,0,0,0);
+            v[i][r]=p;
+            cap[r]=fmaxf(cap[r],sm72_dense_amax(p));
+        }
+    }
+#pragma unroll
+    for (int r=0;r<4;r++) {
+#pragma unroll
+        for (int j=16;j>0;j>>=1) cap[r]=fmaxf(cap[r],__shfl_xor_sync(0xffffffffu,cap[r],j));
+        if (t%32==0) tops[r][t/32]=cap[r];
+    }
+    __syncthreads();
+    float inv[4];
+#pragma unroll
+    for (int r=0;r<4;r++) {
+        cap[r]=tops[r][t%warps];
+#pragma unroll
+        for (int j=warps/2;j>0;j>>=1) cap[r]=fmaxf(cap[r],__shfl_xor_sync(0xffffffffu,cap[r],j));
+        inv[r]=cap[r] ? __fdiv_rn(127.f,cap[r]) : 0.f;
+        if (!t) gain[row+2*r]=cap[r]*(1.f/127.f);
+    }
+#pragma unroll
+    for (int i=0;i<Iterations;++i) {
+        const int j=i*Threads+t;
+        if (j<k/4) {
+            const int pos=(j/8*n+(row&~7))*2+(row%2)*8+j%8;
+            out[pos]=make_uint4(sm72_dense_codes(v[i][0],inv[0]),sm72_dense_codes(v[i][1],inv[1]),
+                                sm72_dense_codes(v[i][2],inv[2]),sm72_dense_codes(v[i][3],inv[3]));
+        }
+    }
+#endif
+}
+
 static __global__ void sm72_lt_output(const int * __restrict__ src, float * __restrict__ out,
         const float2 * __restrict__ sg, const float * __restrict__ xg,int m,int valid) {
     const int lane=threadIdx.x, w=threadIdx.y;
@@ -915,7 +1005,15 @@ static bool sm72_lt_run(ggml_backend_cuda_context & ctx,const ggml_tensor * w,co
         sm72_lt_weight_scale<<<m/4,dim3(32,4),0,stream>>>(weights,wg.get(),k/256);
         sm72_lt_weights<Words,Alternate><<<dim3(m/(4*Words),k/256),128,0,stream>>>(
             weights,wg.get(),wt.get(),k/256,m);
-        sm72_lt_inputs<Alternate><<<n,256,0,stream>>>(static_cast<const float4 *>(x->data),xt.get(),xg.get(),k,n,valid);
+        const auto * activations=static_cast<const float4 *>(x->data);
+        if (Alternate || k<2048 || k>20480) {
+            sm72_lt_inputs<Alternate><<<n,256,0,stream>>>(activations,xt.get(),xg.get(),k,n,valid);
+        } else if (k<=8192) {
+            sm72_lt_quad<256,8><<<n/4,256,0,stream>>>(
+                activations,reinterpret_cast<uint4 *>(xt.get()),xg.get(),k,n,valid);
+        } else {
+            sm72_lt_cache<1024,5><<<n,1024,0,stream>>>(activations,xt.get(),xg.get(),k,n,valid);
+        }
         const int one=1,zero=0;
         CUBLAS_CHECK(cublasLtMatmul(lt,op,&one,Alternate?xt.get():wt.get(),a,Alternate?wt.get():xt.get(),b,
                                     &zero,z.get(),c,z.get(),c,&choice.algo,nullptr,0,stream));
