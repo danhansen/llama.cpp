@@ -232,6 +232,41 @@ build/bin/replay_tokens "$MODEL" 2048 16 "$out/tree/trace.ids" >"$out/fast-linea
 
 Replaying every generated token in a complete direct run can be slow. The width-16 command performs batched teacher forcing without any proposals or branches. It shares the target arithmetic with most verifier passes. It does not reproduce the exact branch layout in the server.
 
+### Short English passages
+
+Use the [raw WikiText-2 archive](https://huggingface.co/datasets/ggml-org/ci/blob/main/wikitext-2-raw-v1.zip). Set `WIKI` to the path of the ZIP file. The script verifies the archive and selects 164 paragraphs for each split. Each prefix has 80 words and each target 60. Keep the score files for the two splits separate. Compare like for like, with the same tokenizer, sample order and `generic_loss` executable.
+
+```bash
+for split in test valid; do
+    prefix="$out/wiki-$split"
+    python3 benches/xavier/wikitext_checks.py "$WIKI" "$split" --write "$prefix.bin"
+    LD_LIBRARY_PATH="$STOCK:${LD_LIBRARY_PATH:-}" \
+        build/bin/generic_loss "$MODEL" "$prefix.bin" >"$prefix-stock.csv"
+    GGML_CUDA_SM72_LT8_OUTLIERS=0 \
+        build/bin/generic_loss "$MODEL" "$prefix.bin" >"$prefix-fast.csv"
+    GGML_CUDA_SM72_LT8_OUTLIERS=7 \
+        build/bin/generic_loss "$MODEL" "$prefix.bin" >"$prefix-balanced.csv"
+    for mode in fast balanced; do
+        python3 benches/xavier/wikitext_checks.py "$WIKI" "$split" \
+            --muse --compare "$prefix-stock.csv" "$prefix-$mode.csv"
+    done
+done
+```
+
+The comparison resamples articles as clusters. These short passages are a paired test on identical histories. Their perplexities should only be compared within the same test.
+
+The first sample used 59 articles from the test split. We compared kernel variants there and locked the settings before scoring the 57 articles in the validation sample. Both used 164 passages. These are short, fixed-history comparisons against the same released Q4_K file.
+
+| Target | Test correct of 11,635 | Test perplexity | Validation correct of 11,556 | Validation perplexity |
+|---|---:|---:|---:|---:|
+| Stock | 6,347 | 8.3772 | 6,166 | 8.4972 |
+| Fast | 6,303 | 8.4665 | 6,148 | 8.6064 |
+| Balanced | 6,345 | 8.3764 | 6,177 | 8.5222 |
+
+Fast increased held-out perplexity by 1.286% relative to stock, with a paired 95% interval of +0.745% to +1.831%. Balanced reduced the increase to 0.295% (+0.101% to +0.492%). Its top-1 accuracy change was +0.095 percentage points (−0.086 to +0.271). It matched all 2,999 stock choices above 90% confidence. Of the 394 disagreements, stock had the right token 70 times and Balanced had it 81 times.
+
+Balanced also matched 8,788 of 8,849 stock top choices on the reference code, including all 6,798 predictions above 90% confidence. It got 7,728 right against 7,727 on stock and 7,726 on Fast. Code perplexity on Balanced increased by 0.122% (+0.019% to +0.217%) relative to stock. Different probability distributions can have similar top-1 accuracy.
+
 ## Coding with tools
 
 A small local client sent `/v1/chat/completions` requests with the built-in Muse tool format, greedy sampling and low reasoning effort. The model chose when to read a file, run tests, edit and answer. Calls were serial, and tests stopped at the first failing case on the Python tasks. Both Python fixes passed separate CPython checks. The server was already loaded.
