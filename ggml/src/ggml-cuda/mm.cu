@@ -704,6 +704,223 @@ static bool sm72_try_dense_imma(ggml_backend_cuda_context & ctx, const ggml_tens
 }
 #endif
 
+#if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
+
+// Reexpress an affine Q4_K matrix at eight bits per value for the duration
+// of one multiply. Each row gets one gain. Only enable when requested.
+static __global__ void sm72_lt_weight_scale(const block_q4_K * __restrict__ src,
+        float2 * __restrict__ gain, int blocks) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 720
+    const int r = blockIdx.x*4 + threadIdx.y;
+    float cap=0.f;
+    for (int j=threadIdx.x; j<blocks; j+=32) {
+        const uint4 h=*reinterpret_cast<const uint4 *>(&src[r*blocks+j]);
+        const int groups=sm72_dense_shared(h) ? 1 : 8;
+#pragma unroll 1
+        for (int i=0; i<groups; ++i) {
+            const float2 dm=sm72_dense_dm(h,i);
+            cap=fmaxf(cap,fmaxf(fabsf(dm.y),fabsf(15.f*dm.x-dm.y)));
+        }
+    }
+#pragma unroll
+    for (int j=16; j>0; j>>=1) cap=fmaxf(cap,__shfl_xor_sync(0xffffffffu,cap,j));
+    if (threadIdx.x==0) gain[r]=make_float2(cap*(1.f/127.f),cap ? __fdiv_rn(127.f,cap) : 0.f);
+#endif
+}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 720
+// Keep each pair of unsigned nibbles in disjoint halfwords. Since the
+// extrema map into [-127,127], the 128.5 bias (offset plus rounding)
+// provides a guard even with eight fractional bits in the scale.
+static __device__ __forceinline__ uint2 sm72_lt_affine(float2 dm,float f) {
+    const float step=dm.x*f*256.f;
+    const int d=__float2int_rn(step);
+    const int b=__float2int_rn((128.5f-dm.y*f)*256.f+7.5f*(step-float(d)));
+    return make_uint2(unsigned(d),unsigned(b)*0x10001u);
+}
+static __device__ __forceinline__ unsigned sm72_lt_pack4(unsigned u,uint2 dm) {
+    const unsigned a=(u&0x000f000fu)*dm.x+dm.y;
+    const unsigned b=((u>>8)&0x000f000fu)*dm.x+dm.y;
+    return __byte_perm(a,b,0x7351)^0x80808080u;
+}
+#endif
+
+template<int Words,bool Alternate>
+static __global__ void sm72_lt_weights(const block_q4_K * __restrict__ src, const float2 * __restrict__ gain,
+                                       unsigned * __restrict__ out, int blocks,int m) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 720
+    constexpr int lanes=32/Words, rows=128/lanes;
+    const int tid=threadIdx.x;
+    const int r=blockIdx.x*rows+tid/lanes;
+    const int j=blockIdx.y;
+    const int word=tid%lanes*Words, group=2*(word/8);
+    const block_q4_K & b=src[r*blocks+j];
+    const uint4 h=*reinterpret_cast<const uint4 *>(&b);
+    const float inv=gain[r].y;
+    const uint2 dl=sm72_lt_affine(sm72_dense_dm(h,group),inv);
+    const uint2 dh=sm72_lt_affine(sm72_dense_dm(h,group+1),inv);
+    struct alignas(Words*4) packet { unsigned q[Words]; };
+    const packet a=*reinterpret_cast<const packet *>(b.qs+4*word);
+    packet lo,hi;
+#pragma unroll
+    for (int i=0;i<Words;++i) {
+        lo.q[i]=sm72_lt_pack4(a.q[i],dl);
+        hi.q[i]=sm72_lt_pack4(a.q[i]>>4,dh);
+    }
+    const int col=j*8+group;
+    int pos;
+    if constexpr (Alternate) {
+        pos=(col*m+(r&~7))*8+((r%2)*8+word%8)*4+(r%8/2);
+    } else {
+        pos=(col*m+r)*8+word%8;
+    }
+    if constexpr (Alternate) {
+#pragma unroll
+        for (int i=0;i<Words;++i) {
+            out[pos+4*i]=lo.q[i];
+            out[pos+8*m+4*i]=hi.q[i];
+        }
+    } else {
+        *reinterpret_cast<packet *>(out+pos)=lo;
+        *reinterpret_cast<packet *>(out+pos+8*m)=hi;
+    }
+#endif
+}
+
+template<bool Alternate>
+static __global__ void sm72_lt_inputs(const float4 * __restrict__ src, unsigned * __restrict__ out,
+                                      float * __restrict__ gain, int k, int n, int valid) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 720
+    const int row=blockIdx.x, t=threadIdx.x;
+    __shared__ float tops[8];
+    const float4 *x=src+min(valid-1,row)*(k/4);
+    float cap=0.f;
+    if (row<valid) {
+        for (int j=t;j<k/4;j+=256) cap=fmaxf(cap,sm72_dense_amax(x[j]));
+    }
+#pragma unroll
+    for (int j=16;j>0;j>>=1) cap=fmaxf(cap,__shfl_xor_sync(0xffffffffu,cap,j));
+    if (t%32==0) tops[t/32]=cap;
+    __syncthreads();
+    cap=tops[t%8];
+#pragma unroll
+    for (int j=4;j>0;j>>=1) cap=fmaxf(cap,__shfl_xor_sync(0xffffffffu,cap,j));
+    const float inv=cap ? __fdiv_rn(127.f,cap) : 0.f;
+    if (!t) gain[row]=cap*(1.f/127.f);
+    for (int j=t;j<k/4;j+=256) {
+        int pos;
+        if constexpr (Alternate) {
+            pos=(j/8*n+row)*8+j%8;
+        } else {
+            pos=(j/8*n+(row&~7))*8+((row%2)*8+j%8)*4+(row%8/2);
+        }
+        out[pos]=row<valid ? sm72_dense_codes(x[j],inv) : 0u;
+    }
+#endif
+}
+
+static __global__ void sm72_lt_output(const int * __restrict__ src, float * __restrict__ out,
+        const float2 * __restrict__ sg, const float * __restrict__ xg,int m,int valid) {
+    const int lane=threadIdx.x, w=threadIdx.y;
+    const int r=blockIdx.x*32, token=blockIdx.y*32;
+    __shared__ int tile[32][33];
+#pragma unroll
+    for(int j=0;j<32;j+=8) tile[w+j][lane]=src[token*m+(r+w+j)*32+lane];
+    __syncthreads();
+    const float sw=sg[r+lane].x;
+#pragma unroll
+    for(int j=0;j<32;j+=8) if (token+w+j<valid) out[(token+w+j)*m+r+lane]=float(tile[lane][w+j])*(sw*xg[token+w+j]);
+}
+static __global__ void sm72_lt_output_nt(const int * __restrict__ src, float * __restrict__ out,
+        const float2 * __restrict__ sg, const float * __restrict__ xg,int m,int n,int valid) {
+    const int token=blockIdx.y*8+threadIdx.y, r=blockIdx.x*32+threadIdx.x;
+    if (token<valid) out[token*m+r]=float(src[(blockIdx.x*n+token)*32+threadIdx.x])*(sg[r].x*xg[token]);
+}
+
+template<bool Alternate,int Words>
+static bool sm72_lt_run(ggml_backend_cuda_context & ctx,const ggml_tensor * w,const ggml_tensor * x,ggml_tensor * y) {
+    const int k=w->ne[0],m=w->ne[1],valid=x->ne[1],n=((valid+31)/32)*32;
+    const int mr=Alternate?n:m,nr=Alternate?m:n;
+    const cublasLtHandle_t lt=ctx.cublaslt_handle();
+    cublasLtMatmulDesc_t op;
+    cublasLtMatrixLayout_t a,b,c;
+    const auto trans=CUBLAS_OP_T;
+    CUBLAS_CHECK(cublasLtMatmulDescCreate(&op,CUBLAS_COMPUTE_32I,CUDA_R_32I));
+    CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(op,CUBLASLT_MATMUL_DESC_TRANSB,&trans,sizeof trans));
+    CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&a,CUDA_R_8I,mr,k,32*mr));
+    CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&b,CUDA_R_8I,nr,k,32*nr));
+    CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&c,CUDA_R_32I,mr,nr,32*mr));
+    const auto col=CUBLASLT_ORDER_COL32, perm=CUBLASLT_ORDER_COL4_4R2_8C;
+    CUBLAS_CHECK(cublasLtMatrixLayoutSetAttribute(a,CUBLASLT_MATRIX_LAYOUT_ORDER,&col,sizeof col));
+    CUBLAS_CHECK(cublasLtMatrixLayoutSetAttribute(b,CUBLASLT_MATRIX_LAYOUT_ORDER,&perm,sizeof perm));
+    CUBLAS_CHECK(cublasLtMatrixLayoutSetAttribute(c,CUBLASLT_MATRIX_LAYOUT_ORDER,&col,sizeof col));
+    cublasLtMatmulPreference_t pref;
+    cublasLtMatmulHeuristicResult_t choice{};
+    int count=0;
+    CUBLAS_CHECK(cublasLtMatmulPreferenceCreate(&pref));
+    const auto rc=cublasLtMatmulAlgoGetHeuristic(lt,op,a,b,c,c,pref,1,&choice,&count);
+    CUBLAS_CHECK(cublasLtMatmulPreferenceDestroy(pref));
+    uint64_t flags=0;
+    size_t got=0;
+    if (!rc && count==1 && !choice.state && !choice.workspaceSize) {
+        CUBLAS_CHECK(cublasLtMatmulAlgoCapGetAttribute(&choice.algo,CUBLASLT_ALGO_CAP_NUMERICAL_IMPL_FLAGS,
+                                                       &flags,sizeof(flags),&got));
+    }
+    bool used=false;
+    if (flags&CUBLASLT_NUMERICAL_IMPL_FLAGS_IMMA) {
+        cudaStream_t stream=ctx.stream();
+        ggml_cuda_pool_alloc<float2> wg(ctx.pool(),m);
+        ggml_cuda_pool_alloc<float> xg(ctx.pool(),n);
+        ggml_cuda_pool_alloc<unsigned> wt(ctx.pool(),m*(k/4)), xt(ctx.pool(),n*(k/4));
+        ggml_cuda_pool_alloc<int> z(ctx.pool(),m*n);
+        const auto * weights=static_cast<const block_q4_K *>(w->data);
+        sm72_lt_weight_scale<<<m/4,dim3(32,4),0,stream>>>(weights,wg.get(),k/256);
+        sm72_lt_weights<Words,Alternate><<<dim3(m/(4*Words),k/256),128,0,stream>>>(
+            weights,wg.get(),wt.get(),k/256,m);
+        sm72_lt_inputs<Alternate><<<n,256,0,stream>>>(static_cast<const float4 *>(x->data),xt.get(),xg.get(),k,n,valid);
+        const int one=1,zero=0;
+        CUBLAS_CHECK(cublasLtMatmul(lt,op,&one,Alternate?xt.get():wt.get(),a,Alternate?wt.get():xt.get(),b,
+                                    &zero,z.get(),c,z.get(),c,&choice.algo,nullptr,0,stream));
+        if constexpr (Alternate) {
+            sm72_lt_output_nt<<<dim3(m/32,n/8),dim3(32,8),0,stream>>>(
+                z.get(),static_cast<float *>(y->data),wg.get(),xg.get(),m,n,valid);
+        } else {
+            sm72_lt_output<<<dim3(m/32,n/32),dim3(32,8),0,stream>>>(
+                z.get(),static_cast<float *>(y->data),wg.get(),xg.get(),m,valid);
+        }
+        CUDA_CHECK(cudaGetLastError());
+        used=true;
+    }
+    CUBLAS_CHECK(cublasLtMatrixLayoutDestroy(a));
+    CUBLAS_CHECK(cublasLtMatrixLayoutDestroy(b));
+    CUBLAS_CHECK(cublasLtMatrixLayoutDestroy(c));
+    CUBLAS_CHECK(cublasLtMatmulDescDestroy(op));
+    return used;
+}
+
+static bool sm72_try_lt(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * x,
+                         ggml_tensor * y,int cc) {
+    static const int policy=getenv("GGML_CUDA_SM72_LT8") ? atoi(getenv("GGML_CUDA_SM72_LT8")) : 0;
+    static const int mask=getenv("GGML_CUDA_SM72_LT8_USE") ? atoi(getenv("GGML_CUDA_SM72_LT8_USE")) : 7;
+    static const int cut=getenv("GGML_CUDA_SM72_LT8_MIN") ? atoi(getenv("GGML_CUDA_SM72_LT8_MIN")) : 128;
+    if (!policy || cc!=720 || w->type!=GGML_TYPE_Q4_K || x->type!=GGML_TYPE_F32 || y->type!=GGML_TYPE_F32 ||
+        !ggml_is_matrix(w) || !ggml_is_matrix(x) || !ggml_is_matrix(y) ||
+        !ggml_is_contiguous(w) || !ggml_is_contiguous(x) || !ggml_is_contiguous(y) ||
+        ((uintptr_t(w->data)|uintptr_t(x->data))&15) || w->ne[0]%256 || w->ne[1]%128 ||
+        w->ne[0]>65536 || w->ne[1]>65536 || w->ne[0]*w->ne[1]>(1<<29) ||
+        x->ne[1]<cut || x->ne[1]>2048 ||
+        ggml_get_src_scale(y,0) || ggml_get_src_scale(y,1)) return false;
+    if (!(mask & (w->ne[1]>=2*w->ne[0] ? 1 : w->ne[0]>=2*w->ne[1] ? 2 : 4))) return false;
+    switch(policy) {
+        case 1: return sm72_lt_run<false,1>(ctx,w,x,y);
+        case 2: return sm72_lt_run<false,2>(ctx,w,x,y);
+        case 3: return sm72_lt_run<true,1>(ctx,w,x,y);
+        case 4: return sm72_lt_run<true,2>(ctx,w,x,y);
+        default:return false;
+    }
+}
+#endif
+
 // returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue, cuBLASLt fp8 fold or cuBLAS alpha),
 // so the caller can skip the separate ggml_cuda_op_mul_mat_scale pass
 static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
@@ -739,6 +956,9 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     // from a per-type number of src1 columns up to 24, few-row MMQ is faster than MMVF (F8_E4M3), MMVQ and MMQ
 #if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     if (sm72_try_dense_imma(ctx,src0,src1,dst,cc)) return false;
+#if CUDART_VERSION >= 11080
+    if (sm72_try_lt(ctx,src0,src1,dst,cc)) return false;
+#endif
 #endif
     const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, nullptr, dst, cc);
 
