@@ -47,6 +47,7 @@ def inputs(sock, source):
 
 def run(sock, source):
     tokens = inputs(sock, source)
+    paths = []
     for budget in (1, 2, 3, 8, 14, 15, 16, 17, 18, 24, 32, 33, 64, 128):
         prompt = tokens[:248] + tokens[248+budget:]
         body = dict(prompt=prompt, n_predict=budget, temperature=0, seed=72, cache_prompt=False,
@@ -70,6 +71,8 @@ def run(sock, source):
         check(last["tokens_evaluated"] == 512 - budget and last["timings"].get("cache_n", 0) == 0, "prompt")
         check((last["timings"].get("draft_n", 0) > 0) == (budget >= 16), "draft block selection")
         print(budget, hashlib.sha256(json.dumps(out).encode()).hexdigest(), flush=True)
+        paths.append([budget, len(prompt), len(out), *prompt, *out])
+    return paths
 
 
 def main():
@@ -77,6 +80,7 @@ def main():
     parser.add_argument("--server", type=Path, default=Path("build/bin/llama-server"))
     for arg in ("model", "draft", "source"):
         parser.add_argument("--" + arg, type=Path, required=True)
+    parser.add_argument("--trace", type=Path, help="write prompt and output IDs for the replay_tokens checker")
     args = parser.parse_args()
     args.batch, args.draft_tokens, args.chat, args.effort = 512, 15, False, "low"
     with tempfile.TemporaryDirectory() as tmp:
@@ -100,7 +104,7 @@ def main():
                     time.sleep(.1)
                 else:
                     raise TimeoutError("server startup")
-                run(sock, args.source.read_text())
+                paths = run(sock, args.source.read_text())
             finally:
                 if proc.poll() is None:
                     proc.terminate()
@@ -113,6 +117,10 @@ def main():
         text = log.read_text(errors="replace")
         check("draft: llama_process returned" not in text and "failed to find a memory slot" not in text,
               "draft exceeded available capacity")
+    if args.trace:
+        with args.trace.open("x") as f:
+            for row in paths:
+                print(*row, file=f)
 
 
 if __name__ == "__main__":
