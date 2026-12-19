@@ -28,6 +28,164 @@
 #include <initializer_list>
 #include <unordered_map>
 
+#if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// The row list and its per-query visibility mask consume the same four
+// sources. Build the union once in bit planes, then emit both original
+// tensors in increasing pool order. One CTA per group, no global scratch.
+template<int G>
+static __global__ void sm72_pick_rows(const int * __restrict__ picks, const float * __restrict__ score,
+        const int4 * __restrict__ cells, const int * __restrict__ tail, int4 * __restrict__ list,
+        uint64_t * __restrict__ mask, int n, int pool, int kv) {
+    constexpr int T=512, cap=G*576;
+    const int q=blockIdx.x*G, t=threadIdx.x;
+    __shared__ unsigned plane[G][T];
+    __shared__ int by_warp[16], sorted[G*T];
+    __shared__ int broken;
+    if (t==0) broken=0;
+#pragma unroll
+    for(int j=0;j<G;++j) plane[j][t]=0;
+    __syncthreads();
+    // A one-query list ranks all picks, including masked entries. The
+    // grouped list includes only live picks. A repeated or out-of-range
+    // ID in an ungrouped input takes the stable signed rank path below.
+    int saved=0;
+#pragma unroll
+    for(int j=0;j<G;++j) if(q+j<n) {
+        const int p=picks[(q+j)*T+t];
+        if constexpr (G==1) saved=p;
+        if(unsigned(p)<unsigned(pool)) {
+            if(G==1 || score[(q+j)*pool+p]>-INFINITY) {
+                unsigned b=1u<<(p&31);
+                unsigned prev=atomicOr(&plane[j][p>>5],b);
+                if constexpr(G==1) if(prev&b) atomicExch(&broken,1);
+            }
+        } else if constexpr(G==1) atomicExch(&broken,1);
+    }
+    __syncthreads();
+    int count=0;
+    if(G==1 && broken) {
+        int rank=0;
+        for(int i=0;i<T;++i) {
+            const int r=picks[q*T+i];
+            rank+=r<saved || (r==saved && i<t);
+        }
+        bool live=unsigned(saved)<unsigned(pool) && score[q*pool+saved]>-INFINITY;
+        sorted[rank]=live ? (saved|65536) : 0;
+        count=T;
+    } else {
+        unsigned all=0, local[G];
+#pragma unroll
+        for(int j=0;j<G;++j) { local[j]=plane[j][t]; all|=local[j]; }
+        int length=__popc(all), prefix=length;
+        const int lane=t&31, warp=t>>5;
+#pragma unroll
+        for(int d=1;d<32;d*=2) {
+            int a=__shfl_up_sync(0xffffffffu,prefix,d);
+            if(lane>=d) prefix+=a;
+        }
+        if(lane==31) by_warp[warp]=prefix;
+        __syncthreads();
+        int offset=prefix-length;
+#pragma unroll
+        for(int w=0;w<16;++w) {
+            if(w<warp) offset+=by_warp[w];
+            count+=by_warp[w];
+        }
+        while(all) {
+            int bit=__ffs(all)-1, p=32*t+bit, active=0;
+#pragma unroll
+            for(int j=0;j<G;++j) active|=((local[j]>>bit)&1u)<<j;
+            if constexpr(G==1) if(!(score[q*pool+p]>-INFINITY)) active=0;
+            sorted[offset++]=p|(active<<16);
+            all&=all-1;
+        }
+    }
+    __syncthreads();
+    // Four members of a pool fit in one vector store. Tail entries are
+    // private to a query, including the partially filled last group.
+    for(int z=t;z<cap;z+=T) {
+        int4 c=make_int4(-1,-1,-1,-1);
+        int a[4]={};
+        if(z<count) {
+            const int e=sorted[z], active=e>>16;
+            if(active) c=cells[e&65535];
+#pragma unroll
+            for(int k=0;k<4;++k) a[k]=active;
+        } else if(4*(z-count)<3*G) {
+            int tmp[4];
+#pragma unroll
+            for(int k=0;k<4;++k) {
+                int i=4*(z-count)+k, j=i/3;
+                tmp[k]=(j<G && q+j<n)?tail[q*3+i]:-1;
+                a[k]=1<<j;
+            }
+            c=make_int4(tmp[0],tmp[1],tmp[2],tmp[3]);
+        }
+        int id[4]={c.x,c.y,c.z,c.w};
+#pragma unroll
+        for(int k=0;k<4;++k) if(unsigned(id[k])>=unsigned(kv)) { id[k]=-1; a[k]=0; }
+        list[blockIdx.x*cap+z]=make_int4(id[0],id[1],id[2],id[3]);
+#pragma unroll
+        for(int j=0;j<G;++j) {
+            uint64_t m=0;
+#pragma unroll
+            for(int k=0;k<4;++k) m|=uint64_t((a[k]&(1<<j))?0:0xfc00)<<(16*k);
+            mask[(q+j)*cap+z]=m;
+        }
+    }
+}
+
+static int sm72_try_picks(ggml_backend_cuda_context *ctx, ggml_cgraph *gr,int i) {
+    auto *first=gr->nodes[i];
+    const char *name=ggml_internal_op_id(first);
+    if(!name || strcmp(name,"ggml_internal_top_k_rows") || ggml_cuda_info().devices[ctx->device].cc!=720) return 0;
+    int k=i+1;
+    while(k<gr->n_nodes && (gr->nodes[k]->op==GGML_OP_RESHAPE || gr->nodes[k]->op==GGML_OP_VIEW)) ++k;
+    if(k>=gr->n_nodes) return 0;
+    auto *second=gr->nodes[k];
+    const char *other=ggml_internal_op_id(second);
+    if(!other || strcmp(name,other)) return 0;
+    auto *rows=first->type==GGML_TYPE_I32?first:second;
+    auto *mask=rows==first?second:first;
+    if(rows->type!=GGML_TYPE_I32 || mask->type!=GGML_TYPE_F16 || rows->view_src || mask->view_src) return 0;
+    const int ids[2]={i,k};
+    const ggml_op ops[2]={GGML_OP_CUSTOM,GGML_OP_CUSTOM};
+    if(!ggml_can_fuse_subgraph_ext(gr,ids,2,ops,ids,2)) return 0;
+    const int G=ggml_get_op_params_i32(rows,GGML_INTERNAL_OP_PARAMS+1);
+    int kv=ggml_get_op_params_i32(rows,GGML_INTERNAL_OP_PARAMS);
+    if((G!=1 && G!=4) || kv<=0 || kv>32768 ||
+        G!=ggml_get_op_params_i32(mask,GGML_INTERNAL_OP_PARAMS+1) ||
+        kv!=ggml_get_op_params_i32(mask,GGML_INTERNAL_OP_PARAMS)) return 0;
+    // Both outputs stay live. Both nodes already require all four inputs,
+    // so their lifetimes extend to the end of the fused pair.
+    if(ggml_cuda_tensors_overlap(rows,mask)) return 0;
+    for(int s=0;s<4;++s) {
+        auto *p=rows->src[s];
+        if(!p || p!=mask->src[s] || !ggml_is_contiguous(p) || !ggml_is_matrix(p) ||
+            ggml_cuda_tensors_overlap(p,rows) || ggml_cuda_tensors_overlap(p,mask)) return 0;
+    }
+    auto *top=rows->src[0], *score=rows->src[1], *cells=rows->src[2], *tail=rows->src[3];
+    if(top->type!=GGML_TYPE_I32 || score->type!=GGML_TYPE_F32 || cells->type!=GGML_TYPE_I32 ||
+        tail->type!=GGML_TYPE_I32 || top->ne[0]!=512 || top->ne[1]<1 || top->ne[1]>4096 ||
+        score->ne[0]<512 || score->ne[0]>16384 || score->ne[1]!=top->ne[1] ||
+        cells->ne[0]!=4 || cells->ne[1]!=score->ne[0] ||
+        tail->ne[0]!=3 || tail->ne[1]!=top->ne[1]) return 0;
+    int n=top->ne[1], ng=(n+G-1)/G;
+    if(!ggml_is_contiguous(rows) || !ggml_is_contiguous(mask) || !ggml_is_matrix(rows) || !ggml_is_matrix(mask) ||
+        rows->ne[0]!=2304*G || mask->ne[0]!=2304*G || rows->ne[1]!=ng || mask->ne[1]!=ng*G ||
+        ((uintptr_t(cells->data)|uintptr_t(rows->data))&15) || (uintptr_t(mask->data)&7)) return 0;
+    auto launch=[&](auto group) {
+        sm72_pick_rows<decltype(group)::value><<<ng,512,0,ctx->stream()>>>(
+            (const int*)top->data,(const float*)score->data,(const int4*)cells->data,(const int*)tail->data,
+            (int4*)rows->data,(uint64_t*)mask->data,n,score->ne[0],kv);
+    };
+    if(G==4) launch(std::integral_constant<int,4>{});
+    else launch(std::integral_constant<int,1>{});
+    CUDA_CHECK(cudaGetLastError());
+    return k-i;
+}
+#endif
+
 // the weight scale forms that the fused gate/up/GLU kernels apply: per-tensor or per-expert, NVFP4 (mmvq/mmq) or F8 (mmvf)
 static bool ggml_cuda_mm_weight_scale_fusable(const ggml_tensor * mm) {
     const ggml_tensor * s = ggml_get_src_scale(mm, 0);
@@ -2201,6 +2359,11 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return n;
     }
 
+#if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (cgraph->nodes[i]->op==GGML_OP_CUSTOM) {
+        if (int n=sm72_try_picks(cuda_ctx,cgraph,i)) return n;
+    }
+#endif
     ggml_tensor * node = cgraph->nodes[i];
 
     if (node->op == GGML_OP_GET_ROWS) {
