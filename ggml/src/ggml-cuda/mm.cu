@@ -943,11 +943,12 @@ static __device__ __forceinline__ unsigned sm72_lt_pack4(unsigned u,uint2 dm) {
 }
 #endif
 
-template<int Words,bool Alternate>
+template<int Words,bool Alternate, bool Columns = false>
 static __global__ void sm72_lt_weights(const block_q4_K * __restrict__ src, const float2 * __restrict__ gain,
-                                       unsigned * __restrict__ out, int blocks,int m) {
+                                       unsigned * __restrict__ out, int blocks,int m, unsigned * __restrict__ columns = nullptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 720
-    constexpr int lanes=32/Words, rows=128/lanes;
+    constexpr int lanes=32/Words, rows=Columns ? 32 : 128/lanes;
+    static_assert(!Columns || (!Alternate && Words == 2), "Column transpose expects two words per lane");
     const int tid=threadIdx.x;
     const int r=blockIdx.x*rows+tid/lanes;
     const int j=blockIdx.y;
@@ -981,6 +982,30 @@ static __global__ void sm72_lt_weights(const block_q4_K * __restrict__ src, cons
     } else {
         *reinterpret_cast<packet *>(out+pos)=lo;
         *reinterpret_cast<packet *>(out+pos+8*m)=hi;
+    }
+    if constexpr (Columns) {
+        // Swap the row and column indices while the codes are in registers.
+        // The padding makes the 4x4 reordering read distinct shared banks.
+        constexpr int stride = 65;
+        __shared__ unsigned tile[32*stride];
+        const int offset = (r%32)*stride + group*8 + word%8;
+#pragma unroll
+        for (int i = 0; i < Words; ++i) {
+            tile[offset+i] = lo.q[i];
+            tile[offset+i+8] = hi.q[i];
+        }
+        __syncthreads();
+        const int local = tid/8;
+        const int first = (tid%8)*4*stride + local;
+        const unsigned p = tile[first], q = tile[first+stride];
+        const unsigned s = tile[first+2*stride], t = tile[first+3*stride];
+        const unsigned ab = __byte_perm(p,q,0x5140), cd = __byte_perm(s,t,0x5140);
+        const unsigned ef = __byte_perm(p,q,0x7362), gh = __byte_perm(s,t,0x7362);
+        const int dst = (j*64+local)*m + blockIdx.x*8 + tid%8;
+        columns[dst]           = __byte_perm(ab,cd,0x5410);
+        columns[dst + m/4]     = __byte_perm(ab,cd,0x7632);
+        columns[dst + 2*(m/4)] = __byte_perm(ef,gh,0x5410);
+        columns[dst + 3*(m/4)] = __byte_perm(ef,gh,0x7632);
     }
 #endif
 }
@@ -1105,6 +1130,152 @@ static __global__ void __launch_bounds__(Threads) sm72_lt_quad(
         }
     }
 #endif
+}
+
+// Use one scale for the ordinary channels and carry unusually large
+// activations separately. Codes of carried values are zero. The same
+// quantized weight bytes are consumed by the main product and correction.
+struct sm72_tail_entry {
+    int index;
+    float value;
+};
+
+static constexpr int sm72_tail_limit = 64;
+
+template<int Threads, int Iters>
+static __global__ void __launch_bounds__(Threads) sm72_residual_pack(
+        const float4 * __restrict__ src, unsigned * __restrict__ out, float * __restrict__ scale,
+        sm72_tail_entry * __restrict__ tail, int * __restrict__ counts,
+        int k, int n, int valid, float cutoff) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 720
+    constexpr int warps = Threads/32;
+    const int t = threadIdx.x, r = blockIdx.x, warp = t/32, lane = t%32;
+    __shared__ float peaks[warps], sums[warps];
+    __shared__ int partial[warps];
+    float4 values[Iters];
+    float top = 0.0f, ss = 0.0f;
+#pragma unroll
+    for (int i = 0; i < Iters; ++i) {
+        const int j = t + i*Threads;
+        const float4 x = r < valid && j < k/4 ? src[r*(k/4)+j] : make_float4(0,0,0,0);
+        values[i] = x;
+        top = fmaxf(top, sm72_dense_amax(x));
+        ss += x.x*x.x + x.y*x.y + x.z*x.z + x.w*x.w;
+    }
+    top = block_reduce<block_reduce_method::MAX, Threads>(top, peaks);
+    ss = block_reduce<block_reduce_method::SUM, Threads>(ss, sums);
+    __shared__ float row_cap;
+    if (!t) row_cap = fminf(top, cutoff*sqrtf(ss/k));
+    __syncthreads();
+    float cap = row_cap;
+    int local = 0;
+#pragma unroll
+    for (int i = 0; i < Iters; ++i) {
+        const float4 x = values[i];
+        local += (fabsf(x.x) > cap) + (fabsf(x.y) > cap) + (fabsf(x.z) > cap) + (fabsf(x.w) > cap);
+    }
+    // Inclusive scan within each warp, then across warp counts. Every
+    // activation has a deterministic index, even when magnitudes tie.
+    int prefix = local;
+#pragma unroll
+    for (int step = 1; step < 32; step *= 2) {
+        const int prev = __shfl_up_sync(0xffffffffu, prefix, step);
+        if (lane >= step) prefix += prev;
+    }
+    if (lane == 31) partial[warp] = prefix;
+    __syncthreads();
+    int sum = lane < warps ? partial[lane] : 0;
+#pragma unroll
+    for (int step = 1; step < warps; step *= 2) {
+        const int prev = __shfl_up_sync(0xffffffffu, sum, step);
+        if (lane >= step) sum += prev;
+    }
+    const int total = __shfl_sync(0xffffffffu, sum, warps-1);
+    int begin = __shfl_sync(0xffffffffu, sum, warp) - partial[warp] + prefix - local;
+    // Fall back for this row before writing any corrections. In particular
+    // the bound must never silently clip or discard an activation.
+    const bool use = total > 0 && total <= sm72_tail_limit && cap > 0.0f;
+    cap = use ? cap : top;
+    const float inv = cap ? __fdiv_rn(127.0f, cap) : 0.0f;
+    if (!t) {
+        counts[r] = use ? total : 0;
+        scale[r] = cap*(1.0f/127.0f);
+    }
+#pragma unroll
+    for (int i = 0; i < Iters; ++i) {
+        const int j = t + i*Threads;
+        if (j < k/4) {
+            float4 x = values[i];
+            if (use && local) {
+                float v[4] = {x.x,x.y,x.z,x.w};
+#pragma unroll
+                for (int a = 0; a < 4; ++a) {
+                    if (fabsf(v[a]) > cap) {
+                        tail[r*sm72_tail_limit + begin++] = {4*j+a, v[a]};
+                        v[a] = 0.0f;
+                    }
+                }
+                x = make_float4(v[0],v[1],v[2],v[3]);
+            }
+            const int offset = (j/8*n + (r&~7))*8 + ((r%2)*8+j%8)*4 + r%8/2;
+            out[offset] = sm72_dense_codes(x, inv);
+        }
+    }
+#endif
+}
+
+// Convert the existing COL32 view to adjacent rows for indexed columns.
+// One warp of the epilogue reads 128 consecutive bytes per outlier.
+static __global__ void sm72_residual_columns(const unsigned * __restrict__ src,
+                                            unsigned * __restrict__ dst, int m) {
+    __shared__ unsigned tile[32][9];
+    const int t = threadIdx.x, row = blockIdx.x*32, group = blockIdx.y;
+    tile[t/8][t%8] = src[(group*m + row)*8 + t];
+    __syncthreads();
+    const int c = t/8, i = (t%8)*4;
+    const int shift = 8*(c%4);
+    unsigned packed = 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        packed |= ((tile[i+j][c/4] >> shift) & 255u) << (8*j);
+    }
+    dst[(group*32+c)*(m/4) + row/4 + t%8] = packed;
+}
+
+static __global__ void sm72_residual_output(
+        const int * __restrict__ src, float4 * __restrict__ dst,
+        const float2 * __restrict__ sg, const float * __restrict__ xg,
+        const char4 * __restrict__ weights, const sm72_tail_entry * __restrict__ tail,
+        const int * __restrict__ counts, int m, int valid) {
+    const int t = threadIdx.x, row = blockIdx.x*128, token = blockIdx.y*8;
+    __shared__ int tile[128][9];
+    const int offset = ((token/32)*m + row + t/2)*32 + token%32 + (t%2)*4;
+    const int4 x = *reinterpret_cast<const int4 *>(src + offset);
+    const int s = (t%2)*4;
+    tile[t/2][s]   = x.x;
+    tile[t/2][s+1] = x.y;
+    tile[t/2][s+2] = x.z;
+    tile[t/2][s+3] = x.w;
+    __syncthreads();
+    const int u = t/32, r = token + u, col = (t%32)*4;
+    if (r >= valid) return;
+    const int ne = counts[r];
+    const float a = xg[r];
+    float v[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) v[j] = float(tile[col+j][u])*a;
+#pragma unroll 4
+    for (int i = 0; i < ne; ++i) {
+        const sm72_tail_entry e = tail[r*sm72_tail_limit + i];
+        const char4 q = weights[e.index*(m/4) + (row+col)/4];
+        v[0] = fmaf(float(q.x), e.value, v[0]);
+        v[1] = fmaf(float(q.y), e.value, v[1]);
+        v[2] = fmaf(float(q.z), e.value, v[2]);
+        v[3] = fmaf(float(q.w), e.value, v[3]);
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j) v[j] *= sg[row+col+j].x;
+    dst[r*(m/4)+(row+col)/4] = make_float4(v[0],v[1],v[2],v[3]);
 }
 
 static __global__ void sm72_lt_output(const int * __restrict__ src, float * __restrict__ out,
@@ -1302,7 +1473,8 @@ bool sm72_lt_norm(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const 
 }
 
 template<int Words, bool Alternate>
-static void sm72_lt_materialize(const ggml_tensor * w, cudaStream_t stream, float2 *& gain, unsigned *& data) {
+static void sm72_lt_materialize(const ggml_tensor * w, cudaStream_t stream, float2 *& gain, unsigned *& data,
+                                 unsigned * columns = nullptr) {
     const auto * weights = static_cast<const block_q4_K *>(w->data);
     const int k = w->ne[0], m = w->ne[1];
     float2 * saved_gain = nullptr;
@@ -1313,9 +1485,19 @@ static void sm72_lt_materialize(const ggml_tensor * w, cudaStream_t stream, floa
     if (!ready) {
         sm72_lt_weight_scale<<<m/4,dim3(32,4),0,stream>>>(weights,gain,k/256);
     }
+    if constexpr (!Alternate && Words == 2) {
+        if (columns && (!ready || !saved_data)) {
+            sm72_lt_weights<Words,false,true><<<dim3(m/32,k/256),512,0,stream>>>(
+                weights,gain,data,k/256,m,columns);
+            return;
+        }
+    }
     if (!ready || !saved_data) {
         sm72_lt_weights<Words,Alternate><<<dim3(m/(4*Words),k/256),128,0,stream>>>(
             weights,gain,data,k/256,m);
+    }
+    if (columns) {
+        sm72_residual_columns<<<dim3(m/32,k/32),256,0,stream>>>(data,columns,m);
     }
 }
 
@@ -1369,7 +1551,12 @@ static bool sm72_lt_run(ggml_backend_cuda_context & ctx,const ggml_tensor * w,co
         ggml_cuda_pool_alloc<float2> wg(ctx.pool(),m);
         // The scratch is valid only in this graph evaluation, and only
         // when the producer wrote the requested number of packed rows.
-        const auto * packed = Alternate ? nullptr : static_cast<const unsigned *>(
+        static const int mask = getenv("GGML_CUDA_SM72_LT8_OUTLIERS") ? atoi(getenv("GGML_CUDA_SM72_LT8_OUTLIERS")) : 0;
+        static const int sigma = getenv("GGML_CUDA_SM72_LT8_SIGMA") ? atoi(getenv("GGML_CUDA_SM72_LT8_SIGMA")) : 0;
+        const int bucket = k > 8192 ? 1 : k <= 4096 ? 2 : 4;
+        const bool carry = (mask & bucket) && !Alternate && !gate && !(uintptr_t(y->data) & 15) &&
+                           k >= 2048 && k <= 20480;
+        const auto * packed = Alternate || carry ? nullptr : static_cast<const unsigned *>(
                 ggml_cuda_convert_lookup(ctx, x, GGML_TYPE_I8));
         ggml_cuda_pool_alloc<float> xg(ctx.pool());
         const float * gains = packed ? reinterpret_cast<const float *>(packed + n*(k/4)) : xg.alloc(n);
@@ -1378,8 +1565,24 @@ static bool sm72_lt_run(ggml_backend_cuda_context & ctx,const ggml_tensor * w,co
         ggml_cuda_pool_alloc<int> z(ctx.pool(),m*n);
         float2 * up_gain = wg.get();
         unsigned * up_data = wt.get();
-        sm72_lt_materialize<Words,Alternate>(w, stream, up_gain, up_data);
-        if (!packed) {
+        ggml_cuda_pool_alloc<unsigned> extra(ctx.pool());
+        ggml_cuda_pool_alloc<sm72_tail_entry> residual(ctx.pool());
+        ggml_cuda_pool_alloc<int> counts(ctx.pool());
+        unsigned * columns = carry ? extra.alloc(m*(k/4)) : nullptr;
+        sm72_lt_materialize<Words,Alternate>(w, stream, up_gain, up_data, columns);
+        if (carry) {
+            const float cutoff = sigma > 0 ? float(sigma) : k > 8192 ? 10.0f : 6.0f;
+            const auto * activations = static_cast<const float4 *>(x->data);
+            residual.alloc(n*sm72_tail_limit);
+            counts.alloc(n);
+            if (k <= 8192) {
+                sm72_residual_pack<512,4><<<n,512,0,stream>>>(
+                    activations, xt.get(), xg.get(), residual.get(), counts.get(), k, n, valid, cutoff);
+            } else {
+                sm72_residual_pack<1024,5><<<n,1024,0,stream>>>(
+                    activations, xt.get(), xg.get(), residual.get(), counts.get(), k, n, valid, cutoff);
+            }
+        } else if (!packed) {
             const auto * activations=static_cast<const float4 *>(x->data);
             if (Alternate || k<2048 || k>20480) {
                 sm72_lt_inputs<Alternate><<<n,256,0,stream>>>(activations,xt.get(),xg.get(),k,n,valid);
@@ -1403,6 +1606,10 @@ static bool sm72_lt_run(ggml_backend_cuda_context & ctx,const ggml_tensor * w,co
                                         gz.get(),c,gz.get(),c,&choice.algo,nullptr,0,stream));
             sm72_lt_swiglu<<<dim3(m/32,n/32),dim3(32,8),0,stream>>>(
                 z.get(),gz.get(),static_cast<float *>(y->data),up_gain,gate_gain,gains,m,valid);
+        } else if (carry) {
+            sm72_residual_output<<<dim3(m/128,n/8),256,0,stream>>>(
+                z.get(),static_cast<float4 *>(y->data),up_gain,gains,
+                reinterpret_cast<const char4 *>(extra.get()),residual.get(),counts.get(),m,valid);
         } else if constexpr (Alternate) {
             sm72_lt_output_nt<<<dim3(m/32,n/8),dim3(32,8),0,stream>>>(
                 z.get(),static_cast<float *>(y->data),up_gain,gains,m,n,valid);
