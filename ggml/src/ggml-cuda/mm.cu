@@ -603,7 +603,7 @@ static __device__ __forceinline__ uint4 sm72_dense_words(const unsigned * a, con
 #endif
 
 template<int Group>
-static __global__ void __launch_bounds__(128,3) sm72_dense_imma(
+static __global__ void __launch_bounds__(128,5) sm72_dense_imma(
         const block_q4_K * __restrict__ w, const sm72_dense_inputs * __restrict__ x,
         float * __restrict__ y, int blocks, int m, int n) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 720
