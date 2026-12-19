@@ -1242,6 +1242,46 @@ static __global__ void __launch_bounds__(128, 2) flash_attn_ext_f16_window(
 #endif
 }
 
+// Use the Volta MMA path on SM72 for ungrouped vision attention.
+template<int Columns>
+static void sm72_mha96_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    constexpr auto cfg = ggml_cuda_fattn_mma_get_config_volta(96, 96, Columns);
+    static_assert(cfg.nthreads == 128 && cfg.nbatch_fa == 64 && cfg.nbatch_K2 == 48 &&
+                  cfg.nbatch_V2 == 48 && cfg.nbatch_combine == 48 && cfg.Q_in_reg);
+    constexpr size_t scratch = 4*32*(48 + 4)*sizeof(half2);
+    static_assert(scratch >= (64*52 + Columns*36)*sizeof(half2));
+    static_assert(scratch >= Columns*52*sizeof(half2));
+    fattn_kernel_t kernel = flash_attn_ext_f16<96,96,Columns,1,false,false,false,false,GGML_TYPE_F16,GGML_TYPE_F16>;
+    launch_fattn<96,Columns,1,half2,half2>(ctx, dst, kernel, 4, scratch, 64, true, true, true, false, 32, false);
+}
+
+static bool sm72_mha96(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+#if defined(__CUDA_ARCH_LIST__)
+    static const int width = std::getenv("GGML_CUDA_SM72_MHA96") ? std::atoi(std::getenv("GGML_CUDA_SM72_MHA96")) : 0;
+    if ((width != 32 && width != 64) || ggml_cuda_info().devices[ctx.device].cc != 720 ||
+            ggml_cuda_highest_compiled_arch(720) != 720) return false;
+    const auto * q = dst->src[0], * k = dst->src[1], * v = dst->src[2], * mask = dst->src[3];
+    if (q->ne[0] != 96 || !ggml_are_same_shape(q,k) || !ggml_are_same_shape(q,v) ||
+            q->ne[1] < 64 || q->ne[1] > 16384 || q->ne[2] > 64 || q->ne[3] > 16 ||
+            q->type != GGML_TYPE_F32 || k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16 ||
+            dst->src[4] || dst->src[5] || ggml_flash_attn_ext_has_bias(dst) ||
+            ggml_get_op_params_f32(dst,1) != 0.0f || ggml_get_op_params_f32(dst,2) != 0.0f) return false;
+    if (mask && (mask->type != GGML_TYPE_F16 || mask->ne[0] != k->ne[1] ||
+            mask->ne[1] < q->ne[1] || mask->ne[2] != 1 || mask->ne[3] != 1)) return false;
+    for (auto * t : {q,k,v,mask}) {
+        if (!t) continue;
+        if (uintptr_t(t->data)%16) return false;
+        for (int i = 1; i < 4; ++i) if (t->nb[i]%16) return false;
+    }
+    if (width == 32) sm72_mha96_launch<32>(ctx, dst);
+    else             sm72_mha96_launch<64>(ctx, dst);
+    return true;
+#else
+    GGML_UNUSED_VARS(ctx,dst);
+    return false;
+#endif
+}
+
 template<int Queries,int Heads>
 static void sm72_gqa_launch(ggml_backend_cuda_context & ctx,ggml_tensor * dst) {
     constexpr auto cfg=ggml_cuda_fattn_mma_get_config_volta(128,128,Queries*Heads);
@@ -1368,6 +1408,7 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             // single/dual-query indexed fallback consumes this request.
             if (sm72_attention_mma(ctx,dst)) break;
 #if defined(__CUDACC__) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HIP)
+            if (sm72_mha96(ctx,dst)) break;
             if (sm72_gqa128(ctx,dst)) break;
 #endif
 #if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
