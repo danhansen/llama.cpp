@@ -1051,6 +1051,61 @@ static __global__ void __launch_bounds__(32*Warps,Residency) sm72_tile_q4(
 #endif
 }
 
+// A partial prompt or follow-up can have 17..128 tokens. Consume the
+// same resident codes as verification while preserving the wide path's
+// integer sum over 256 activations and one floating-point correction.
+template<int Tiles, int Residency>
+static __global__ void __launch_bounds__(128, Residency) sm72_resident_batch(
+        const uint4 * __restrict__ table, const sm72_dense_inputs * __restrict__ x,
+        float * __restrict__ y, int blocks, int m, int n) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 720
+    const int lane = threadIdx.x, g = lane/4, p = lane%4;
+    const int tile = blockIdx.x*4 + threadIdx.y, row = tile*16, base = blockIdx.y*Tiles;
+    x += base*blocks;
+    float result[Tiles][8] = {};
+#pragma unroll 1
+    for (int j = 0; j < blocks; ++j) {
+        const uint4 * codes = table + (tile*blocks+j)*sm72_t_size<15>::words;
+        sm72_dense_acc acc[Tiles];
+#pragma unroll
+        for (int t = 0; t < Tiles; ++t) {
+            nvcuda::wmma::fill_fragment(acc[t], 0);
+        }
+#pragma unroll
+        for (int pair = 0; pair < 4; ++pair) {
+            const uint4 raw = codes[32*pair + lane];
+#pragma unroll
+            for (int t = 0; t < Tiles; ++t) {
+                const auto & inp = x[t*blocks+j];
+                sm72_dense_32<0>(acc[t], raw, inp.x[2*pair  ][lane]);
+                sm72_dense_32<4>(acc[t], raw, inp.x[2*pair+1][lane]);
+            }
+        }
+        const float4 dm = reinterpret_cast<const float4 *>(codes+128)[g];
+#pragma unroll
+        for (int t = 0; t < Tiles; ++t) {
+            const float4 total = x[t*blocks+j].sum_block[p];
+            const float4 dx = x[t*blocks+j].scale[0][p];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int token = 2*(i/4)+i%2;
+                const float d = (i&2) ? dm.z : dm.x, off = (i&2) ? dm.w : dm.y;
+                const float partial = float(acc[t].x[i])*sm72_dense_lane(dx, token);
+                result[t][i] += d*partial - off*sm72_dense_lane(total, token);
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < Tiles; ++t) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int col = (base+t)*16 + 2*p + 8*(i/4)+i%2;
+            if (col < n) y[col*m+row+g+8*((i/2)%2)] = result[t][i];
+        }
+    }
+#endif
+}
+
 void sm72_verify_prepare(const ggml_tensor * w, uint4 * dst, int * status, bool packed, cudaStream_t stream) {
     const int blocks=int(w->ne[0]/256), m=int(w->ne[1]);
     const auto * src=static_cast<const block_q4_K *>(w->data);
@@ -1118,7 +1173,8 @@ bool sm72_resident_supported(const ggml_tensor * y, int cc) {
                !ggml_cuda_should_use_mmq_few(w,x,nullptr,y,cc) && ggml_cuda_should_use_mmvq(w->type,cc,1);
     }
     if (sm72_dense_supported(w, x, y, cc)) {
-        return x->ne[1] >= 4 && x->ne[1] <= 16 && x->ne[1] < cut;
+        static const int wide = getenv("GGML_CUDA_SM72_DA8_WIDE") ? atoi(getenv("GGML_CUDA_SM72_DA8_WIDE")) : 0;
+        return x->ne[1] >= 4 && x->ne[1] < cut && (x->ne[1] <= 16 || (wide==256 && x->ne[1] <= 128));
     }
     // Only the two-word COL32 path consumes the reversible layout directly.
     return policy == 2 && x->ne[1] >= 129 && sm72_lt_supports(w, x, y, cc, policy);
@@ -1146,6 +1202,13 @@ static bool sm72_try_dense_imma(ggml_backend_cuda_context & ctx, const ggml_tens
             sm72_dense_pack<G><<<dim3(nb,groups*T*4),dim3(32,4),0,stream>>>(
                 static_cast<const float4 *>(x->data),tmp.get(),nb,n);
 #if CUDART_VERSION >= 11080
+            if constexpr (G==256) {
+                if (n>16 && sm72_resident_packed(w)) {
+                    sm72_resident_batch<T,R><<<dim3(m/64,groups),dim3(32,4),0,stream>>>(
+                        static_cast<const uint4 *>(w->data),tmp.get(),static_cast<float *>(y->data),nb,m,n);
+                    return;
+                }
+            }
             if constexpr (G==32 && T==1) {
                 if (sm72_verify_mat(w,tmp.get(),static_cast<float *>(y->data),nb,m,n,stream)) return;
             }
