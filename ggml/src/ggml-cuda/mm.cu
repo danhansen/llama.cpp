@@ -473,6 +473,17 @@ struct sm72_dense_inputs {
     float4 sum_block[4];
 };
 
+// Do not dispatch an empty specialization from a binary that contains
+// only an older Volta cubin or PTX.
+static bool sm72_imma_compiled(int cc) {
+#if defined(__CUDA_ARCH_LIST__)
+    return cc == 720 && ggml_cuda_highest_compiled_arch(cc) == 720;
+#else
+    GGML_UNUSED(cc);
+    return false;
+#endif
+}
+
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 720
 static __device__ __forceinline__ unsigned sm72_dense_codes(float4 v, float inv) {
     const int x = __float2int_rn(v.x*inv), y = __float2int_rn(v.y*inv);
@@ -679,7 +690,7 @@ static bool sm72_try_dense_imma(ggml_backend_cuda_context & ctx, const ggml_tens
     static const int group = getenv("GGML_CUDA_SM72_DA8") ? atoi(getenv("GGML_CUDA_SM72_DA8")) : 0;
     static const int lo = getenv("GGML_CUDA_SM72_DA8_MIN") ? atoi(getenv("GGML_CUDA_SM72_DA8_MIN")) : 4;
     static const int hi = getenv("GGML_CUDA_SM72_DA8_MAX") ? atoi(getenv("GGML_CUDA_SM72_DA8_MAX")) : 16;
-    if ((group!=32 && group!=256) || cc!=720 || w->type!=GGML_TYPE_Q4_K ||
+    if ((group!=32 && group!=256) || !sm72_imma_compiled(cc) || w->type!=GGML_TYPE_Q4_K ||
         x->type!=GGML_TYPE_F32 || y->type!=GGML_TYPE_F32 ||
         !ggml_is_matrix(w) || !ggml_is_matrix(x) || !ggml_is_matrix(y) ||
         !ggml_is_contiguous(w) || !ggml_is_contiguous(x) || !ggml_is_contiguous(y) ||
@@ -903,7 +914,7 @@ static bool sm72_try_lt(ggml_backend_cuda_context & ctx, const ggml_tensor * w, 
     static const int policy=getenv("GGML_CUDA_SM72_LT8") ? atoi(getenv("GGML_CUDA_SM72_LT8")) : 0;
     static const int mask=getenv("GGML_CUDA_SM72_LT8_USE") ? atoi(getenv("GGML_CUDA_SM72_LT8_USE")) : 7;
     static const int cut=getenv("GGML_CUDA_SM72_LT8_MIN") ? atoi(getenv("GGML_CUDA_SM72_LT8_MIN")) : 128;
-    if (!policy || cc!=720 || w->type!=GGML_TYPE_Q4_K || x->type!=GGML_TYPE_F32 || y->type!=GGML_TYPE_F32 ||
+    if (!policy || !sm72_imma_compiled(cc) || w->type!=GGML_TYPE_Q4_K || x->type!=GGML_TYPE_F32 || y->type!=GGML_TYPE_F32 ||
         !ggml_is_matrix(w) || !ggml_is_matrix(x) || !ggml_is_matrix(y) ||
         !ggml_is_contiguous(w) || !ggml_is_contiguous(x) || !ggml_is_contiguous(y) ||
         ((uintptr_t(w->data)|uintptr_t(x->data))&15) || w->ne[0]%256 || w->ne[1]%128 ||
