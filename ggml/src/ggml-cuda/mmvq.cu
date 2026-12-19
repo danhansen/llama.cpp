@@ -2519,6 +2519,53 @@ static __global__ void sm72_glu_q4(
     if (!lane) dst[row] = u * ggml_cuda_op_silu_single(g);
 }
 
+// One vector, one contiguous Q4_K matrix. Issue a whole header load per
+// block alongside the two code words, independently of the Q8_1 sums.
+// Use the same lane assignment and rounding as the two-projection dot.
+static __global__ void __launch_bounds__(128) sm72_stream_q4(
+        const block_q4_K * __restrict__ w, const block_q8_1 * __restrict__ x,
+        float * __restrict__ dst, int blocks) {
+    const int lane = threadIdx.x, warp = threadIdx.y, row = 2*blockIdx.x + threadIdx.z;
+    const int p = lane % 4, group = (lane/4) % 4;
+    w += row*blocks;
+    float u = 0.f;
+#pragma unroll 1
+    for (int b = 2*warp + lane/16; b < blocks; b += 4) {
+        const auto * a = x + 8*b + 2*group;
+        const int * lo = reinterpret_cast<const int *>(a[0].qs);
+        const int * hi = reinterpret_cast<const int *>(a[1].qs);
+        const int4 v = make_int4(lo[p], lo[p+4], hi[p], hi[p+4]);
+        const float2 d = make_float2(__low2float(a[0].ds), __low2float(a[1].ds));
+        const int2 sum = make_int2(
+                ggml_cuda_dp4a(0x01010101, v.y, ggml_cuda_dp4a(0x01010101, v.x, 0)),
+                ggml_cuda_dp4a(0x01010101, v.w, ggml_cuda_dp4a(0x01010101, v.z, 0)));
+        u += sm72_glu_dot(w[b], group, p, v, d, sum);
+    }
+    __shared__ float partial[2][32];
+    if (warp) partial[threadIdx.z][lane] = u;
+    __syncthreads();
+    if (warp) return;
+    u = warp_reduce_sum<32, true>(u + partial[threadIdx.z][lane]);
+    if (!lane) dst[row] = u;
+}
+
+static bool sm72_try_stream(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * x,
+        ggml_tensor * y, const ggml_cuda_mm_fusion_args_host * f, const void * q) {
+    static const int enable = getenv("GGML_CUDA_SM72_STREAM") ? atoi(getenv("GGML_CUDA_SM72_STREAM")) : 0;
+    if (!enable || f || w->type != GGML_TYPE_Q4_K || x->type != GGML_TYPE_F32 || y->type != GGML_TYPE_F32 ||
+        !ggml_is_vector(x) || !ggml_is_vector(y) || !ggml_is_matrix(w) ||
+        !ggml_is_contiguous(w) || !ggml_is_contiguous(x) || !ggml_is_contiguous(y) ||
+        x->ne[0] != w->ne[0] || y->ne[0] != w->ne[1] || w->ne[0] % 512 || w->ne[0] < 1024 ||
+        w->ne[0] > 65536 || w->ne[1] < 2 || w->ne[1] % 2 || w->ne[1] > 524288 ||
+        uintptr_t(w->data) % 16 || ggml_cuda_info().devices[ctx.device].cc != 720) return false;
+    sm72_stream_q4<<<w->ne[1]/2, dim3(32,2,2), 0, ctx.stream()>>>(
+            static_cast<const block_q4_K *>(w->data), static_cast<const block_q8_1 *>(q),
+            static_cast<float *>(y->data), int(w->ne[0]/256));
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
 static bool sm72_try_glu_q4(
         ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * x,
         ggml_tensor * y, const ggml_cuda_mm_fusion_args_host * f, const void * q) {
@@ -2676,6 +2723,7 @@ void ggml_cuda_mul_mat_vec_q(
 
 #if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     if (!ids && sm72_try_glu_q4(ctx, src0, src1, dst, fusion, src1_q8_1_d)) return;
+    if (!ids && sm72_try_stream(ctx, src0, src1, dst, fusion, src1_q8_1_d)) return;
     static const int mode72=getenv("GGML_CUDA_SM72_SLOTS")?atoi(getenv("GGML_CUDA_SM72_SLOTS")):3;
     if ((mode72&1) && (src0->type==GGML_TYPE_Q5_K || src0->type==GGML_TYPE_Q4_K) && ids && dst->type==GGML_TYPE_F32 &&
             ne02==256 && ne03==1 && ne13==1 && ne3==1 && ne1==8 && ne2>=2 && (ne2<=3 || (ne2<=6 && sm72_four())) &&
