@@ -1304,6 +1304,26 @@ bool sm72_lt_norm(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const 
     return true;
 }
 
+bool sm72_lt_saved(const ggml_tensor * w, cudaStream_t stream, float2 ** gains, unsigned ** codes);
+
+template<int Words, bool Alternate>
+static void sm72_lt_materialize(const ggml_tensor * w, cudaStream_t stream, float2 *& gain, unsigned *& data) {
+    const auto * weights = static_cast<const block_q4_K *>(w->data);
+    const int k = w->ne[0], m = w->ne[1];
+    float2 * saved_gain = nullptr;
+    unsigned * saved_data = nullptr;
+    const bool ready = !Alternate && sm72_lt_saved(w, stream, &saved_gain, &saved_data);
+    if (saved_gain) gain = saved_gain;
+    if (saved_data) data = saved_data;
+    if (!ready) {
+        sm72_lt_weight_scale<<<m/4,dim3(32,4),0,stream>>>(weights,gain,k/256);
+    }
+    if (!ready || !saved_data) {
+        sm72_lt_weights<Words,Alternate><<<dim3(m/(4*Words),k/256),128,0,stream>>>(
+            weights,gain,data,k/256,m);
+    }
+}
+
 template<bool Alternate,int Words>
 static bool sm72_lt_run(ggml_backend_cuda_context & ctx,const ggml_tensor * w,const ggml_tensor * x,ggml_tensor * y, const ggml_tensor * gate=nullptr) {
     const int k=w->ne[0],m=w->ne[1],valid=x->ne[1],n=((valid+31)/32)*32;
@@ -1346,10 +1366,9 @@ static bool sm72_lt_run(ggml_backend_cuda_context & ctx,const ggml_tensor * w,co
         ggml_cuda_pool_alloc<unsigned> wt(ctx.pool(), m*(k/4)), xt(ctx.pool());
         const unsigned * input = packed ? packed : xt.alloc(n*(k/4));
         ggml_cuda_pool_alloc<int> z(ctx.pool(),m*n);
-        const auto * weights=static_cast<const block_q4_K *>(w->data);
-        sm72_lt_weight_scale<<<m/4,dim3(32,4),0,stream>>>(weights,wg.get(),k/256);
-        sm72_lt_weights<Words,Alternate><<<dim3(m/(4*Words),k/256),128,0,stream>>>(
-            weights,wg.get(),wt.get(),k/256,m);
+        float2 * up_gain = wg.get();
+        unsigned * up_data = wt.get();
+        sm72_lt_materialize<Words,Alternate>(w, stream, up_gain, up_data);
         if (!packed) {
             const auto * activations=static_cast<const float4 *>(x->data);
             if (Alternate || k<2048 || k>20480) {
@@ -1362,25 +1381,24 @@ static bool sm72_lt_run(ggml_backend_cuda_context & ctx,const ggml_tensor * w,co
             }
         }
         const int one=1,zero=0;
-        CUBLAS_CHECK(cublasLtMatmul(lt,op,&one,Alternate?input:wt.get(),a,Alternate?wt.get():input,b,
+        CUBLAS_CHECK(cublasLtMatmul(lt,op,&one,Alternate?input:up_data,a,Alternate?up_data:input,b,
                                     &zero,z.get(),c,z.get(),c,&choice.algo,nullptr,0,stream));
         if (gate) {
             ggml_cuda_pool_alloc<float2> gg(ctx.pool(),m);
             ggml_cuda_pool_alloc<int> gz(ctx.pool(),m*n);
-            const auto * gw=static_cast<const block_q4_K *>(gate->data);
-            sm72_lt_weight_scale<<<m/4,dim3(32,4),0,stream>>>(gw,gg.get(),k/256);
-            sm72_lt_weights<Words,false><<<dim3(m/(4*Words),k/256),128,0,stream>>>(
-                gw,gg.get(),wt.get(),k/256,m);
-            CUBLAS_CHECK(cublasLtMatmul(lt,op,&one,wt.get(),a,input,b,&zero,
+            float2 * gate_gain = gg.get();
+            unsigned * gate_data = wt.get();
+            sm72_lt_materialize<Words,false>(gate, stream, gate_gain, gate_data);
+            CUBLAS_CHECK(cublasLtMatmul(lt,op,&one,gate_data,a,input,b,&zero,
                                         gz.get(),c,gz.get(),c,&choice.algo,nullptr,0,stream));
             sm72_lt_swiglu<<<dim3(m/32,n/32),dim3(32,8),0,stream>>>(
-                z.get(),gz.get(),static_cast<float *>(y->data),wg.get(),gg.get(),gains,m,valid);
+                z.get(),gz.get(),static_cast<float *>(y->data),up_gain,gate_gain,gains,m,valid);
         } else if constexpr (Alternate) {
             sm72_lt_output_nt<<<dim3(m/32,n/8),dim3(32,8),0,stream>>>(
-                z.get(),static_cast<float *>(y->data),wg.get(),gains,m,n,valid);
+                z.get(),static_cast<float *>(y->data),up_gain,gains,m,n,valid);
         } else {
             sm72_lt_output<<<dim3(m/32,n/32),dim3(32,8),0,stream>>>(
-                z.get(),static_cast<float *>(y->data),wg.get(),gains,m,valid);
+                z.get(),static_cast<float *>(y->data),up_gain,gains,m,valid);
         }
         CUDA_CHECK(cudaGetLastError());
         used=true;
