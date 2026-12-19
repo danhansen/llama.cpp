@@ -8,7 +8,7 @@ include=${NVTX_INCLUDE:-$cuda/include}
 flags=(-O3 -std=c++17 -Iggml/include -Iinclude -I"$cuda/include" -I"$include")
 libs=(-L"$bin" -Wl,-rpath,"$bin" -L"$cuda/lib64" -lggml-cuda -lggml-base -lcudart -ldl)
 "${CXX:-g++}" -O3 -std=c++17 benches/xavier/check_tree.cpp -o "$bin/check_tree"
-for unit in sequence_lab replay_lab dense_lab gqa_lab check_mha moe_lab pick_lab attention_replay attention_capture; do
+for unit in sequence_lab replay_lab dense_lab check_cache gqa_lab check_mha moe_lab pick_lab attention_replay attention_capture; do
     extra=()
     if [[ $unit == attention_capture || $unit == sequence_lab ]]; then extra=(-lllama -lggml); fi
     "${CXX:-g++}" "${flags[@]}" "benches/xavier/$unit.cpp" "${libs[@]}" "${extra[@]}" -o "$bin/$unit"
