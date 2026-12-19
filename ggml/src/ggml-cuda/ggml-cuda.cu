@@ -1383,7 +1383,9 @@ static void sm72_resident_plan(ggml_backend_cuda_context * ctx, ggml_cgraph * gr
             }
             const auto it = b->sm72_resident.entries.find(w->data);
             if (it == b->sm72_resident.entries.end()) {
-                if (!b->sm72_resident.rejected.count(w->data)) request.weights.push_back(w);
+                // Wide prefill reuses a packed table but never forces its
+                // construction for a prefill-only session.
+                if (node->ne[1] <= 16 && !b->sm72_resident.rejected.count(w->data)) request.weights.push_back(w);
             } else if (it->second.blocks != w->ne[0]/256 || it->second.m != w->ne[1]) {
                 request.raw = true;
             }
@@ -1569,16 +1571,26 @@ const unsigned char * sm72_compact_lookup(
 // Per-buffer, immutable Q4_K weights. A small table stores only float2
 // coefficients. Large entries also transpose codes for the 16-column IMMA.
 // A miss (including a mixed subblock) falls back to the ordinary matrix.
+bool sm72_resident_packed(const ggml_tensor * w) {
+    if (!sm72_resident_bytes() || !w->buffer || !ggml_backend_buffer_is_cuda(w->buffer)) return false;
+    const auto & s = static_cast<const ggml_backend_cuda_buffer_context *>(w->buffer->context)->sm72_resident;
+    return s.active.load() && s.entries.count(w->data);
+}
+
+void sm72_resident_export(const ggml_tensor * w, void * dst, cudaStream_t stream) {
+    const int m = int(w->ne[1]), blocks = int(w->ne[0]/256);
+    const auto * data = static_cast<const uint4 *>(w->data);
+    const auto * header = reinterpret_cast<const uint2 *>(data + (m/16)*blocks*136);
+    sm72_restore_blocks<<<dim3(m/64,blocks),dim3(32,4),0,stream>>>(
+            data, header, static_cast<block_q4_K *>(dst), blocks);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 const uint4 * sm72_verify_lookup(const ggml_tensor * w, cudaStream_t stream, bool & packed) {
-    if (sm72_resident_bytes() && w->buffer && ggml_backend_buffer_is_cuda(w->buffer)) {
-        const auto * b = static_cast<ggml_backend_cuda_buffer_context *>(w->buffer->context);
-        const auto & s = b->sm72_resident;
-        if (s.active.load() && s.entries.count(w->data)) {
-            packed = true;
-            return static_cast<const uint4 *>(w->data);
-        }
-    }
-    static const int mib = std::getenv("GGML_CUDA_SM72_VERIFY_MIB") ?
+    if (sm72_resident_packed(w)) {
+        packed = true;
+        return static_cast<const uint4 *>(w->data);
+    }    static const int mib = std::getenv("GGML_CUDA_SM72_VERIFY_MIB") ?
             std::atoi(std::getenv("GGML_CUDA_SM72_VERIFY_MIB")) : 0;
     static const int kind = std::getenv("GGML_CUDA_SM72_VERIFY_KIND") ?
             std::atoi(std::getenv("GGML_CUDA_SM72_VERIFY_KIND")) : 3;

@@ -1046,14 +1046,24 @@ static bool sm72_dense_supported(const ggml_tensor * w, const ggml_tensor * x, c
     return true;
 }
 
+#if CUDART_VERSION >= 11080
+bool sm72_resident_packed(const ggml_tensor * w);
+void sm72_resident_export(const ggml_tensor * w, void * dst, cudaStream_t stream);
+static bool sm72_lt_supports(const ggml_tensor * w, const ggml_tensor * x, const ggml_tensor * y, int cc, int policy);
+
 bool sm72_resident_supported(const ggml_tensor * y, int cc) {
     static const int cut = getenv("GGML_CUDA_SM72_LT8_MIN") ? atoi(getenv("GGML_CUDA_SM72_LT8_MIN")) : 128;
+    static const int policy = getenv("GGML_CUDA_SM72_LT8") ? atoi(getenv("GGML_CUDA_SM72_LT8")) : 0;
     const auto * w = y->src[0], * x = y->src[1];
-    // These widths never enter a vector fusion or a two-tile kernel.
-    return sm72_dense_group() == 32 && x && x->ne[1] >= 4 && x->ne[1] <= 16 &&
-           x->ne[1] < cut && y->ne[1] == x->ne[1] && w->ne[1]%64 == 0 &&
-           !ggml_cuda_op_mul_mat_use_fwht(y) && sm72_dense_supported(w, x, y, cc);
+    if (sm72_dense_group()!=32 || !x || w->ne[1]%64 || y->ne[1]!=x->ne[1] ||
+        ggml_cuda_op_mul_mat_use_fwht(y)) return false;
+    if (sm72_dense_supported(w, x, y, cc)) {
+        return x->ne[1] >= 4 && x->ne[1] <= 16 && x->ne[1] < cut;
+    }
+    // Only the two-word COL32 path consumes the reversible layout directly.
+    return policy == 2 && x->ne[1] >= 129 && sm72_lt_supports(w, x, y, cc, policy);
 }
+#endif
 
 static bool sm72_try_dense_imma(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * x,
                                 ggml_tensor * y, int cc) {
@@ -1106,18 +1116,32 @@ static bool sm72_try_dense_imma(ggml_backend_cuda_context & ctx, const ggml_tens
 
 // Reexpress an affine Q4_K matrix at eight bits per value for the duration
 // of one multiply. Each row gets one gain. Only enable when requested.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 720
+static __device__ __forceinline__ float2 sm72_lt_coefficient(const uint4 * record, int r) {
+    const auto c = reinterpret_cast<const float4 *>(record+128)[r%8];
+    return (r&8) ? make_float2(c.z,c.w) : make_float2(c.x,c.y);
+}
+#endif
+
+template<bool Resident>
 static __global__ void sm72_lt_weight_scale(const block_q4_K * __restrict__ src,
         float2 * __restrict__ gain, int blocks) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 720
     const int r = blockIdx.x*4 + threadIdx.y;
     float cap=0.f;
     for (int j=threadIdx.x; j<blocks; j+=32) {
-        const uint4 h=*reinterpret_cast<const uint4 *>(&src[r*blocks+j]);
-        const int groups=sm72_dense_shared(h) ? 1 : 8;
-#pragma unroll 1
-        for (int i=0; i<groups; ++i) {
-            const float2 dm=sm72_dense_dm(h,i);
+        if constexpr (Resident) {
+            const uint4 * record = reinterpret_cast<const uint4 *>(src)+((r/16)*blocks+j)*136;
+            const float2 dm = sm72_lt_coefficient(record,r);
             cap=fmaxf(cap,fmaxf(fabsf(dm.y),fabsf(15.f*dm.x-dm.y)));
+        } else {
+            const uint4 h=*reinterpret_cast<const uint4 *>(&src[r*blocks+j]);
+            const int groups=sm72_dense_shared(h) ? 1 : 8;
+#pragma unroll 1
+            for (int i=0; i<groups; ++i) {
+                const float2 dm=sm72_dense_dm(h,i);
+                cap=fmaxf(cap,fmaxf(fabsf(dm.y),fabsf(15.f*dm.x-dm.y)));
+            }
         }
     }
 #pragma unroll
@@ -1143,7 +1167,7 @@ static __device__ __forceinline__ unsigned sm72_lt_pack4(unsigned u,uint2 dm) {
 }
 #endif
 
-template<int Words,bool Alternate, bool Columns = false>
+template<int Words,bool Alternate, bool Columns = false, bool Resident = false>
 static __global__ void sm72_lt_weights(const block_q4_K * __restrict__ src, const float2 * __restrict__ gain,
                                        unsigned * __restrict__ out, int blocks,int m, unsigned * __restrict__ columns = nullptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 720
@@ -1153,13 +1177,24 @@ static __global__ void sm72_lt_weights(const block_q4_K * __restrict__ src, cons
     const int r=blockIdx.x*rows+tid/lanes;
     const int j=blockIdx.y;
     const int word=tid%lanes*Words, group=2*(word/8);
-    const block_q4_K & b=src[r*blocks+j];
-    const uint4 h=*reinterpret_cast<const uint4 *>(&b);
     const float inv=gain[r].y;
-    const uint2 dl=sm72_lt_affine(sm72_dense_dm(h,group),inv);
-    const uint2 dh=sm72_lt_affine(sm72_dense_dm(h,group+1),inv);
     struct alignas(Words*4) packet { unsigned q[Words]; };
-    const packet a=*reinterpret_cast<const packet *>(b.qs+4*word);
+    packet a;
+    uint2 dl, dh;
+    if constexpr (Resident) {
+        static_assert(Words==2 && !Alternate);
+        const uint4 * record = reinterpret_cast<const uint4 *>(src)+((r/16)*blocks+j)*136;
+        const uint4 v = record[32*(word/8)+(r%8)*4+(word%8)/2];
+        a.q[0] = (r&8) ? v.z : v.x;
+        a.q[1] = (r&8) ? v.w : v.y;
+        dl = dh = sm72_lt_affine(sm72_lt_coefficient(record,r),inv);
+    } else {
+        const block_q4_K & b=src[r*blocks+j];
+        const uint4 h=*reinterpret_cast<const uint4 *>(&b);
+        dl=sm72_lt_affine(sm72_dense_dm(h,group),inv);
+        dh=sm72_lt_affine(sm72_dense_dm(h,group+1),inv);
+        a=*reinterpret_cast<const packet *>(b.qs+4*word);
+    }
     packet lo,hi;
 #pragma unroll
     for (int i=0;i<Words;++i) {
@@ -1677,8 +1712,23 @@ static void sm72_lt_materialize(const ggml_tensor * w, cudaStream_t stream, floa
     const bool ready = !Alternate && sm72_lt_saved(w, stream, &saved_gain, &saved_data);
     if (saved_gain) gain = saved_gain;
     if (saved_data) data = saved_data;
+    if constexpr (!Alternate && Words == 2) {
+        if (sm72_resident_packed(w) && (!ready || !saved_data)) {
+            if (!ready) {
+                sm72_lt_weight_scale<true><<<m/4,dim3(32,4),0,stream>>>(weights,gain,k/256);
+            }
+            if (columns) {
+                sm72_lt_weights<2,false,true,true><<<dim3(m/32,k/256),512,0,stream>>>(
+                        weights,gain,data,k/256,m,columns);
+            } else {
+                sm72_lt_weights<2,false,false,true><<<dim3(m/8,k/256),128,0,stream>>>(
+                        weights,gain,data,k/256,m);
+            }
+            return;
+        }
+    }
     if (!ready) {
-        sm72_lt_weight_scale<<<m/4,dim3(32,4),0,stream>>>(weights,gain,k/256);
+        sm72_lt_weight_scale<false><<<m/4,dim3(32,4),0,stream>>>(weights,gain,k/256);
     }
     if constexpr (!Alternate && Words == 2) {
         if (columns && (!ready || !saved_data)) {
@@ -1839,9 +1889,7 @@ static bool sm72_lt_run(ggml_backend_cuda_context & ctx,const ggml_tensor * w,co
     return used;
 }
 
-static bool sm72_try_lt(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * x,
-                         ggml_tensor * y,int cc, const ggml_tensor * gate=nullptr, ggml_tensor * glu=nullptr) {
-    static const int policy=getenv("GGML_CUDA_SM72_LT8") ? atoi(getenv("GGML_CUDA_SM72_LT8")) : 0;
+static bool sm72_lt_supports(const ggml_tensor * w, const ggml_tensor * x, const ggml_tensor * y, int cc, int policy) {
     static const int mask=getenv("GGML_CUDA_SM72_LT8_USE") ? atoi(getenv("GGML_CUDA_SM72_LT8_USE")) : 7;
     static const int cut=getenv("GGML_CUDA_SM72_LT8_MIN") ? atoi(getenv("GGML_CUDA_SM72_LT8_MIN")) : 128;
     if (!policy || !sm72_imma_compiled(cc) || w->type!=GGML_TYPE_Q4_K || x->type!=GGML_TYPE_F32 || y->type!=GGML_TYPE_F32 ||
@@ -1852,6 +1900,13 @@ static bool sm72_try_lt(ggml_backend_cuda_context & ctx, const ggml_tensor * w, 
         x->ne[1]<cut || x->ne[1]>2048 ||
         ggml_get_src_scale(y,0) || ggml_get_src_scale(y,1)) return false;
     if (!(mask & (w->ne[1]>=2*w->ne[0] ? 1 : w->ne[0]>=2*w->ne[1] ? 2 : 4))) return false;
+    return true;
+}
+
+static bool sm72_try_lt(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * x,
+                         ggml_tensor * y,int cc, const ggml_tensor * gate=nullptr, ggml_tensor * glu=nullptr) {
+    static const int policy=getenv("GGML_CUDA_SM72_LT8") ? atoi(getenv("GGML_CUDA_SM72_LT8")) : 0;
+    if (!sm72_lt_supports(w, x, y, cc, policy)) return false;
     if (gate && policy!=1 && policy!=2) return false;
     auto * dst=glu ? glu : y;
     switch(policy) {
@@ -1916,6 +1971,17 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     if (sm72_try_dense_imma(ctx,src0,src1,dst,cc)) return false;
 #if CUDART_VERSION >= 11080
     if (sm72_try_lt(ctx,src0,src1,dst,cc)) return false;
+    // cuBLASLt is allowed to decline an eligible shape. Unpack just that
+    // matrix on the same stream so all following paths see canonical Q4_K.
+    ggml_cuda_pool_alloc<unsigned char> scratch(ctx.pool());
+    ggml_tensor plain;
+    if (src0->type == GGML_TYPE_Q4_K && sm72_resident_packed(src0)) {
+        plain = *src0;
+        plain.data = scratch.alloc(ggml_nbytes(src0));
+        plain.view_src = const_cast<ggml_tensor *>(src0);
+        sm72_resident_export(src0, plain.data, ctx.stream());
+        src0 = &plain;
+    }
 #endif
 #endif
     const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, nullptr, dst, cc);
