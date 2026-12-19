@@ -321,11 +321,24 @@ static __device__ __forceinline__ uint2 sm72_q5_words8(const block_q4_K &w,int s
     const uint2 lo=*(const uint2 *)(w.qs+(s/2)*32+p);
     return make_uint2((lo.x>>(4*(s%2)))&0x0f0f0f0fu,(lo.y>>(4*(s%2)))&0x0f0f0f0fu);
 }
+// Q4_K and Q5_K both have 16-byte headers. Extract four scale
+// bytes at once. A single LDG.128 also supplies the two outer scales.
+struct sm72_meta {
+    unsigned d0,d1,m0,m1;
+    float d,m;
+    __device__ __forceinline__ int2 factors(int ix) const {
+        const int s=8*(ix%4);
+        return make_int2(((ix<4?d0:d1)>>s)&63u,((ix<4?m0:m1)>>s)&63u);
+    }
+};
 template<class W>
-static __device__ __forceinline__ int2 sm72_q5_factors(const W &w,int s) {
-    const int d=s<4?w.scales[s]&63:(w.scales[s+4]&15)|((w.scales[s-4]>>6)<<4);
-    const int m=s<4?w.scales[s+4]&63:(w.scales[s+4]>>4)|((w.scales[s]>>6)<<4);
-    return make_int2(d,m);
+static __device__ __forceinline__ sm72_meta sm72_unpack_meta(const W &b) {
+    static_assert(sizeof(W)%16==0 && offsetof(W,scales)==4);
+    const uint4 u=*(const uint4 *)&b;
+    const unsigned d=(u.w&0x0f0f0f0fu)|((u.y&0xc0c0c0c0u)>>2);
+    const unsigned m=((u.w>>4)&0x0f0f0f0fu)|((u.z&0xc0c0c0c0u)>>2);
+    return {u.y,d,u.z,m,__half2float(__ushort_as_half(u.x&0xffffu)),
+                        __half2float(__ushort_as_half(u.x>>16))};
 }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 720
@@ -367,6 +380,11 @@ static __global__ void __launch_bounds__(128,3) sm72_imma_moe(
     float result[Parts][2][4]={};
     for(int ib=0;ib<blocks;++ib) {
         const W &a=x0[ib],&b=x1[ib];
+        sm72_meta meta[2];
+        if constexpr (!q6) {
+            meta[0]=sm72_unpack_meta(a);
+            meta[1]=sm72_unpack_meta(b);
+        }
         float dot[Parts][2][4]={},bias[Parts][2][4]={};
 #pragma unroll 8
         for(int s=0;s<8;++s) {
@@ -384,8 +402,8 @@ static __global__ void __launch_bounds__(128,3) sm72_imma_moe(
                 coeff[0]=make_int2(a.scales[2*s],a.scales[2*s+1]);
                 coeff[1]=make_int2(b.scales[2*s],b.scales[2*s+1]);
             } else {
-                coeff[0]=sm72_q5_factors(a,s);
-                coeff[1]=sm72_q5_factors(b,s);
+                coeff[0]=meta[0].factors(s);
+                coeff[1]=meta[1].factors(s);
             }
             const int pos=ib*8+s;
 #pragma unroll
@@ -428,7 +446,7 @@ static __global__ void __launch_bounds__(128,3) sm72_imma_moe(
 #pragma unroll
                 for(int c=0;c<4;++c) {
                     if constexpr (q6) result[j][r][c]+=__half2float(wt.d)*dot[j][r][c];
-                    else result[j][r][c]+=__low2float(wt.dm)*dot[j][r][c]-__high2float(wt.dm)*bias[j][r][c];
+                    else result[j][r][c]+=meta[r].d*dot[j][r][c]-meta[r].m*bias[j][r][c];
                 }
             }
         }
@@ -544,7 +562,7 @@ bool sm72_try_routed_chain(ggml_backend_cuda_context &ctx, const ggml_tensor *up
     if (!chain || (mask&im&want)!=want || (J!=16 && J!=32) || n<32 || n>2048 ||
             ids->ne[1]!=n || ids->type!=GGML_TYPE_I32 || ids->nb[0]!=sizeof(int) || ids->nb[1]%sizeof(int) ||
             ids->ne[2]!=1 || ids->ne[3]!=1 || ids->nb[1]<8*sizeof(int) || (uintptr_t(x->data)&15u) ||
-            ((uintptr_t(w->data)|uintptr_t(d->data)|uintptr_t(gate->src[0]->data))&7u)) return false;
+            ((uintptr_t(w->data)|uintptr_t(d->data)|uintptr_t(gate->src[0]->data))&15u)) return false;
     const int ntiles=ggml_cuda_mm_ids_n_tiles(256,n*8,J);
     const int parts=J/16;
     cudaStream_t stream=ctx.stream();
@@ -849,7 +867,7 @@ void ggml_cuda_mul_mat_q(
     static const int masks = std::getenv("GGML_CUDA_SM72_INT8") ? std::atoi(std::getenv("GGML_CUDA_SM72_INT8")) : 7;
     const int bit=ne00==512 ? 4 : src0->type==GGML_TYPE_Q6_K ? 2 : 1;
     const int J = width72 ? width72 : ne12 > 256 ? 32 : 16;
-    const bool int8_path=J>=16 && !(uintptr_t(src0_d)&7u) && (!gate || !(uintptr_t(gate->data)&7u)) && (masks&bit);
+    const bool int8_path=J>=16 && !(uintptr_t(src0_d)&15u) && (!gate || !(uintptr_t(gate->data)&15u)) && (masks&bit);
     const bool use_mma72 = expert_72 && (mma72&bit) && (src0->type!=GGML_TYPE_Q4_K || int8_path);
     if (use_mma72) {
         GGML_ASSERT(J==8 || J==16 || J==32);
