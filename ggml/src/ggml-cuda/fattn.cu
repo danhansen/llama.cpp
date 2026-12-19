@@ -3,8 +3,16 @@
 #include "common-launch.cuh"
 #include "common-reduce.cuh"
 #include "common-fastdiv.cuh"
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 720 && defined(__CUDACC__)
+#define VOLTA_MMA_AVAILABLE
+#define SM72_LOCAL_VOLTA_MMA
+#endif
 #include "fattn-common.cuh"
 #include "fattn-mma-f16.cuh"
+#if defined(SM72_LOCAL_VOLTA_MMA)
+#undef VOLTA_MMA_AVAILABLE
+#undef SM72_LOCAL_VOLTA_MMA
+#endif
 #include "fattn-tile.cuh"
 #include "fattn-vec.cuh"
 #include "fattn.cuh"
@@ -1114,12 +1122,50 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
     return f16_extra.end - (uintptr_t) dst->data;
 }
 
+// Qwen4 GQA prefill only. SM72 executes the Volta half-precision
+// instructions, but upstream selects the 7.0 implementation for V100
+// only. Keep this explicit instantiation local to this translation unit.
+static bool sm72_attention_mma(ggml_backend_cuda_context &ctx, ggml_tensor *dst) {
+#if defined(__CUDACC__) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HIP)
+    const ggml_tensor *q=dst->src[0], *k=dst->src[1], *v=dst->src[2], *mask=dst->src[3], *rows=dst->src[5];
+    static const int bits=std::getenv("GGML_CUDA_SM72_FLASH") ? std::atoi(std::getenv("GGML_CUDA_SM72_FLASH")) : 3;
+    if (!(bits & (rows?2:1)) || ggml_cuda_info().devices[ctx.device].cc!=720 ||
+            q->ne[1]<4 || q->ne[0]!=256 || q->ne[2]!=16 || k->ne[0]!=256 || v->ne[0]!=256 ||
+            k->ne[2]!=2 || v->ne[2]!=2 || k->ne[3]!=1 || v->ne[3]!=1 || q->type!=GGML_TYPE_F32 ||
+            k->type!=GGML_TYPE_F16 || v->type!=GGML_TYPE_F16 || !mask || mask->type!=GGML_TYPE_F16 ||
+            mask->ne[2]!=1 || dst->src[4] || ggml_flash_attn_ext_has_bias(dst)) return false;
+    const int64_t cols=rows?rows->ne[0]:k->ne[1];
+    if (cols%FATTN_KQ_STRIDE || mask->ne[0]!=cols) return false;
+    if (rows && (rows->type!=GGML_TYPE_I32 || !ggml_is_contiguous(rows))) return false;
+    for (auto t : {q,k,v,mask}) {
+        for(int i=1;i<4;i++) if(t->nb[i]%16!=0) return false;
+    }
+    float bias,cap;
+    memcpy(&bias,(const float *)dst->op_params+1,sizeof(float));
+    memcpy(&cap,(const float *)dst->op_params+2,sizeof(float));
+    if (bias!=0 || cap!=0) return false;
+    constexpr auto cfg=ggml_cuda_fattn_mma_get_config_volta(256,256,32);
+    static_assert(cfg.nthreads==128 && cfg.nbatch_fa==32 && cfg.nbatch_K2==128 &&
+                  cfg.nbatch_V2==128 && cfg.nbatch_combine==64 && !cfg.Q_in_reg && cfg.nstages_target==1);
+    constexpr size_t scratch=4*32*(64+4)*sizeof(half2);
+    static_assert(scratch >= (32*132+32*132+4*20)*sizeof(half2));
+    fattn_kernel_t fn=flash_attn_ext_f16<256,256,4,8,false,false,false,false,GGML_TYPE_F16,GGML_TYPE_F16>;
+    launch_fattn<256,4,8,half2,half2>(ctx,dst,fn,4,scratch,32,true,true,true,false,32,false);
+    return true;
+#else
+    return false;
+#endif
+}
+
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_set_device(ctx.device);
     switch (ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst)) {
         case BEST_FATTN_KERNEL_NONE:
             GGML_ABORT("fatal error");
         case BEST_FATTN_KERNEL_TILE:
+            // Check both the dense and row-list MMA modes before the
+            // single/dual-query indexed fallback consumes this request.
+            if (sm72_attention_mma(ctx,dst)) break;
             if (dst->src[5] && dst->src[0]->ne[0] == 256 && !ggml_flash_attn_ext_bias_is_indexed(dst) &&
                     ggml_cuda_info().devices[ctx.device].cc == 720) {
                 launch_fattn_tile_switch_ncols1<256, 256, 8, false, GGML_TYPE_F16, GGML_TYPE_F16, false, true>(ctx, dst);
