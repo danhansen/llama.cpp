@@ -1730,6 +1730,11 @@ private:
             SLT_TRC(slot, "new slot, n_ctx = %d\n", slot.n_ctx);
 
             slot.callback_on_release = [this](int id_slot) {
+                if (verifier.leaves) {
+                    SRV_INF("DFlash2 tree: branched passes = %d, leaves = %d, accepted alternatives = %d\n",
+                            verifier.rounds, verifier.forks, verifier.alternates);
+                    verifier.release(ctx_tgt);
+                }
                 queue_tasks.pop_deferred_task(id_slot);
             };
 
@@ -5003,9 +5008,6 @@ private:
                 int(slot.spec_draft.size()) + 1 == verifier.width &&
                 int(slot.spec_i_batch.size()) == verifier.width && slot.task->params.sampling.temp <= 0) {
                 verifier.render(ctx_tgt, ctx_dft, batch.view);
-                if (verifier.active() && slot.stats.n_draft_verif_steps == 0) {
-                    SRV_INF("DFlash2 tree verification active, %d leaves\n", verifier.plan.leaves);
-                }
             }
         }
 

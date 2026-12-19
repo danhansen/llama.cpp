@@ -14,6 +14,11 @@
 struct server_dflash_tree {
     int leaves = 0;
     int width = 0;
+    bool reuse = false;
+    int high = 1;
+    int rounds = 0;
+    int forks = 0;
+    int alternates = 0;
     int stride = 0;
     int top_k = 0;
     int vocab = 0;
@@ -37,7 +42,9 @@ struct server_dflash_tree {
     // extra server slots. The ordinary drafter still sees just one sequence.
     void configure(const common_params & p) {
         *this = server_dflash_tree{};
-        const int count = int(option("LLAMA_DFLASH_TREE", 0, 0, 16));
+        const double value = option("LLAMA_DFLASH_TREE", 0, 0, 16);
+        const int count = int(value);
+        if (count != value) throw std::invalid_argument("LLAMA_DFLASH_TREE must be an integer");
         if (count < 2) return;
         const auto & s = p.speculative;
         const auto & d = s.draft;
@@ -59,6 +66,7 @@ struct server_dflash_tree {
                                         "device features, p-min 0 and non-probabilistic drafts");
         }
         leaves = count;
+        reuse = !p.ctx_shift;
         width = d.n_max + 1;
         temperature = option("LLAMA_DFLASH_TREE_TEMP", 1.0, 0.05, 10.0);
         bias = option("LLAMA_DFLASH_TREE_BIAS", 0.0, -2.0, 2.0);
@@ -106,18 +114,28 @@ struct server_dflash_tree {
         // All paths inherit the committed prefix. Copies within a unified
         // store change membership bits without copying any K or V data.
         const auto mem = llama_get_memory(target);
+        high = std::max(high, plan.leaves);
         for (int i = 1; i < plan.leaves; ++i) {
-            llama_memory_seq_cp(mem, 0, i, -1, start);
+            const llama_pos first = llama_memory_seq_pos_max(mem, i) + 1;
+            if (first > start) throw std::runtime_error("stale DFlash2 alias");
+            if (first < start) llama_memory_seq_cp(mem, 0, i, first, start);
         }
     }
 
-    void release(llama_context * target) {
+    // In a fixed window the prefix is immutable for this request. Leave
+    // its sequence membership in place, extending it by accepted rows
+    // on the next use. Never carry an alias across a request or KV shift.
+    void release(llama_context * target, bool finish = true) {
         const auto mem = llama_get_memory(target);
-        for (int i = 1; i < plan.leaves; ++i) {
-            if (!llama_memory_seq_rm(mem, i, -1, -1)) {
+        const bool clear = finish || !reuse;
+        const int count = clear ? high : plan.leaves;
+        for (int i = 1; i < count; ++i) {
+            if (!llama_memory_seq_rm(mem, i, clear ? -1 : start, -1)) {
                 throw std::runtime_error("failed to release a verifier sequence");
             }
         }
+        if (clear) high = 1;
+        if (finish) rounds = forks = alternates = 0;
         plan = {};
     }
 
@@ -128,6 +146,7 @@ struct server_dflash_tree {
         std::vector<int> path;
         int row = 0;
         while (row >= 0) {
+            if (plan.rows[row].rank > 0) ++alternates;
             path.push_back(row);
             const auto id = common_sampler_sample(sampler, target, indices.at(row));
             common_sampler_accept(sampler, id, true);
@@ -144,7 +163,9 @@ struct server_dflash_tree {
             throw std::runtime_error("failed to discard rejected verifier rows");
         }
         if (selected != 0) llama_memory_seq_cp(mem, selected, 0, start, end);
-        release(target);
+        ++rounds;
+        forks += plan.leaves;
+        release(target, false);
 
         // DFlash2 must consume the target features *in path order*. Padding
         // preserves the fixed graph shape. The caller trims both caches to
