@@ -30,6 +30,10 @@ done
     -Iggml/include -I"$include" benches/xavier/qkv_probe.cu -lcublas -lcublasLt -ldl \
     -L"$bin" -Xlinker -rpath -Xlinker "$bin" -lggml-base -o "$bin/qkv_probe"
 
+# Verify the relative GGUF access and reorder costs on synthetic inputs.
+"${NVCC:-$cuda/bin/nvcc}" -ccbin "${CXX:-g++}" -std=c++17 -O3 -arch=sm_72 --use_fast_math \
+    -Xptxas=-v -I"$include" benches/xavier/dense_layout.cu -lcublas -lcublasLt -ldl -o "$bin/dense_layout"
+
 # Optional microbenchmarks require a Muse Q4_K GGUF at run time.
 for unit in stream_probe tight_probe; do
     "${NVCC:-$cuda/bin/nvcc}" -ccbin "${CXX:-g++}" -std=c++17 -O3 -arch=sm_72 --use_fast_math \
