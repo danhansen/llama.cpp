@@ -262,10 +262,137 @@ The first sample used 59 articles from the test split. We compared kernel varian
 | Stock | 6,347 | 8.3772 | 6,166 | 8.4972 |
 | Fast | 6,303 | 8.4665 | 6,148 | 8.6064 |
 | Balanced | 6,345 | 8.3764 | 6,177 | 8.5222 |
+| FP16 | 6,346 | 8.3743 | 6,175 | 8.4972 |
 
 Fast increased held-out perplexity by 1.286% relative to stock, with a paired 95% interval of +0.745% to +1.831%. Balanced reduced the increase to 0.295% (+0.101% to +0.492%). Its top-1 accuracy change was +0.095 percentage points (−0.086 to +0.271). It matched all 2,999 stock choices above 90% confidence. Of the 394 disagreements, stock had the right token 70 times and Balanced had it 81 times.
 
 Balanced also matched 8,788 of 8,849 stock top choices on the reference code, including all 6,798 predictions above 90% confidence. It got 7,728 right against 7,727 on stock and 7,726 on Fast. Code perplexity on Balanced increased by 0.122% (+0.019% to +0.217%) relative to stock. Different probability distributions can have similar top-1 accuracy.
+
+In a direct comparison, FP16 reduced held-out English perplexity by 0.294% relative to Balanced (95% interval −0.476% to −0.113%). On the 8,849 Python labels, FP16 reduced perplexity by 0.130% (−0.222% to −0.036%). Both got 7,728 Python tokens right. Across 57 disagreements, 20 favored each mode and 17 were wrong in both. These short conditional scores say little about whether a complete generated program works.
+
+### Wide prompt precision with constant decode settings
+
+The four modes use the same INT4 Q4_K target and DFlash2 draft. The floating-point controls disable the wide LT8 and fused GLU paths. FP16 here means half operands and FP32 accumulation in the wide projection product. FP32 means conversion to FP32 for those cuBLAS products. Narrow verification still uses the same quantized kernels. These measurements do not compare full-precision weights.
+
+Start from the fast preset in a fresh shell. Run a small control in a subshell so it cannot leak options into another experiment.
+
+```bash
+(
+    unset GGML_CUDA_SM72_LT8_OUTLIERS GGML_CUDA_CUBLAS_COMPUTE_TYPE
+    export GGML_CUDA_SM72_LT8=0 GGML_CUDA_SM72_LT8_GLU=0 GGML_CUDA_SM72_Q4_ACC=3
+    python3 benches/xavier/muse_chat.py --model "$MODEL" --draft "$DRAFT" --batch 2048 --tokens 128 "Write a Python iterator that merges two sorted streams."
+)
+```
+
+To check FP32, add `export GGML_CUDA_CUBLAS_COMPUTE_TYPE=f32` inside the subshell. For Balanced use the fast settings with `GGML_CUDA_SM72_LT8_OUTLIERS=7`. Verify the working directory and library paths before timing any new build.
+
+| Prompt | Fast | Balanced | FP16 | FP32 |
+|---|---:|---:|---:|---:|
+| 512 tokens, tokens/s | 253.31 | 228.28 | 115.39 | 12.45 |
+| 2,048 tokens, tokens/s | 288.23 | 270.68 | 124.53 | 12.72 |
+| 2,048 tokens, time to first token | 7.11 s | 7.57 s | 16.45 s | 161.01 s |
+
+Fast, Balanced and FP16 each use the median of three unprofiled runs at each length. FP32 has one measurement at each length. Each timing has a separate CUDA trace. The first 32 output IDs agreed across all modes on the 2,048-token input, with differences at 512. At 2,048 the 411 target projections took 5.25 seconds on Balanced and 14.07 seconds on FP16. The latter reached 7.19 TFLOP/s, 68.5% of the board's measured FP16 ceiling. The first draft projection took another 46 or 227 ms respectively. Subsequent verification steps use the same arithmetic in both modes.
+
+### What the INT4 label means
+
+The [Meta model card](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF) describes INT4 weights in groups of 256 and dynamic INT8 activations per token for the main model. It also documents inference with floating-point activations. The draft has a different training scheme, W4A16. This test uses the same main and draft GGUFs throughout, with FP16 KV in all layers.
+
+A [Q4_K block](../../ggml/src/ggml-common.h) contains 128 bytes of codes and 16 bytes of scale and offset information for 256 weights. The [reference decoder](../../ggml/src/ggml-quants.c) reconstructs each weight as its code times a scale minus an offset. The format permits different coefficients within the eight 32-weight groups. In a sample of 32 rows from each of 411 matrices, all 410,496 blocks replicated the same coefficients across all eight groups. The kernel checks the bytes before taking a shortcut.
+
+[NVIDIA's instruction reference](https://docs.nvidia.com/cuda/archive/12.6.3/parallel-thread-execution/index.html) lists integer WMMA starting at SM72, with sub-byte WMMA starting at SM75. The Xavier wide path uses INT8 tensor cores. It maps the Q4_K groups to a common INT8 scale per weight row. This extra rounding step and the optional activation corrections are implementation choices. They differ from directly retaining all the original weight scales.
+
+For a 2,048-token prefill, 153 wide feed-forward products account for 83.29 of 101.21 trillion projection operations when each multiply-add counts twice. The final layer runs only its three Q/K/V products at full width. Median kernel times from three traces follow. Conversion, residual addition, attention score computation and draft work are separate.
+
+| Wide projection group | Products | Balanced | FP16 |
+|---|---:|---:|---:|
+| FFN up and gate | 102 | 2.93 s | 7.42 s |
+| FFN down | 51 | 1.36 s | 4.55 s |
+| Attention projections | 258 | 0.96 s | 2.08 s |
+
+The FFN accounts for roughly 87% of the extra matrix time in FP16. Balanced keeps INT8 for all three FFN products and applies its optional correction to the down projection. At 2,048 tokens, the shift to FP16 costs 8.82 seconds in projection kernels alone.
+
+### Long, independently generated answers
+
+The [comparison plan](MUSE_LONG.md) fixes the inputs, the treatment of cutoffs and the decision margins. Use the pinned upstream [HumanEval archive](https://github.com/openai/human-eval/tree/b9453e8f1865df0a0057a1383767caa400acfbcf/data) and Google Research's [sanitized MBPP problems](https://github.com/google-research/google-research/tree/master/mbpp). The generator parses the public source text to obtain function interfaces and never executes it. The same 421 exercises appear once each across the 70 requests.
+
+```bash
+python3 benches/xavier/muse_groups.py "$out/HumanEval.jsonl.gz" "$out/sanitized-mbpp.json" \
+    "$out/questions.json" --index "$out/private-index.json"
+```
+
+Send only the generated questions to the model device. Start from the fast runtime and draft configuration above. These examples assume the two subshells begin with that same environment.
+
+```bash
+(
+    unset GGML_CUDA_SM72_LT8_OUTLIERS GGML_CUDA_CUBLAS_COMPUTE_TYPE
+    export GGML_CUDA_SM72_LT8=0 GGML_CUDA_SM72_LT8_GLU=0 GGML_CUDA_SM72_Q4_ACC=3
+    python3 benches/xavier/muse_workbook.py --model "$MODEL" --draft "$DRAFT" \
+        --prompts "$out/questions.json" --out "$out/fp16.jsonl"
+)
+(
+    unset GGML_CUDA_CUBLAS_COMPUTE_TYPE
+    export GGML_CUDA_SM72_LT8_OUTLIERS=7
+    python3 benches/xavier/muse_workbook.py --model "$MODEL" --draft "$DRAFT" \
+        --prompts "$out/questions.json" --out "$out/balanced.jsonl"
+)
+```
+
+A short check can use `--start 0 --stop 2`. The long run alternates which configuration goes first across request ranges. Extract blocks on the evaluation host. The extractor accepts multiple nonoverlapping JSONL files for a mode.
+
+```bash
+for mode in fp16 balanced; do
+    python3 benches/xavier/extract_workbook.py --mode "$mode" --prompts "$out/questions.json" \
+        --index "$out/private-index.json" --out "$out/$mode" "$out/$mode.jsonl"
+done
+```
+
+**Generated code is untrusted.** The tools above do not run any solutions. In a separate isolated grader, join each solution with its task ID and digest. Run one test suite per fresh process with no network, no access to user files, and resource limits. Fill only the pending entries in each `verdicts.csv` with `pass` or a failure reason. Use `hidden` for original unit tests, `extra` for the HumanEval+ differential checker, and `own` for the candidate's example function. The MBPP task named `check` shares a name with the HumanEval test entry point. Save the test runner separately before installing the candidate. Missing entries, syntax errors, ambiguous blocks, and non-EOS responses count as failures. The paired summary requires NumPy.
+
+```bash
+python3 benches/xavier/long_scores.py "$out/fp16/verdicts.csv" "$out/balanced/verdicts.csv"
+python3 benches/xavier/long_diagnostics.py "$out/fp16/verdicts.csv" "$out/balanced/verdicts.csv"
+```
+
+### Full 2,048-token prompt batches
+
+The [window generator](make_windows.py) selects 48 source files from the upstream Git tree and 48 separate articles from the WikiText-2 training split. It skips the first article used for calibration. The source sample includes Python, C++, C and CUDA. Each sequence has its own empty KV cache. The score covers the 1,024 next-token predictions after input positions 1,024 through 2,047, with positions numbered from zero. The first two inputs also run with every input token from position 1,373 changed. The 348 earlier distributions with unchanged inputs and labels must still match byte for byte.
+
+```bash
+python3 benches/xavier/make_windows.py . "$WIKI" "$out/windows.bin"
+LD_LIBRARY_PATH="$STOCK:${LD_LIBRARY_PATH:-}" \
+    build/bin/score_windows "$MODEL" "$out/windows.bin" 512 0 96 >"$out/windows-stock.csv"
+for mode in 0 7; do
+    GGML_CUDA_SM72_LT8_OUTLIERS="$mode" build/bin/score_windows \
+        "$MODEL" "$out/windows.bin" 2048 0 96 >"$out/windows-$mode.csv"
+    python3 benches/xavier/window_scores.py "$out/windows.csv" \
+        "$out/windows-stock.csv" "$out/windows-$mode.csv"
+done
+```
+
+For a short smoke test replace `0 96` with `0 2`. The comparison script requires the complete run. Scoring many outputs increases workspace requirements. The throughput table uses ordinary generation with separate timing and tracing.
+
+### Scoring the second half of a continuation
+
+The same 96 source and English excerpts support a different experiment. Each document starts with empty context. The target reads the first 2,048 tokens as a wide prompt, predicts the first continuation label from the last prompt logit, then reads the recorded continuation in batches of 16, stopping one position before its last label. This gives 2,048 next-token comparisons on the same history even if the models previously disagreed. It tests the linear target path without the draft tree. The first two excerpts also repeat the first narrow batch with its later input tokens changed. All earlier tested logits have to match byte for byte.
+
+From the fast environment, use the same model, batch size and input file in both commands. Provide an unused filename for each output. The analyzer checks document IDs, input hashes and every label, then resamples whole articles and source files separately.
+
+```bash
+(
+    unset GGML_CUDA_SM72_LT8_OUTLIERS GGML_CUDA_CUBLAS_COMPUTE_TYPE
+    export GGML_CUDA_SM72_LT8=0 GGML_CUDA_SM72_LT8_GLU=0 GGML_CUDA_SM72_Q4_ACC=3
+    build/bin/score_tail "$MODEL" "$out/windows.bin" 2048 0 96 >"$out/tail-fp16.csv"
+)
+(
+    unset GGML_CUDA_CUBLAS_COMPUTE_TYPE
+    export GGML_CUDA_SM72_LT8_OUTLIERS=7
+    build/bin/score_tail "$MODEL" "$out/windows.bin" 2048 0 96 >"$out/tail-balanced.csv"
+)
+python3 benches/xavier/tail_scores.py --control "$out/tail-fp16.csv" --candidate "$out/tail-balanced.csv"
+```
+
+Each scorer also supports half-open ranges such as `0 2` for a pilot. Supply all the CSVs for each mode after its flag. The analyzer requires all 96 documents by default. Use `--partial` only while checking progress.
 
 ## Coding with tools
 
