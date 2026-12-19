@@ -88,6 +88,21 @@ for lt in 1 2; do
 done
 ```
 
+## Single-token Q4_K kernel probes
+
+The [load sweep](stream_probe.cu) reads real GGUF rows at layer 8 and repeats the sweep in reverse order at layer 41. The [compact layout test](tight_probe.cu) checks several lossless layouts including interleaved gate and up projections. It rejects a deliberately corrupted final block. The inputs are deterministic Q8_1 vectors. The paired reference includes SwiGLU. The single reference isolates the same Q4_K dot and rounding order in a standalone kernel. Use a server comparison to measure the change from the normal llama.cpp dispatch.
+
+```bash
+for probe in stream_probe tight_probe; do
+    build/bin/"$probe" time "$MODEL" > "$probe.csv"
+    nsys profile --sample=none --cpuctxsw=none --trace=cuda,nvtx \
+        --capture-range=cudaProfilerApi --capture-range-end=stop -o "$probe" \
+        build/bin/"$probe" profile "$MODEL"
+done
+```
+
+Each timing is the median of eleven CUDA event measurements after three warmups. The separate replay records one launch sequence per NVTX label. Compare only launches within those ranges. Weight conversion in the compact sweep has its own `pack` label. Per-vector activation packing stays in the projection measurement. Rates use the nominal weight bytes for the selected format. A control with no packing reads the original 144-byte blocks. Validation-only `pack0` checks the headers and its nominal byte rate does not measure a full copy.
+
 ## Prefill kernels
 
 For these dense Q4_K matrices, the number of columns in the current activation matrix selects the path. It can be smaller than the server batch, especially on a final chunk or when only selected output rows are needed.
