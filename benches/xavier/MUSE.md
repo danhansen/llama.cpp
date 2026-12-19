@@ -43,6 +43,51 @@ LLAMA_DFLASH_TREE=0 python3 benches/xavier/muse_chat.py --model "$MODEL" --batch
 
 Use `LLAMA_DFLASH_TREE=0` with a draft for linear DFlash2. The tree requires all 15 draft positions. The setter for the proposal temperature only changes the branching policy. Leave it independent of the target sampling temperature.
 
+## Xavier measurements
+
+The prompts contain CUDA source followed by a programming question. The earlier fast preset used 512-token batches. The current version uses 2,048. We measured cold prompt evaluation inside a warm, single-slot server and replayed each test separately with Nsight Systems. The table uses the median of the timing samples. First output can include reasoning. For the two longest prompts only the newer preset was measured.
+
+| Prompt tokens | Earlier fast (tok/s) | Current fast (tok/s) | Change | Current time to first output | Trials per build |
+|---:|---:|---:|---:|---:|---:|
+| 512 | 237.82 | 253.76 | +6.7% | 2.02 s | 3 |
+| 2,048 | 228.12 | 287.72 | +26.1% | 7.12 s | 3 |
+| 4,096 | 216.04 | 275.01 | +27.3% | 14.90 s | 1 |
+| 8,192 | 196.28 | 264.41 | +34.7% | 30.99 s | 1 |
+| 16,384 | — | 248.51 | — | 65.95 s | 1 |
+| 32,640 | — | 226.50 | — | 144.14 s | 1 |
+
+At 2,048 tokens the profiled weight conversion time fell from 1.711 s to 0.385 s. The total prefill kernel count fell from 10,123 to 1,728. The two presets emitted the same first 32 tokens at every matched length.
+
+At a 2,048-token prompt, 411 large integer projections reached a median **19.17 TOPS** over three traces. This is **87.5%** of a 21.907 TOPS register-only measurement, and those projections occupied 74.1% of the profiled prefill interval. Feeding those same GEMMs perfectly while everything else stayed unchanged would increase prefill from about 288 to 317 tokens/s. The projection-only speed ceiling drops in importance as attention takes more time at longer contexts. These rates come from matrix dimensions and kernel durations. Hardware counters were unavailable on this driver.
+
+A 16-token verification pass spent 218.9 ms in 417 fused Q4_K projections. Those kernels delivered 3.875 useful TOPS, or 17.7% of the arithmetic ceiling. Even reading 14.91 GB of weights once per pass at the measured 106.59 GB/s would limit them to about 6.06 TOPS. A 4-token pass uses the same 16-column tiles with 12 columns of padding.
+
+The fast preset decoded at 22.08 tokens/s on a short C implementation, 24.97 on a Rust function and 11.03 on an English field report. The three responses totaled 2,818 tokens, including reasoning and stop tokens. They exactly matched the previous tree preset. Its respective rates were 22.43, 25.32 and 11.18 tokens/s. Each full answer was timed once, with its first 128 tokens separately verified under the profiler.
+
+## Reducing rounding error during prefill
+
+The switches above choose the fast path. For the Balanced preset, keep the same model, prompt batch and DFlash2 settings and add the following environment variable before starting the server.
+
+```bash
+GGML_CUDA_SM72_LT8_OUTLIERS=7 python3 benches/xavier/muse_chat.py \
+    --model "$MODEL" --draft "$DRAFT" --batch 2048 --timings --chat
+```
+
+The switch is a bitmask over the shared dimension K in eligible, unfused Q4_K projections. It is off by default. Bit 1 covers K from 8,193 through 20,480, bit 2 covers 2,048 through 4,096 and bit 4 covers 4,097 through 8,192. All existing alignment, tiling, device and size checks still apply. On this model, 1 covers feed-forward down, 3 adds attention output, and 7 includes attention query, key, value and gate matrices. Fused gate/up pairs, the alternate cuBLASLt layouts and narrow verification kernels keep their original path.
+
+A large activation can set a coarse INT8 step for an entire token. The correction packs ordinary channels against a smaller bound and stores the large values and their indices in a bounded list. The dense Tensor Core multiply receives a zero for each saved activation. Its output kernel includes each saved value once using FP32 multiply-add with the same quantized weight byte. Weight rounding is still present. If more than 64 values exceed the bound, the whole row falls back to its original scale. This preserves all channels.
+
+The bound is 10 times the row RMS for K above 8,192 and 6 times elsewhere. A positive integer `GGML_CUDA_SM72_LT8_SIGMA` overrides both for experiments. Leave it unset for Balanced. The two-word conversion creates an extra column view while packing the weights. Cached weights and the one-word layout use a separate transpose. Budget up to another M × K bytes for the current matrix plus the activation and correction scratch. Repeated projections of the same normalized input can share an extra packed view within one graph evaluation.
+
+In the [arithmetic check](check_outliers.cpp), each of eight input widths is tested at 129 and 256 tokens, with zero rows, varying weight scales, padding, sparse exceptions and overflow. The program compares sampled outputs with the CPU formula for the selected encoding and verifies deterministic replay. Build it with `benches/xavier/build.sh`, then run it with the prefill switches above.
+
+```bash
+for lt in 1 2; do
+    GGML_CUDA_SM72_LT8="$lt" GGML_CUDA_SM72_LT8_OUTLIERS=7 \
+        GGML_CUDA_SM72_LT8_SIGMA=0 build/bin/check_outliers
+done
+```
+
 ## Prefill kernels
 
 For these dense Q4_K matrices, the number of columns in the current activation matrix selects the path. It can be smaller than the server batch, especially on a final chunk or when only selected output rows are needed.
@@ -112,7 +157,7 @@ python3 benches/xavier/code_scores.py "$out/stock.csv" "$out/fast.csv"
 | Top 5 | 97.808% | 97.683% |
 | Perplexity on the reference answers | 1.54612 | 1.54776 |
 
-The two paths agreed on 98.64% of next-token choices. Of 120 differences, 41 lost a correct prediction, 40 gained one and 39 changed between two incorrect predictions. One of 6,798 stock predictions above 90% confidence changed, and it became correct. With 2,000 paired bootstrap draws over whole problems, the 95% interval for the change in top-1 accuracy was −0.205 to +0.171 percentage points. The corresponding relative change in perplexity was +0.106%, with an interval of −0.182% to +0.379%. Small changes are consistent with these data. A generation test is still needed because a sampled token affects later inputs.
+The two paths agreed on 98.64% of next-token choices. Of 120 differences, 41 lost a correct prediction, 40 gained one and 39 changed between two incorrect predictions. One of 6,798 stock predictions above 90% confidence changed, and it became correct. With 2,000 paired bootstrap draws over whole problems, the 95% interval for the change in top-1 accuracy was −0.205 to +0.171 percentage points. The corresponding relative change in perplexity was +0.106%, with an interval of −0.182% to +0.379%. Small changes are consistent with these data. A separate generation test measures the effect of feeding sampled tokens back into the model.
 
 ### Long context
 
@@ -128,6 +173,64 @@ build/bin/muse_history verify "$MODEL" "$out/source.cu" 2048 "$out/fast.f32" >"$
 python3 benches/xavier/history_scores.py "$out/stock-history.csv" "$out/stock.f32" \
     "$out/fast-history.csv" "$out/fast.f32"
 ```
+
+The direct and batched runs agreed on 1,028 of 1,040 sampled top choices, including all 835 choices above 90% confidence and all 520 samples in the second half. Stock got 927 right, fast got 925 and the relative perplexity change was −0.034%. The late samples were easier on this particular file. Unchanged top choices do not imply unchanged probabilities.
+
+For an additional control, leave quantization unchanged and repeat the fast run with `GGML_CUDA_SM72_IMMUTABLE_MIB=0`, `GGML_CUDA_SM72_RMS=0`, `GGML_CUDA_SM72_WINDOW=0` and `GGML_CUDA_SM72_SWIZZLE=0`. Use a fresh logit filename. These two runs produced identical files across all 210,129,920 FP32 values. This isolates just those four switches. The same comparison on the shorter coding prompts produced identical score files.
+
+### Draft capacity
+
+A DFlash2 block has an anchor and a fixed set of masks. If the complete block would exceed the draft context, the server finishes the sequence on the target. At the exact context limit llama-server can still mark an answer truncated even when it has emitted the requested count. Check the streamed token IDs, the reported count and the termination reason together.
+
+Use the same CUDA source file as in the history test. The test launches a one-slot server with 512 positions. It checks the last 1, 2, 3, 8, 14, 15, 16, 17, 18, 24, 32, 33, 64 and 128 positions and prints a digest of each response. Keep the switches from the fast preset set. With the patch all 14 requests terminated correctly, without the previous 83 failed draft calls. The 375 emitted tokens were unchanged. In a second test at 32,640 input tokens and 128 output tokens, the patch removed eight failed draft calls and reproduced all the output IDs.
+
+```bash
+python3 benches/xavier/check_dflash_limit.py --model "$MODEL" --draft "$DRAFT" --source "$out/source.cu"
+```
+
+
+### How often did generated code pass?
+
+On one greedy run per problem, comparing stock direct sampling to the optimized DFlash2 preset, the results were as follows.
+
+| Checks | Stock | Fast | Passed only by stock | Passed only by fast |
+|---|---:|---:|---:|---:|
+| HumanEval | 162 / 164 | 163 / 164 | 0 | 1 |
+| Local extended tests | 153 / 164 | 154 / 164 | 1 | 2 |
+
+The original tasks and the extended checks used the same 164 generated answers per server. The servers produced 76 identical Python implementations. The 95% paired bootstrap interval on the extended pass rate change was −1.22 to +3.05 percentage points. The measured gain of one problem is too small to infer an advantage. Problem 163 illustrates a real tradeoff. The fast answer filtered a large integer range instead of first bounding the search to the digits 0–9, exceeding the CPU quota on a single test case. Stock failed the triple-counting problem and the extra literal-space sorting tests which fast passed.
+
+These are local checks on familiar, public questions. The evaluator extracted a single final Python block and ran it with the original tests in an offline sandbox. The [HumanEval+ inputs](https://github.com/evalplus/humanevalplus_release/releases/tag/v0.1.10) were separately compared with the published functions. The harness used a residual check for polynomial roots and consistent left-to-right floating-point summation for that problem, where native Python 3.15 summation also failed on the reference. The extended check has 124,253 inputs in total. A CPU budget of three seconds applied per isolated process. Groups hitting the limit were divided into smaller groups down to one input. All 164 references passed and deliberately broken functions failed. The reference functions themselves have ambiguous edge cases. These numbers should not be compared directly with an EvalPlus leaderboard.
+
+A second run with the final draft-capacity guard reproduced all 164 optimized answers exactly, including the one incomplete answer. Both servers hit the 1,536-token limit on problem 145. With a 4,096-token cap, stock finished in 1,646 tokens and fast in 2,025. Both passed all checks, with the same 1,536-token prefix as their respective initial runs. The table retains the original limit.
+
+### Greedy task generation
+
+Run the prompt-only collector with an unmodified `llama-server` and the server on this branch. Save the [pinned OpenAI benchmark](https://github.com/openai/human-eval/blob/b9453e8f1865df0a0057a1383767caa400acfbcf/data/HumanEval.jsonl.gz) as a local gzip file and set `HUMAN` to its path. The preparation step verifies the hash and exports just the problem descriptions. Keep the CUDA settings above for the optimized run. Use the original model and stock libraries for the control. Start from a fresh `out` directory or use the paths from the previous section.
+
+```bash
+python3 benches/xavier/muse_answers.py --prepare "$HUMAN" --prompts "$out/questions.json"
+LD_LIBRARY_PATH="$STOCK:${LD_LIBRARY_PATH:-}" LLAMA_DFLASH_TREE=0 \
+    python3 benches/xavier/muse_answers.py --server "$STOCK/llama-server" --model "$MODEL" \
+        --batch 512 --prompts "$out/questions.json" --out "$out/direct"
+python3 benches/xavier/muse_answers.py --model "$MODEL" --draft "$DRAFT" \
+    --batch 2048 --prompts "$out/questions.json" --out "$out/tree"
+```
+
+The collector uses the embedded low-effort chat template, one fresh prompt per task, greedy selection, a default budget of 1,536 tokens and no prompt caching. Use `--tasks 3 7 10` on both runs for a short check. The output directories contain `metadata.jsonl`, `solutions.jsonl` and `trace.ids`. Verify matching prompt hashes before scoring. A complete answer must have one Python code block in the final channel. Missing or truncated responses count as failures. The collector never executes the solutions. Treat the files as untrusted code. Use an offline sandbox for any functional tests.
+
+### Replay generated tokens
+
+To test speculation independently of prompt difficulty, feed the same tree output to each target. Each row of the input contains one increasing case number, the prompt length, the response length, then all prompt IDs and response IDs in order. The scorer forces the saved token on the next step even after a disagreement. Each CSV row reports the emitted token's rank, the difference to the best logit, and the probabilities of both choices. This catches an unexpected preference for a low-probability token even when aggregate task accuracy is similar.
+
+```bash
+LD_LIBRARY_PATH="$STOCK:${LD_LIBRARY_PATH:-}" \
+    build/bin/replay_tokens "$MODEL" 512 1 "$out/tree/trace.ids" >"$out/stock-direct.csv"
+build/bin/replay_tokens "$MODEL" 2048 1 "$out/tree/trace.ids" >"$out/fast-direct.csv"
+build/bin/replay_tokens "$MODEL" 2048 16 "$out/tree/trace.ids" >"$out/fast-linear.csv"
+```
+
+Replaying every generated token in a complete direct run can be slow. The width-16 command performs batched teacher forcing without any proposals or branches. It shares the target arithmetic with most verifier passes. It does not reproduce the exact branch layout in the server.
 
 ## Coding with tools
 
