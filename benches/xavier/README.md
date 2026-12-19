@@ -30,6 +30,8 @@ build/bin/llama-server -m "$MODEL" -ngl 99 -lm dio -lzm on -fit off \
     --spec-type draft-mtp --spec-draft-n-min 1 --spec-draft-n-max 2 --spec-draft-p-min 0
 ```
 
+For the Qwen4 prefill breakdown and the controlled expert replay, see [Qwen4 routing and grouped products](QWEN_PREFILL.md).
+
 ## Isolated attention checks
 
 The index test checks both output arrays against an independent CPU implementation, including holes, partial groups, exceptional scores and duplicate picks. The attention test collects the fifth attention layer on a fixed source file, then reuses the inputs and live rows for each dispatch. The large binary captures stay in the scratch directory. Callback recording changes the execution schedule. Only the subsequent replay is timed.
