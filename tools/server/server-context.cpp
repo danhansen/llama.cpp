@@ -1,5 +1,7 @@
 #include "server-context.h"
 #include <atomic>
+#include <future>
+#include <dlfcn.h>
 #include <thread>
 #include "base64.hpp"
 #include "server-chat.h"
@@ -4960,6 +4962,38 @@ private:
             has_output |= batch.tokens[i].output;
         }
 
+        // Stage one future prompt batch without reading or writing any KV
+        // state. A local future joins before the batch releases its model.
+        using hint_fn=int (*)(const llama_model *,const llama_token *,int,int);
+        static const auto hint=(hint_fn)dlsym(RTLD_DEFAULT,"sm72_hint_text");
+        std::future<std::pair<int,int64_t>> upcoming;
+        int offset_hint=0,tokens_hint=0;
+        if (hint && slots.size()==1 && off==0 && n_batch>=128 && n_batch<=4096 &&
+                batch.view.size()>=128 && !batch.has_embd() && !has_output) {
+            auto &one=slots.front();
+            if(one.task && one.state==SLOT_STATE_PROCESSING_PROMPT){
+                const int start=one.prompt.n_tokens();
+                const int limit=std::min<int>(start+n_batch,one.task->n_tokens());
+                if(start>=32 && limit>start){
+                    try {
+                        std::vector<llama_token> text;
+                        text.reserve(limit-start+32);
+                        for(int i=start-32;i<limit;++i)text.push_back(one.task->tokens[i]);
+                        offset_hint=start;
+                        tokens_hint=limit-start;
+                        const llama_model *m=model_tgt;
+                        upcoming=std::async(std::launch::async,[m,v=std::move(text)]{
+                            const int64_t t=ggml_time_us();
+                            const int rows=hint(m,v.data(),(int)v.size(),32);
+                            return std::make_pair(rows,ggml_time_us()-t);
+                        });
+                    } catch (const std::exception &) {
+                        SRV_WRN("%s","SM72 page lookahead unavailable\n");
+                    }
+                }
+            }
+        }
+
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
@@ -4969,6 +5003,12 @@ private:
                 llama_synchronize(ctx_tgt);
             }
         });
+        if(upcoming.valid()){
+            const int64_t t=ggml_time_us();
+            const auto result=upcoming.get();
+            SRV_INF("SM72 next PLE start=%d tokens=%d rows=%d worker_us=%lld join_us=%lld\n",
+                    offset_hint,tokens_hint,result.first,(long long)result.second,(long long)(ggml_time_us()-t));
+        }
 
         if (ret != 0) {
             {

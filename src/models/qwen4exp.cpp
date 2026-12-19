@@ -8,6 +8,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <limits>
+#include <mutex>
 
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
 static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
@@ -1717,6 +1718,89 @@ public:
     std::vector<llama_token> prev;
 };
 
+// A completion can race the preceding set_input on another thread.
+// Keep at most two row lists. The foreground graph always computes its
+// own indices and only consumes an advisory hint on a full match.
+namespace sm72_completed_hints {
+struct event {
+    uintptr_t table = 0;
+    std::vector<int32_t> rows;
+};
+static std::mutex guard;
+static event completed[2];
+static unsigned slot=0;
+static void publish(const ggml_tensor *t,std::vector<int32_t> &&ids) {
+    std::lock_guard<std::mutex> lock(guard);
+    auto &e=completed[slot++%2];
+    e.table=reinterpret_cast<uintptr_t>(t->data);
+    e.rows=std::move(ids);
+}
+static bool consume(const ggml_tensor *t,const std::vector<int32_t> &ids) {
+    std::lock_guard<std::mutex> lock(guard);
+    for (auto &e:completed) {
+        if(e.table==reinterpret_cast<uintptr_t>(t->data) && e.rows==ids) {
+            e.table=0;
+            e.rows.clear();
+            return true;
+        }
+    }
+    return false;
+}
+}
+
+// Optional private server call. It can read the model and hint pages
+// for a future, contiguous text segment. The actual embedding indices are
+// always computed by the original graph input, using the live KV state.
+extern "C" __attribute__((visibility("default"))) int sm72_hint_text(
+        const llama_model *model,const llama_token *tokens,int size,int first) noexcept {
+    if(!model || !tokens || model->arch!=LLM_ARCH_QWEN4EXP || first<0 ||
+            first>=size || size-first>4096 || first>32)return 0;
+    const auto &h=model->hparams;
+    const auto *ple=model->per_layer_tok_embd;
+    if(!ple || !model->can_prefetch.count(ple) || !ple->data || !ple->buffer ||
+            !ggml_backend_buffer_is_host(ple->buffer) || h.ple_n_heads==0 ||
+            h.ple_ngram_size<2 || first+1<(int)h.ple_ngram_size ||
+            (h.ple_ngram_size-1)*h.ple_heads_per_ngram!=h.ple_n_heads)return 0;
+    try {
+        std::vector<int32_t> idx;
+        idx.reserve((size-first)*h.ple_n_heads);
+        const int eos=(int)h.ple_eos_token_id;
+        for(int i=first;i<size;++i) {
+            if(tokens[i]<0)return 0;
+            uint64_t mixed=uint64_t(tokens[i])*h.ple_layer_multipliers[0];
+            bool cut=false;
+            for(uint32_t j=1;j<h.ple_ngram_size;++j){
+                const int t=tokens[i-j];
+                cut=cut||t<0||t==eos;
+                mixed^=uint64_t(cut?eos:t)*h.ple_layer_multipliers[j];
+                for(uint32_t g=0;g<h.ple_heads_per_ngram;++g){
+                    const int head=(j-1)*h.ple_heads_per_ngram+g;
+                    if(!h.ple_head_vocab_sizes[head])return 0;
+                    const uint64_t row=mixed%h.ple_head_vocab_sizes[head]+h.ple_head_offsets[head];
+                    if(row>=uint64_t(ple->ne[1]) || row>INT32_MAX)return 0;
+                    idx.push_back((int32_t)row);
+                }
+            }
+        }
+        // The mapping is immutable for the whole server call. Hints alone
+        // can return before reads complete. Touch the ends of each short row
+        // on this worker to complete any pending faults outside the model path.
+        llama_prefetch_rows(ple,idx.data(),idx.size());
+        const size_t bytes=ggml_row_size(ple->type,ple->ne[0]);
+        const auto *p=(const volatile unsigned char *)ple->data;
+        for(int32_t row:idx){
+            const size_t pos=size_t(row)*ple->nb[1];
+            (void)p[pos];
+            (void)p[pos+bytes-1];
+        }
+        const int count=int(idx.size());
+        if(size-first>=128) sm72_completed_hints::publish(ple,std::move(idx));
+        return count;
+    } catch(...) {
+        return 0;
+    }
+}
+
 void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
     const auto & hparams = model.hparams;
 
@@ -1795,7 +1879,11 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
 
         const bool prefetch = model.can_prefetch.count(ple);
         if (prefetch) {
-            llama_prefetch_rows(ple, idx.data(), idx.size());
+            const int64_t t=n_tokens>=128?ggml_time_us():0;
+            const bool ready=t && sm72_completed_hints::consume(ple,idx);
+            if(!ready) llama_prefetch_rows(ple, idx.data(), idx.size());
+            if(t)LLAMA_LOG_INFO("SM72 synchronous PLE hints tokens=%d rows=%zu us=%lld ready=%d\n",
+                                 int(n_tokens),idx.size(),(long long)(ggml_time_us()-t),int(ready));
         }
     }
 
