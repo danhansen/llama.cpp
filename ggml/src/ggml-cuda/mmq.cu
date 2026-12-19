@@ -166,6 +166,278 @@ static __global__ void __launch_bounds__(128, 3) sm72_merged_mma(
 }
 #endif
 
+#if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#include <mma.h>
+// Native signed INT8 IMMA on Xavier. The lane mapping is specific to
+// SM72 and is checked by check_imma.cu on this pinned CUDA 12.6 build.
+static __device__ __forceinline__ unsigned sm72_pack4_rn(float4 a, float inv) {
+    const int x=__float2int_rn(a.x*inv), y=__float2int_rn(a.y*inv);
+    const int z=__float2int_rn(a.z*inv), w=__float2int_rn(a.w*inv);
+    unsigned p;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 720
+    asm("cvt.pack.sat.s8.s32.b32 %0, %1, %2, 0;" : "=r"(p) : "r"(w),"r"(z));
+    asm("cvt.pack.sat.s8.s32.b32 %0, %1, %2, %0;" : "+r"(p) : "r"(y),"r"(x));
+#else
+    p=(x&255u) | (y&255u)<<8 | (z&255u)<<16 | (w&255u)<<24;
+#endif
+    return p;
+}
+
+// One group of 8 lanes quantizes one 32-value block. Coalesce two
+// successive 16-wide fragments into one uint2 load per lane. Q5 needs
+// both d and d*sum(q), Q6 only d. Scales remain F32.
+template<bool Offset>
+static __global__ void sm72_imma_token(
+        const float4 * __restrict__ x, const int * __restrict__ src_map,
+        uint2 * __restrict__ values, float2 * __restrict__ scales, int k, int n) {
+    const int i=blockIdx.x*128+threadIdx.x;
+    const int col=blockIdx.y*4+threadIdx.y;
+    if (col>=n) return;
+    const int source=src_map?src_map[col]:col;
+    const float4 v=x[source*(k/4)+i];
+    float a=fmaxf(fmaxf(fabsf(v.x),fabsf(v.y)),fmaxf(fabsf(v.z),fabsf(v.w)));
+#pragma unroll
+    for(int l=4;l>=1;l/=2)a=fmaxf(a,__shfl_xor_sync(0xffffffffu,a,l,8));
+    const unsigned b=sm72_pack4_rn(v,a==0.f?0.f:__fdiv_rn(127.f,a));
+    const unsigned c=__shfl_xor_sync(0xffffffffu,b,4);
+    const int target=col*(k/32)+i/8;
+    if constexpr (Offset) {
+        const unsigned adj=__shfl_xor_sync(0xffffffffu,b,1);
+        if ((i&1)==0) values[target*4+((i%8)/2)]=make_uint2(b,adj);
+    } else if ((i&4)==0) values[target*4+(i%4)]=make_uint2(b,c);
+    int sum=0;
+    if constexpr (Offset) {
+        sum=__dp4a(int(b),0x01010101,0);
+        sum=__dp4a(int(c),0x01010101,sum);
+        sum+=__shfl_xor_sync(0xffffffffu,sum,2);
+        sum+=__shfl_xor_sync(0xffffffffu,sum,1);
+    }
+    if (i%8==0) {
+        const float d=a*(1.f/127.f);
+        scales[target]=make_float2(d,sum*d);
+    }
+}
+
+// Quantize the real H columns once. Gather packed values for the
+// selected experts instead of rereading each float activation eight times.
+template<bool Offset>
+static __global__ void sm72_imma_gather(
+        const uint2 * __restrict__ raw,const float2 * __restrict__ coeff,
+        const int * __restrict__ src_map,const ggml_cuda_mm_id_tile_spec * __restrict__ tiles,
+        uint4 * __restrict__ y,float * __restrict__ scales,int parts) {
+    const auto spec=tiles[blockIdx.y/parts];
+    if (spec.col_low>=spec.col_high) return;
+    if (parts==2 && (blockIdx.y%2) && spec.col_high-spec.col_low<=16) return;
+    const int lane=threadIdx.x,row=lane/4;
+    const int k=blockIdx.x*4+threadIdx.y;
+    const int first=spec.col_low+(blockIdx.y%parts)*16+row;
+    const int a=src_map[min(first,spec.col_high-1)]*64+k;
+    const int b=src_map[min(first+8,spec.col_high-1)]*64+k;
+    const uint2 p=raw[a*4+lane%4],q=raw[b*4+lane%4];
+    const int pos=blockIdx.y*64+k;
+    y[pos*32+lane]=make_uint4(p.x,p.y,q.x,q.y);
+    if ((lane&3)==0) {
+        const int idx=pos*(Offset?32:16)+4*(row/2)+row%2;
+        const float2 f=coeff[a],h=coeff[b];
+        scales[idx]=f.x;scales[idx+2]=h.x;
+        if constexpr(Offset) {scales[idx+16]=f.y;scales[idx+18]=h.y;}
+    }
+}
+
+// Fuse the route gather, quantization and the Tensor Core lane layout.
+// One CTA prepares [K=32, N=16]. Rows separated by eight columns go
+// in the same 16-byte word. A warp later reads a contiguous 512 bytes.
+// Duplicating a token across its selected experts trades extra writes
+// here for eliminating indirect reads over all 512 or 2048 output rows.
+template<bool Offset>
+static __global__ void sm72_imma_quantize(
+        const float4 * __restrict__ x, const int * __restrict__ src_map,
+        const ggml_cuda_mm_id_tile_spec * __restrict__ tiles,
+        uint4 * __restrict__ values, float * __restrict__ scales, int k, int parts) {
+    const auto spec=tiles[blockIdx.y/parts];
+    if (spec.col_low>=spec.col_high) return;
+    const int lane=threadIdx.x;
+    if (parts==2 && (blockIdx.y%2) && spec.col_high-spec.col_low<=16) return;
+    const int pair=2*threadIdx.y+lane/16;
+    const int high=(lane>>3)&1;
+    const int col=pair+high*8+16*(blockIdx.y%parts);
+    const int source=src_map[min(spec.col_low+col,spec.col_high-1)];
+    const float4 v=x[source*(k/4)+blockIdx.x*8+lane%8];
+    float a=fmaxf(fmaxf(fabsf(v.x),fabsf(v.y)),fmaxf(fabsf(v.z),fabsf(v.w)));
+#pragma unroll
+    for(int l=4;l>=1;l/=2)a=fmaxf(a,__shfl_xor_sync(0xffffffffu,a,l,8));
+    const unsigned b=sm72_pack4_rn(v,a==0.f?0.f:__fdiv_rn(127.f,a));
+    const unsigned c=__shfl_xor_sync(0xffffffffu,b,4);
+    const unsigned h=__shfl_xor_sync(0xffffffffu,b,8);
+    const unsigned g=__shfl_xor_sync(0xffffffffu,c,8);
+    const int pos=blockIdx.y*(k/32)+blockIdx.x;
+    if ((lane&12)==0) values[pos*32+pair*4+(lane%4)]=make_uint4(b,c,h,g);
+    int sum=0;
+    if constexpr (Offset) {
+        sum=__dp4a(int(b),0x01010101,0);
+        sum=__dp4a(int(c),0x01010101,sum);
+        sum+=__shfl_xor_sync(0xffffffffu,sum,2);
+        sum+=__shfl_xor_sync(0xffffffffu,sum,1);
+    }
+    if (lane%8==0) {
+        const float d=a*(1.f/127.f);
+        const int idx=pos*(Offset?32:16)+4*threadIdx.y+2*high+lane/16;
+        scales[idx]=d;
+        if constexpr (Offset) scales[idx+16]=sum*d;
+    }
+}
+
+static __device__ __forceinline__ unsigned sm72_s8s(const block_q6_K &w, int s, int p) {
+    const unsigned lo=sm72_load4(w.ql+(s/4)*64+(s%2)*32+p);
+    const unsigned hi=sm72_load4(w.qh+(s/4)*32+p);
+    const unsigned q=((lo>>(4*((s/2)%2)))&0x0f0f0f0fu)|(((hi>>(2*(s%4)))&0x03030303u)<<4);
+    // q in [0,63]. Add a guard in each byte so there is no borrow
+    // across lanes. Flip that guard to encode signed q - 32.
+    return ((q|0x80808080u)-0x20202020u)^0x80808080u;
+}
+static __device__ __forceinline__ unsigned sm72_s8s(const block_q5_K &w, int s, int p) {
+    static_assert(sizeof(block_q5_K)==176 && offsetof(block_q5_K,qs)%4==0 && offsetof(block_q5_K,qh)%4==0);
+    const unsigned lo=*(const unsigned *)(w.qs+(s/2)*32+p);
+    const unsigned hi=*(const unsigned *)(w.qh+p);
+    return ((lo>>(4*(s%2)))&0x0f0f0f0fu)|(((hi>>s)&0x01010101u)<<4);
+}
+// Group consecutive pairs of words within each Q5 K=32 subblock.
+// Q6 has two different weight coefficients and keeps the usual order.
+static __device__ __forceinline__ uint2 sm72_q5_words8(const block_q5_K &w,int s,int p) {
+    const uint2 lo=*(const uint2 *)(w.qs+(s/2)*32+p);
+    const uint2 hi=*(const uint2 *)(w.qh+p);
+    return make_uint2(((lo.x>>(4*(s%2)))&0x0f0f0f0fu)|(((hi.x>>s)&0x01010101u)<<4),
+                      ((lo.y>>(4*(s%2)))&0x0f0f0f0fu)|(((hi.y>>s)&0x01010101u)<<4));
+}
+static __device__ __forceinline__ int2 sm72_q5_factors(const block_q5_K &w,int s) {
+    const int d=s<4?w.scales[s]&63:(w.scales[s+4]&15)|((w.scales[s-4]>>6)<<4);
+    const int m=s<4?w.scales[s+4]&63:(w.scales[s+4]>>4)|((w.scales[s]>>6)<<4);
+    return make_int2(d,m);
+}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 720
+using sm72_acc8 = nvcuda::wmma::fragment<nvcuda::wmma::accumulator,16,16,16,int>;
+static __device__ __forceinline__ void sm72_imma_k16(sm72_acc8 &acc,
+        unsigned a0,unsigned a1,unsigned b0,unsigned b1) {
+    using namespace nvcuda::wmma;
+    fragment<matrix_a,16,16,16,signed char,row_major> a;
+    fragment<matrix_b,16,16,16,signed char,col_major> b;
+    static_assert(a.num_elements==8 && b.num_elements==8 && sm72_acc8::num_elements==8);
+    memcpy(a.x,&a0,4); memcpy(a.x+4,&a1,4);
+    memcpy(b.x,&b0,4); memcpy(b.x+4,&b1,4);
+    mma_sync(acc,a,b,acc);
+}
+#endif
+
+template<typename W,int J,bool Pair>
+static __global__ void __launch_bounds__(128,3) sm72_imma_moe(
+        const W * __restrict__ w, const W * __restrict__ gate,
+        const uint4 * __restrict__ y, const float4 * __restrict__ scales,
+        const int * __restrict__ dst_ids,
+        const ggml_cuda_mm_id_tile_spec * __restrict__ tiles, float * __restrict__ dst,
+        int k, int m, int tile_parts) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 720
+    const auto spec=tiles[blockIdx.y];
+    if (spec.col_low>=spec.col_high) return;
+    const int count=spec.col_high-spec.col_low;
+    // A partial 32-column tile that fits in 16 columns has an
+    // independent launch, with fewer loads and accumulators.
+    if constexpr (J==32) { if (count<=16) return; }
+    else { if (count>16) return; }
+    constexpr int Parts=J/16;
+    constexpr bool q6=std::is_same_v<std::remove_cv_t<W>,block_q6_K>;
+    static_assert(J==16 || J==32);
+    const int lane=threadIdx.x, p=(lane%4)*4;
+    const int row=(blockIdx.x*4+threadIdx.y)*(Pair?8:16)+lane/4;
+    const int blocks=k/256, base=(spec.expert*m+row)*blocks;
+    const W *x0=w+base, *x1=Pair?gate+base:w+base+8*blocks;
+    float result[Parts][2][4]={};
+    for(int ib=0;ib<blocks;++ib) {
+        const W &a=x0[ib],&b=x1[ib];
+        float dot[Parts][2][4]={},bias[Parts][2][4]={};
+#pragma unroll 8
+        for(int s=0;s<8;++s) {
+            unsigned lo0,lo1,hi0,hi1;
+            if constexpr (!q6 && Pair) {
+                const auto u=sm72_q5_words8(a,s,2*p);
+                const auto v=sm72_q5_words8(b,s,2*p);
+                lo0=u.x;lo1=v.x;hi0=u.y;hi1=v.y;
+            } else {
+                lo0=sm72_s8s(a,s,p);lo1=sm72_s8s(b,s,p);
+                hi0=sm72_s8s(a,s,16+p);hi1=sm72_s8s(b,s,16+p);
+            }
+            int2 coeff[2];
+            if constexpr (q6) {
+                coeff[0]=make_int2(a.scales[2*s],a.scales[2*s+1]);
+                coeff[1]=make_int2(b.scales[2*s],b.scales[2*s+1]);
+            } else {
+                coeff[0]=sm72_q5_factors(a,s);
+                coeff[1]=sm72_q5_factors(b,s);
+            }
+            const int pos=ib*8+s;
+#pragma unroll
+            for(int j=0;j<Parts;++j) {
+                const int index=(blockIdx.y*tile_parts+j)*(k/32)+pos;
+                const uint4 data=y[index*32+lane];
+                const int offset=index*(q6?4:8)+lane%4;
+                const float4 factors=scales[offset];
+                const float ds[4]={factors.x,factors.y,factors.z,factors.w};
+                float4 sums={};
+                if constexpr (!q6) sums=scales[offset+4];
+                const float ss[4]={sums.x,sums.y,sums.z,sums.w};
+                sm72_acc8 v,u;
+                nvcuda::wmma::fill_fragment(v,0);
+                sm72_imma_k16(v,lo0,lo1,data.x,data.z);
+                if constexpr (q6) {
+                    nvcuda::wmma::fill_fragment(u,0);
+                    sm72_imma_k16(u,hi0,hi1,data.y,data.w);
+                } else {
+                    sm72_imma_k16(v,hi0,hi1,data.y,data.w);
+                }
+#pragma unroll
+                for(int c=0;c<4;++c) {
+#pragma unroll
+                    for(int r=0;r<2;++r) {
+                        const int e=(c/2)*4+2*r+c%2;
+                        int val=v.x[e]*coeff[r].x;
+                        if constexpr (q6) val+=u.x[e]*coeff[r].y;
+                        else bias[j][r][c]+=ss[c]*coeff[r].y;
+                        dot[j][r][c]+=ds[c]*val;
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for(int r=0;r<2;++r) {
+            const W &wt=r?b:a;
+#pragma unroll
+            for(int j=0;j<Parts;++j) {
+#pragma unroll
+                for(int c=0;c<4;++c) {
+                    if constexpr (q6) result[j][r][c]+=__half2float(wt.d)*dot[j][r][c];
+                    else result[j][r][c]+=__low2float(wt.dm)*dot[j][r][c]-__high2float(wt.dm)*bias[j][r][c];
+                }
+            }
+        }
+    }
+#pragma unroll
+    for(int j=0;j<Parts;++j) {
+#pragma unroll
+        for(int c=0;c<4;++c) {
+            const int col=j*16+(c/2)*8+2*(lane%4)+c%2;
+            if (col<count) {
+                float *out=dst+dst_ids[spec.col_low+col]*m+row;
+                if constexpr (Pair) out[0]=result[j][0][c]*ggml_cuda_op_silu_single(result[j][1][c]);
+                else { out[0]=result[j][0][c]; out[8]=result[j][1][c]; }
+            }
+        }
+    }
+#else
+    NO_DEVICE_CODE;
+#endif
+}
+#endif
+
 static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream, const ggml_prec prec_src1) {
     switch (args.type_x) {
         case GGML_TYPE_Q1_0:
@@ -415,17 +687,66 @@ void ggml_cuda_mul_mat_q(
     static const int width72 = std::getenv("GGML_CUDA_SM72_WIDTH") ? std::atoi(std::getenv("GGML_CUDA_SM72_WIDTH")) : 0;
     const bool use_mma72 = expert_72 && (mma72 & (ne00==512 ? 4 : src0->type==GGML_TYPE_Q5_K ? 1 : 2));
     if (use_mma72) {
-        const int J = width72 ? width72 : ne12 > 512 ? 32 : 16;
+        const int J = width72 ? width72 : ne12 > 256 ? 32 : 16;
         GGML_ASSERT(J==8 || J==16 || J==32);
         const int n = ne12*8;
         const int ntiles = ggml_cuda_mm_ids_n_tiles(ne02,n,J);
         ggml_cuda_pool_alloc<int32_t> src_map(ctx.pool(),n), dst_map(ctx.pool(),n);
         ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> tiles(ctx.pool(),ntiles);
         const int n_pack = gate ? int(ne12) : n;
-        ggml_cuda_pool_alloc<uint2> packed(ctx.pool(),size_t(n_pack)*ne00/4);
-        if (!gate) CUDA_CHECK(cudaMemsetAsync(src_map.get(),0,n*sizeof(int),stream));
+        static const int masks = std::getenv("GGML_CUDA_SM72_INT8") ? std::atoi(std::getenv("GGML_CUDA_SM72_INT8")) : 7;
+        const bool int8_path=J>=16 && !(uintptr_t(src0_d)&7u) && (!gate || !(uintptr_t(gate->data)&7u)) && (masks & (ne00==512 ? 4 : src0->type==GGML_TYPE_Q5_K ? 1 : 2));
+        ggml_cuda_pool_alloc<uint2> packed(ctx.pool(),int8_path ? size_t(ntiles)*J*ne00/8 : size_t(n_pack)*ne00/4);
+        if (!gate && !int8_path) CUDA_CHECK(cudaMemsetAsync(src_map.get(),0,n*sizeof(int),stream));
         ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data,src_map.get(),dst_map.get(),tiles.get(),
             ne02,ne12,8,ne11,J,ids->nb[1]/sizeof(int),ne11,false,dst_d,ne0,s1,s2,dst->type,stream);
+        if (int8_path) {
+            const int parts=J/16;
+            const bool q5=src0->type==GGML_TYPE_Q5_K;
+            ggml_cuda_pool_alloc<float> factors(ctx.pool(),size_t(ntiles)*J*ne00/32*(q5?2:1));
+            const dim3 quant_grid(ne00/32,ntiles*parts), quant_block(32,4);
+            const auto *input=(const float4 *)src1->data;
+            auto *codes=(uint4 *)packed.get();
+            if (gate && ne00==2048) {
+                ggml_cuda_pool_alloc<uint2> raw(ctx.pool(),size_t(ne12)*2048/8);
+                ggml_cuda_pool_alloc<float2> meta(ctx.pool(),size_t(ne12)*2048/32);
+                auto prepare=[&](auto kind){
+                    constexpr bool Offset=decltype(kind)::value;
+                    sm72_imma_token<Offset><<<dim3(4,(ne12+3)/4),dim3(128,4),0,stream>>>(
+                        input,nullptr,raw.get(),meta.get(),2048,ne12);
+                    sm72_imma_gather<Offset><<<dim3(16,ntiles*parts),dim3(32,4),0,stream>>>(
+                        raw.get(),meta.get(),src_map.get(),tiles.get(),codes,factors.get(),parts);
+                };
+                if (q5)prepare(std::true_type{});else prepare(std::false_type{});
+            } else if (q5) {
+                sm72_imma_quantize<true><<<quant_grid,quant_block,0,stream>>>(
+                    input,src_map.get(),tiles.get(),codes,factors.get(),ne00,parts);
+            } else {
+                sm72_imma_quantize<false><<<quant_grid,quant_block,0,stream>>>(
+                    input,src_map.get(),tiles.get(),codes,factors.get(),ne00,parts);
+            }
+            const auto run8 = [&](auto *weights, auto width) {
+                constexpr int W=decltype(width)::value;
+                using Data=std::remove_pointer_t<decltype(weights)>;
+                if (gate) {
+                    sm72_imma_moe<Data,W,true><<<dim3(ne01/32,ntiles),dim3(32,4),0,stream>>>(
+                        weights,(const Data *)gate->data,codes,(const float4 *)factors.get(),
+                        dst_map.get(),tiles.get(),(float *)dst_d,ne00,ne01,parts);
+                } else {
+                    sm72_imma_moe<Data,W,false><<<dim3(ne01/64,ntiles),dim3(32,4),0,stream>>>(
+                        weights,nullptr,codes,(const float4 *)factors.get(),
+                        dst_map.get(),tiles.get(),(float *)dst_d,ne00,ne01,parts);
+                }
+            };
+            const auto run_type = [&](auto *weights) {
+                run8(weights,std::integral_constant<int,16>{});
+                if (J==32) run8(weights,std::integral_constant<int,32>{});
+            };
+            if (src0->type==GGML_TYPE_Q5_K) run_type((const block_q5_K *)src0_d);
+            else run_type((const block_q6_K *)src0_d);
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
         sm72_pack_mma<<<dim3(ne00/128,(n_pack+15)/16),dim3(32,16),0,stream>>>(
             (const float4 *) src1->data,gate ? nullptr : src_map.get(),packed.get(),ne00,n_pack);
         const auto launch = [&](auto *weights, auto width) {
