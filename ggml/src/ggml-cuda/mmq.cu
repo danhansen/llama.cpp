@@ -3,6 +3,7 @@
 #include "mmq-config.cuh"
 #include "quantize.cuh"
 #include "mmid.cuh"
+#include "sm72-moe.cuh"
 #include "unary.cuh"
 #include <cstdlib>
 
@@ -219,22 +220,23 @@ static __global__ void sm72_imma_token(
 }
 
 // Quantize the real H columns once. Gather packed values for the
-// selected experts instead of rereading each float activation eight times.
-template<bool Offset>
+// selected experts instead of rereading each float activation per route.
+template<bool Offset, int FixedGroups>
 static __global__ void sm72_imma_gather(
         const uint2 * __restrict__ raw,const float2 * __restrict__ coeff,
         const int * __restrict__ src_map,const ggml_cuda_mm_id_tile_spec * __restrict__ tiles,
         uint4 * __restrict__ y,float * __restrict__ scales,int parts) {
+    const int groups = FixedGroups ? FixedGroups : int(gridDim.x)*4;
     const auto spec=tiles[blockIdx.y/parts];
     if (spec.col_low>=spec.col_high) return;
     if (parts==2 && (blockIdx.y%2) && spec.col_high-spec.col_low<=16) return;
     const int lane=threadIdx.x,row=lane/4;
     const int k=blockIdx.x*4+threadIdx.y;
     const int first=spec.col_low+(blockIdx.y%parts)*16+row;
-    const int a=src_map[min(first,spec.col_high-1)]*64+k;
-    const int b=src_map[min(first+8,spec.col_high-1)]*64+k;
+    const int a=src_map[min(first,spec.col_high-1)]*groups+k;
+    const int b=src_map[min(first+8,spec.col_high-1)]*groups+k;
     const uint2 p=raw[a*4+lane%4],q=raw[b*4+lane%4];
-    const int pos=blockIdx.y*64+k;
+    const int pos=blockIdx.y*groups+k;
     y[pos*32+lane]=make_uint4(p.x,p.y,q.x,q.y);
     if ((lane&3)==0) {
         const int idx=pos*(Offset?32:16)+4*(row/2)+row%2;
@@ -244,11 +246,32 @@ static __global__ void sm72_imma_gather(
     }
 }
 
+// Specialize the frequent 2K gather. Other widths reuse the same MMA
+// kernels and derive the number of 32-value groups from the launch grid.
+static void sm72_prepare_experts(const float4 * x, const int * map, const ggml_cuda_mm_id_tile_spec * tiles,
+                                 uint4 * data, float * factors, uint2 * raw, float2 * meta,
+                                 int k, int n, int parts, int ntiles, bool affine, cudaStream_t stream) {
+    auto prepare = [&](auto kind) {
+        constexpr bool Offset = decltype(kind)::value;
+        sm72_imma_token<Offset><<<dim3(k/512,(n+3)/4),dim3(128,4),0,stream>>>(
+            x,nullptr,raw,meta,k,n);
+        const dim3 grid(k/128,ntiles*parts);
+        if (k == 2048) {
+            sm72_imma_gather<Offset,64><<<grid,dim3(32,4),0,stream>>>(
+                raw,meta,map,tiles,data,factors,parts);
+        } else {
+            sm72_imma_gather<Offset,0><<<grid,dim3(32,4),0,stream>>>(
+                raw,meta,map,tiles,data,factors,parts);
+        }
+    };
+    if (affine) prepare(std::true_type{}); else prepare(std::false_type{});
+}
+
 // Fuse the route gather, quantization and the Tensor Core lane layout.
 // One CTA prepares [K=32, N=16]. Rows separated by eight columns go
 // in the same 16-byte word. A warp later reads a contiguous 512 bytes.
 // Duplicating a token across its selected experts trades extra writes
-// here for eliminating indirect reads over all 512 or 2048 output rows.
+// here for eliminating indirect reads over all output rows.
 template<bool Offset>
 static __global__ void sm72_imma_quantize(
         const float4 * __restrict__ x, const int * __restrict__ src_map,
@@ -476,7 +499,7 @@ static __global__ void __launch_bounds__(128,3) sm72_imma_moe(
         __syncthreads();
 #pragma unroll
         for (int j=0;j<Parts;++j) {
-            const int pos=(blockIdx.y*tile_parts+j)*16+blockIdx.x;
+            const int pos=(blockIdx.y*tile_parts+j)*(m/32)+blockIdx.x;
             float v[4];
 #pragma unroll
             for(int c=0;c<4;++c) {
@@ -513,7 +536,7 @@ static __global__ void __launch_bounds__(128,3) sm72_imma_moe(
             if(threadIdx.y==0 && lane<16) {
 #pragma unroll
                 for(int j=0;j<Parts;++j) {
-                    const int idx=((blockIdx.y*tile_parts+j)*16+blockIdx.x)*32+lane;
+                    const int idx=((blockIdx.y*tile_parts+j)*(m/32)+blockIdx.x)*32+lane;
                     int sum=0;
 #pragma unroll
                     for(int r=0;r<4;r++)sum+=partial[j][r][lane];
@@ -548,7 +571,8 @@ bool sm72_try_routed_chain(ggml_backend_cuda_context &ctx, const ggml_tensor *up
 bool sm72_try_routed_chain(ggml_backend_cuda_context &ctx, const ggml_tensor *up,
         const ggml_tensor *gate, ggml_tensor *down) {
     const auto *w=up->src[0], *x=up->src[1], *d=down->src[0], *ids=up->src[2];
-    const int n=x->ne[2];
+    const int n=x->ne[2], hidden_dim=w->ne[0], inner=w->ne[1];
+    const int experts=w->ne[2], routes=ids->ne[0];
     const bool affine=w->type==GGML_TYPE_Q5_K || w->type==GGML_TYPE_Q4_K;
     const bool offset_down=d->type==GGML_TYPE_Q5_K || d->type==GGML_TYPE_Q4_K;
     if ((!affine && w->type!=GGML_TYPE_Q6_K) || (!offset_down && d->type!=GGML_TYPE_Q6_K) ||
@@ -560,46 +584,40 @@ bool sm72_try_routed_chain(ggml_backend_cuda_context &ctx, const ggml_tensor *up
     const int J=width?width:n>256?32:16;
     static const bool chain=!std::getenv("GGML_CUDA_SM72_CHAIN") || std::atoi(std::getenv("GGML_CUDA_SM72_CHAIN"))!=0;
     if (!chain || (mask&im&want)!=want || (J!=16 && J!=32) || n<32 || n>2048 ||
-            ids->ne[1]!=n || ids->type!=GGML_TYPE_I32 || ids->nb[0]!=sizeof(int) || ids->nb[1]%sizeof(int) ||
-            ids->ne[2]!=1 || ids->ne[3]!=1 || ids->nb[1]<8*sizeof(int) || (uintptr_t(x->data)&15u) ||
+            (uintptr_t(x->data)&15u) ||
             ((uintptr_t(w->data)|uintptr_t(d->data)|uintptr_t(gate->src[0]->data))&15u)) return false;
-    const int ntiles=ggml_cuda_mm_ids_n_tiles(256,n*8,J);
+    const int ntiles=ggml_cuda_mm_ids_n_tiles(experts,n*routes,J);
     const int parts=J/16;
     cudaStream_t stream=ctx.stream();
-    ggml_cuda_pool_alloc<int32_t> srcmap(ctx.pool(),n*8), dstmap(ctx.pool(),n*8);
+    ggml_cuda_pool_alloc<int32_t> srcmap(ctx.pool(),n*routes), dstmap(ctx.pool(),n*routes);
     ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> tiles(ctx.pool(),ntiles);
     const size_t cols=size_t(ntiles)*J;
-    ggml_cuda_pool_alloc<uint4> input(ctx.pool(),cols*2048/16);
-    ggml_cuda_pool_alloc<float> factors(ctx.pool(),cols*2048/32*(affine?2:1));
-    ggml_cuda_pool_alloc<uint4> hidden(ctx.pool(),cols*512/16);
-    ggml_cuda_pool_alloc<float> hscales(ctx.pool(),cols*512/32*(offset_down?2:1));
+    ggml_cuda_pool_alloc<uint4> input(ctx.pool(),cols*hidden_dim/16);
+    ggml_cuda_pool_alloc<float> factors(ctx.pool(),cols*hidden_dim/32*(affine?2:1));
+    ggml_cuda_pool_alloc<uint4> hidden(ctx.pool(),cols*inner/16);
+    ggml_cuda_pool_alloc<float> hscales(ctx.pool(),cols*inner/32*(offset_down?2:1));
     ggml_cuda_launch_mm_ids_helper((const int32_t *)ids->data,srcmap.get(),dstmap.get(),tiles.get(),
-            256,n,8,1,J,ids->nb[1]/sizeof(int),1,false,down->data,2048,2048,8*2048,GGML_TYPE_F32,stream);
-    ggml_cuda_pool_alloc<uint2> raw(ctx.pool(),size_t(n)*2048/8);
-    ggml_cuda_pool_alloc<float2> meta(ctx.pool(),size_t(n)*2048/32);
-    auto prepare=[&](auto kind){
-        constexpr bool Offset=decltype(kind)::value;
-        sm72_imma_token<Offset><<<dim3(4,(n+3)/4),dim3(128,4),0,stream>>>(
-            (const float4 *)x->data,nullptr,raw.get(),meta.get(),2048,n);
-        sm72_imma_gather<Offset><<<dim3(16,ntiles*parts),dim3(32,4),0,stream>>>(
-            raw.get(),meta.get(),srcmap.get(),tiles.get(),input.get(),factors.get(),parts);
-    };
-    if (affine)prepare(std::true_type{});else prepare(std::false_type{});
+            experts,n,routes,1,J,ids->nb[1]/sizeof(int),1,false,down->data,
+            hidden_dim,hidden_dim,routes*hidden_dim,GGML_TYPE_F32,stream);
+    ggml_cuda_pool_alloc<uint2> raw(ctx.pool(),size_t(n)*hidden_dim/8);
+    ggml_cuda_pool_alloc<float2> meta(ctx.pool(),size_t(n)*hidden_dim/32);
+    sm72_prepare_experts((const float4 *)x->data,srcmap.get(),tiles.get(),input.get(),factors.get(),
+                         raw.get(),meta.get(),hidden_dim,n,parts,ntiles,affine,stream);
     auto launch=[&](auto *weight,auto width_tag) {
         constexpr int Width=decltype(width_tag)::value;
         using T=std::remove_pointer_t<decltype(weight)>;
         auto pair=[&](auto kind) {
             constexpr bool Offset=decltype(kind)::value;
-            sm72_imma_moe<T,Width,true,true,Offset><<<dim3(16,ntiles),dim3(32,4),0,stream>>>(
+            sm72_imma_moe<T,Width,true,true,Offset><<<dim3(inner/32,ntiles),dim3(32,4),0,stream>>>(
                 weight,(const T *)gate->src[0]->data,input.get(),(const float4 *)factors.get(),
-                nullptr,tiles.get(),nullptr,2048,512,parts,(unsigned *)hidden.get(),hscales.get());
+                nullptr,tiles.get(),nullptr,hidden_dim,inner,parts,(unsigned *)hidden.get(),hscales.get());
         };
         if(offset_down)pair(std::true_type{});else pair(std::false_type{});
         auto out=[&](auto *dw) {
             using D=std::remove_pointer_t<decltype(dw)>;
-            sm72_imma_moe<D,Width,false><<<dim3(32,ntiles),dim3(32,4),0,stream>>>(
+            sm72_imma_moe<D,Width,false><<<dim3(hidden_dim/64,ntiles),dim3(32,4),0,stream>>>(
                 dw,nullptr,hidden.get(),(const float4 *)hscales.get(),
-                dstmap.get(),tiles.get(),(float *)down->data,512,2048,parts);
+                dstmap.get(),tiles.get(),(float *)down->data,inner,hidden_dim,parts);
         };
         if(d->type==GGML_TYPE_Q4_K)out((const block_q4_K *)d->data);
         else if(d->type==GGML_TYPE_Q5_K)out((const block_q5_K *)d->data);
@@ -853,25 +871,18 @@ void ggml_cuda_mul_mat_q(
     const int64_t s3  =  dst->nb[3] / ts_dst;
 
 #if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-    // Scope the treatment to contiguous router matrices in Qwen4. The
-    // original MMQ implementation handles every other case.
-    const bool expert_72 = cc==720 && ids && (!fusion || (gate && fusion->glu_op==GGML_GLU_OP_SWIGLU)) && ne02==256 && ne03==1 &&
-        ne13==1 && ne1==8 && ne12>=32 && ne12<=2048 && ids->ne[0]==8 &&
-        ((ne00==2048 && ne01==512 && ne11==1) || (ne00==512 && ne01==2048 && ne11==8)) &&
-        (src0->type==GGML_TYPE_Q4_K || src0->type==GGML_TYPE_Q5_K || src0->type==GGML_TYPE_Q6_K) &&
-        src1->type==GGML_TYPE_F32 && dst->type==GGML_TYPE_F32 &&
-        ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst) &&
-        (uintptr_t(src1->data) & 15U)==0 && nb0==sizeof(float);
+    const bool expert_72 = cc == 720 && ne12 >= 32 && ne12 <= 2048 &&
+        (!fusion || (gate && ne11 == 1 && fusion->glu_op == GGML_GLU_OP_SWIGLU)) &&
+        sm72_moe_shape::matches(src0,src1,ids,dst) && (uintptr_t(src1->data) & 15U) == 0;
     static const int mma72 = std::getenv("GGML_CUDA_SM72_MMA") ? std::atoi(std::getenv("GGML_CUDA_SM72_MMA")) : 0;
     static const int width72 = std::getenv("GGML_CUDA_SM72_WIDTH") ? std::atoi(std::getenv("GGML_CUDA_SM72_WIDTH")) : 0;
     static const int masks = std::getenv("GGML_CUDA_SM72_INT8") ? std::atoi(std::getenv("GGML_CUDA_SM72_INT8")) : 7;
-    const int bit=ne00==512 ? 4 : src0->type==GGML_TYPE_Q6_K ? 2 : 1;
+    const int bit=ne11!=1 ? 4 : src0->type==GGML_TYPE_Q6_K ? 2 : 1;
     const int J = width72 ? width72 : ne12 > 256 ? 32 : 16;
     const bool int8_path=J>=16 && !(uintptr_t(src0_d)&15u) && (!gate || !(uintptr_t(gate->data)&15u)) && (masks&bit);
-    const bool use_mma72 = expert_72 && (mma72&bit) && (src0->type!=GGML_TYPE_Q4_K || int8_path);
+    const bool use_mma72 = expert_72 && (J==8 || J==16 || J==32) && (mma72&bit) && (src0->type!=GGML_TYPE_Q4_K || int8_path);
     if (use_mma72) {
-        GGML_ASSERT(J==8 || J==16 || J==32);
-        const int n = ne12*8;
+        const int n = ne12*ne1;
         const int ntiles = ggml_cuda_mm_ids_n_tiles(ne02,n,J);
         ggml_cuda_pool_alloc<int32_t> src_map(ctx.pool(),n), dst_map(ctx.pool(),n);
         ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> tiles(ctx.pool(),ntiles);
@@ -879,7 +890,7 @@ void ggml_cuda_mul_mat_q(
         ggml_cuda_pool_alloc<uint2> packed(ctx.pool(),int8_path ? size_t(ntiles)*J*ne00/8 : size_t(n_pack)*ne00/4);
         if (!gate && !int8_path) CUDA_CHECK(cudaMemsetAsync(src_map.get(),0,n*sizeof(int),stream));
         ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data,src_map.get(),dst_map.get(),tiles.get(),
-            ne02,ne12,8,ne11,J,ids->nb[1]/sizeof(int),ne11,false,dst_d,ne0,s1,s2,dst->type,stream);
+            ne02,ne12,ne1,ne11,J,ids->nb[1]/sizeof(int),ne11,false,dst_d,ne0,s1,s2,dst->type,stream);
         if (int8_path) {
             const int parts=J/16;
             const bool affine=src0->type!=GGML_TYPE_Q6_K;
@@ -887,17 +898,11 @@ void ggml_cuda_mul_mat_q(
             const dim3 quant_grid(ne00/32,ntiles*parts), quant_block(32,4);
             const auto *input=(const float4 *)src1->data;
             auto *codes=(uint4 *)packed.get();
-            if (gate && ne00==2048) {
-                ggml_cuda_pool_alloc<uint2> raw(ctx.pool(),size_t(ne12)*2048/8);
-                ggml_cuda_pool_alloc<float2> meta(ctx.pool(),size_t(ne12)*2048/32);
-                auto prepare=[&](auto kind){
-                    constexpr bool Offset=decltype(kind)::value;
-                    sm72_imma_token<Offset><<<dim3(4,(ne12+3)/4),dim3(128,4),0,stream>>>(
-                        input,nullptr,raw.get(),meta.get(),2048,ne12);
-                    sm72_imma_gather<Offset><<<dim3(16,ntiles*parts),dim3(32,4),0,stream>>>(
-                        raw.get(),meta.get(),src_map.get(),tiles.get(),codes,factors.get(),parts);
-                };
-                if (affine)prepare(std::true_type{});else prepare(std::false_type{});
+            if (gate) {
+                ggml_cuda_pool_alloc<uint2> raw(ctx.pool(),size_t(ne12)*ne00/8);
+                ggml_cuda_pool_alloc<float2> meta(ctx.pool(),size_t(ne12)*ne00/32);
+                sm72_prepare_experts(input,src_map.get(),tiles.get(),codes,factors.get(),
+                                     raw.get(),meta.get(),ne00,ne12,parts,ntiles,affine,stream);
             } else if (affine) {
                 sm72_imma_quantize<true><<<quant_grid,quant_block,0,stream>>>(
                     input,src_map.get(),tiles.get(),codes,factors.get(),ne00,parts);

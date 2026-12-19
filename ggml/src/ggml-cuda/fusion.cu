@@ -3,6 +3,7 @@
 #include "common-reduce.cuh"
 #include <cstdlib>
 #include "fusion.cuh"
+#include "sm72-moe.cuh"
 #include "graph.cuh"
 #include "binbcast.cuh"
 #include "dsv4-hc.cuh"
@@ -416,10 +417,8 @@ static bool sm72_prompt_pair(const ggml_tensor * up, const ggml_tensor * gate,
     static const int mask = std::getenv("GGML_CUDA_SM72_MMA") ? std::atoi(std::getenv("GGML_CUDA_SM72_MMA")) : 0;
     if (((w->type == GGML_TYPE_Q5_K || w->type == GGML_TYPE_Q4_K) ? !(mask&1) :
             w->type != GGML_TYPE_Q6_K || !(mask&2)) || w->type!=gate->src[0]->type ||
-            w->ne[0]!=2048 || w->ne[1]!=512 || w->ne[2]!=256 || w->ne[3]!=1 ||
-            x->ne[1]!=1 || x->ne[3]!=1 || up->src[2]->ne[0]!=8 ||
-            x->type!=GGML_TYPE_F32 || glu->type!=GGML_TYPE_F32 ||
-            !ggml_is_contiguous(w) || !ggml_is_contiguous(x) || !ggml_is_contiguous(glu) ||
+            x->ne[1]!=1 || !sm72_moe_shape::matches(w,x,up->src[2],glu) ||
+            !ggml_are_same_stride(w,gate->src[0]) ||
             ggml_get_src_scale(up,0) || ggml_get_src_scale(gate,0)) return false;
     return ggml_cuda_should_fuse_mul_mat(up,gate,glu) &&
            ggml_prec_get_src(up,1)==ggml_prec_get_src(gate,1);
@@ -439,13 +438,10 @@ static bool sm72_can_chain(const ggml_cgraph *graph,int i,const ggml_tensor *up,
     if (!sm72_prompt_pair(up,gate,glu,device) || i+3>=graph->n_nodes) return false;
     const auto *down=graph->nodes[i+3];
     if (down->op!=GGML_OP_MUL_MAT_ID || down->src[1]!=glu || down->src[2]!=up->src[2] ||
-            down->type!=GGML_TYPE_F32 || !ggml_is_contiguous(down) ||
-            down->ne[0]!=2048 || down->ne[1]!=8 || down->ne[2]!=up->src[1]->ne[2] ||
-            down->ne[3]!=1 || ggml_get_src_scale(down,0)) return false;
+            ggml_get_src_scale(down,0)) return false;
     const auto *d=down->src[0];
-    return (d->type==GGML_TYPE_Q6_K || d->type==GGML_TYPE_Q5_K || d->type==GGML_TYPE_Q4_K) &&
-           d->ne[0]==512 && d->ne[1]==2048 &&
-           d->ne[2]==256 && d->ne[3]==1 && ggml_is_contiguous(d);
+    return d->ne[1]==up->src[0]->ne[0] && d->ne[2]==up->src[0]->ne[2] &&
+           sm72_moe_shape::matches(d,glu,up->src[2],down);
 }
 
 static bool ggml_cuda_mul_mat_q_fusion_matches(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu, const int device) {
@@ -503,6 +499,12 @@ static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_t
     const int           cc   = ggml_cuda_info().devices[device].cc;
 
     if (sm72_prompt_pair(up,gate,glu,device)) {
+        static const int width = std::getenv("GGML_CUDA_SM72_WIDTH") ? std::atoi(std::getenv("GGML_CUDA_SM72_WIDTH")) : 0;
+        static const int masks = std::getenv("GGML_CUDA_SM72_INT8") ? std::atoi(std::getenv("GGML_CUDA_SM72_INT8")) : 7;
+        if (width != 0 && width != 8 && width != 16 && width != 32) return false;
+        // Q4_K has no half-precision fallback in the SM72 fused kernel.
+        if (x_up->type == GGML_TYPE_Q4_K && (width == 8 || !(masks & 1) ||
+                ((uintptr_t(x_up->data) | uintptr_t(gate->src[0]->data)) & 15U))) return false;
         return y->ne[2] >= 32 && y->ne[2] <= 2048 && (uintptr_t(y->data) & 15U)==0;
     }
     // For MUL_MAT_ID: the MMVQ/MMQ choice of ggml_cuda_mul_mat_id, with the nominal tiles of all experts (the per-expert token counts are only known on the GPU).
