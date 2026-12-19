@@ -14,3 +14,4 @@ for unit in sequence_lab replay_lab dense_lab check_mha moe_lab pick_lab attenti
 done
 "${NVCC:-$cuda/bin/nvcc}" -ccbin "${CXX:-g++}" -O3 -std=c++17 -arch=sm_72 -I"$include" \
     benches/xavier/dense_roof.cu -lcublas -ldl -o "$bin/dense_roof"
+"${CXX:-g++}" "${flags[@]}" benches/xavier/dense_lt.cpp -L"$cuda/lib64" -lcublasLt -lcudart -o "$bin/dense_lt"
