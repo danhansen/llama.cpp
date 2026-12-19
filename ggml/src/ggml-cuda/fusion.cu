@@ -3239,6 +3239,11 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
         if (packed && producer->type == GGML_TYPE_F32 && producer->ne[0] > 4096 &&
             producer->ne[0] <= 8192 && producer->ne[0]%256 == 0 && ggml_is_matrix(producer)) {
             nbytes = std::max(nbytes, 2048*(size_t(producer->ne[0]) + sizeof(float)));
+            static const bool carry = getenv("GGML_CUDA_SM72_LT8_OUTLIERS") &&
+                    (atoi(getenv("GGML_CUDA_SM72_LT8_OUTLIERS")) & 4);
+            if (carry) {
+                nbytes = std::max(nbytes, sm72_tail_bytes(int(producer->ne[0]), 2048));
+            }
         }
 #endif
         ggml_tensor * scratch = params->add_scratch(params->user_data, nbytes, cgraph->nodes[info.norm], cgraph->nodes[info.last]);

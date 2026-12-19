@@ -1135,13 +1135,6 @@ static __global__ void __launch_bounds__(Threads) sm72_lt_quad(
 // Use one scale for the ordinary channels and carry unusually large
 // activations separately. Codes of carried values are zero. The same
 // quantized weight bytes are consumed by the main product and correction.
-struct sm72_tail_entry {
-    int index;
-    float value;
-};
-
-static constexpr int sm72_tail_limit = 64;
-
 template<int Threads, int Iters>
 static __global__ void __launch_bounds__(Threads) sm72_residual_pack(
         const float4 * __restrict__ src, unsigned * __restrict__ out, float * __restrict__ scale,
@@ -1452,6 +1445,7 @@ bool sm72_rms_sequence(ggml_backend_cuda_context & ctx, ggml_tensor * post, ggml
         k, n, valid, ggml_get_op_params_f32(post,0), static_cast<const float4 *>(post_mul->data),
         static_cast<const float4 *>(skip->data), static_cast<float4 *>(sum->data), ggml_get_op_params_f32(pre,0));
     CUDA_CHECK(cudaGetLastError());
+    ggml_set_op_params_i32(scratch, sm72_tail_ready, 0);
     ctx.convert_scratch_set(scratch, valid, GGML_TYPE_I8);
     return true;
 }
@@ -1468,6 +1462,7 @@ bool sm72_lt_norm(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const 
         static_cast<float4 *>(dst->data), codes, reinterpret_cast<float *>(codes + n*(k/4)), k, n, valid, eps,
         nullptr, nullptr, nullptr, 0.f);
     CUDA_CHECK(cudaGetLastError());
+    ggml_set_op_params_i32(scratch, sm72_tail_ready, 0);
     ctx.convert_scratch_set(scratch, valid, GGML_TYPE_I8);
     return true;
 }
@@ -1556,8 +1551,16 @@ static bool sm72_lt_run(ggml_backend_cuda_context & ctx,const ggml_tensor * w,co
         const int bucket = k > 8192 ? 1 : k <= 4096 ? 2 : 4;
         const bool carry = (mask & bucket) && !Alternate && !gate && !(uintptr_t(y->data) & 15) &&
                            k >= 2048 && k <= 20480;
-        const auto * packed = Alternate || carry ? nullptr : static_cast<const unsigned *>(
+        const auto * ordinary = Alternate ? nullptr : static_cast<const unsigned *>(
                 ggml_cuda_convert_lookup(ctx, x, GGML_TYPE_I8));
+        // Write the second view lazily. The lookup enforces producer
+        // identity, stream 0 and this graph computation's row count.
+        auto * scratch = carry && ordinary ? ggml_cuda_convert_scratch(x) : nullptr;
+        if (scratch && ggml_nbytes(scratch) < sm72_tail_bytes(k,n)) {
+            scratch = nullptr;
+        }
+        auto * cached = scratch ? static_cast<unsigned *>(scratch->data) + n*(k/4+1) : nullptr;
+        const auto * packed = carry ? cached : ordinary;
         ggml_cuda_pool_alloc<float> xg(ctx.pool());
         const float * gains = packed ? reinterpret_cast<const float *>(packed + n*(k/4)) : xg.alloc(n);
         ggml_cuda_pool_alloc<unsigned> wt(ctx.pool(), m*(k/4)), xt(ctx.pool());
@@ -1570,17 +1573,26 @@ static bool sm72_lt_run(ggml_backend_cuda_context & ctx,const ggml_tensor * w,co
         ggml_cuda_pool_alloc<int> counts(ctx.pool());
         unsigned * columns = carry ? extra.alloc(m*(k/4)) : nullptr;
         sm72_lt_materialize<Words,Alternate>(w, stream, up_gain, up_data, columns);
+        sm72_tail_entry * entries = nullptr;
+        int * sizes = nullptr;
         if (carry) {
             const float cutoff = sigma > 0 ? float(sigma) : k > 8192 ? 10.0f : 6.0f;
             const auto * activations = static_cast<const float4 *>(x->data);
-            residual.alloc(n*sm72_tail_limit);
-            counts.alloc(n);
-            if (k <= 8192) {
-                sm72_residual_pack<512,4><<<n,512,0,stream>>>(
-                    activations, xt.get(), xg.get(), residual.get(), counts.get(), k, n, valid, cutoff);
-            } else {
-                sm72_residual_pack<1024,5><<<n,1024,0,stream>>>(
-                    activations, xt.get(), xg.get(), residual.get(), counts.get(), k, n, valid, cutoff);
+            auto * codes = cached ? cached : xt.get();
+            auto * scale = cached ? reinterpret_cast<float *>(cached + n*(k/4)) : xg.get();
+            entries = cached ? reinterpret_cast<sm72_tail_entry *>(scale+n) : residual.alloc(n*sm72_tail_limit);
+            sizes = cached ? reinterpret_cast<int *>(entries+n*sm72_tail_limit) : counts.alloc(n);
+            if (!scratch || !ggml_get_op_params_i32(scratch, sm72_tail_ready)) {
+                if (k <= 8192) {
+                    sm72_residual_pack<512,4><<<n,512,0,stream>>>(
+                        activations,codes,scale,entries,sizes,k,n,valid,cutoff);
+                } else {
+                    sm72_residual_pack<1024,5><<<n,1024,0,stream>>>(
+                        activations,codes,scale,entries,sizes,k,n,valid,cutoff);
+                }
+                if (scratch) {
+                    ggml_set_op_params_i32(scratch, sm72_tail_ready, 1);
+                }
             }
         } else if (!packed) {
             const auto * activations=static_cast<const float4 *>(x->data);
@@ -1609,7 +1621,7 @@ static bool sm72_lt_run(ggml_backend_cuda_context & ctx,const ggml_tensor * w,co
         } else if (carry) {
             sm72_residual_output<<<dim3(m/128,n/8),256,0,stream>>>(
                 z.get(),static_cast<float4 *>(y->data),up_gain,gains,
-                reinterpret_cast<const char4 *>(extra.get()),residual.get(),counts.get(),m,valid);
+                reinterpret_cast<const char4 *>(extra.get()),entries,sizes,m,valid);
         } else if constexpr (Alternate) {
             sm72_lt_output_nt<<<dim3(m/32,n/8),dim3(32,8),0,stream>>>(
                 z.get(),static_cast<float *>(y->data),up_gain,gains,m,n,valid);

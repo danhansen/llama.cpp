@@ -4,6 +4,21 @@
 
 #if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
 
+// The packed RMS scratch is live through the last projection in the
+// current graph split. The optional second view holds a different INT8
+// encoding, its scales, sparse correction entries and a count per row.
+struct sm72_tail_entry {
+    int index;
+    float value;
+};
+
+static constexpr int sm72_tail_limit = 64;
+static constexpr int sm72_tail_ready = GGML_CUDA_CONVERT_PARAM_TYPE + 1;
+
+static inline size_t sm72_tail_bytes(int k, int rows) {
+    return size_t(rows)*(2*(k + sizeof(float)) + sm72_tail_limit*sizeof(sm72_tail_entry) + sizeof(int));
+}
+
 // Entry points shared by fusion dispatch, the RMS producer, the matrix
 // kernels and the CUDA buffer that owns optional packed weights.
 bool sm72_lt_pair(ggml_backend_cuda_context & ctx, ggml_tensor * up, const ggml_tensor * gate, ggml_tensor * glu);
