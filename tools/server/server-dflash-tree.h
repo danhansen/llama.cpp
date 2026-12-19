@@ -1,0 +1,166 @@
+// Optional single-client DFlash2 tree verification. The existing server
+// still owns the prompt, sampler, and accepted tokens. Temporary sequences
+// describe the paths of a single verifier pass in a unified KV cache.
+#pragma once
+
+#include "dflash-tree.h"
+#include "common.h"
+#include "sampling.h"
+#include "speculative.h"
+
+#include <cstdlib>
+#include <string>
+
+struct server_dflash_tree {
+    int leaves = 0;
+    int width = 0;
+    int stride = 0;
+    int top_k = 0;
+    int vocab = 0;
+    double temperature = 1.0;
+    double bias = 0.0;
+    llama_pos start = 0;
+    xavier_tree::plan plan;
+
+    static double option(const char * key, double fallback, double lower, double upper) {
+        const char * value = std::getenv(key);
+        if (!value) return fallback;
+        char * end = nullptr;
+        const double x = std::strtod(value, &end);
+        if (end == value || *end || !(lower <= x && x <= upper)) {
+            throw std::invalid_argument(std::string("invalid ") + key);
+        }
+        return x;
+    }
+
+    // Temporary sequence IDs are extra paths in the target context, never
+    // extra server slots. The ordinary drafter still sees just one sequence.
+    void configure(const common_params & p) {
+        *this = server_dflash_tree{};
+        const int count = int(option("LLAMA_DFLASH_TREE", 0, 0, 16));
+        if (count < 2) return;
+        const auto & s = p.speculative;
+        const auto & d = s.draft;
+        const char * dev = std::getenv("LLAMA_DFLASH_DEV");
+        // --spec-type appends to a list initialized with NONE.
+        int dflash2 = 0;
+        for (auto mode : s.types) {
+            if (mode == COMMON_SPECULATIVE_TYPE_NONE) continue;
+            if (mode != COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2) {
+                throw std::invalid_argument("LLAMA_DFLASH_TREE cannot combine draft strategies");
+            }
+            ++dflash2;
+        }
+        if (p.n_parallel != 1 || !p.mmproj.path.empty() || p.embedding ||
+            dflash2 != 1 ||
+            d.probabilistic || d.p_min > 0 || d.n_max < 2 || d.n_max >= 32 || s.has_synth() ||
+            d.n_max + 1 > p.n_ubatch || (dev && !std::atoi(dev))) {
+            throw std::invalid_argument("LLAMA_DFLASH_TREE needs one text slot with DFlash2, "
+                                        "device features, p-min 0 and non-probabilistic drafts");
+        }
+        leaves = count;
+        width = d.n_max + 1;
+        temperature = option("LLAMA_DFLASH_TREE_TEMP", 1.0, 0.05, 10.0);
+        bias = option("LLAMA_DFLASH_TREE_BIAS", 0.0, -2.0, 2.0);
+    }
+
+    void check(llama_context * target, llama_context * draft) {
+        const auto * m = llama_get_model(draft);
+        const auto * ids = llama_model_target_layer_ids(m);
+        const auto count = llama_model_target_layer_ids_n(m);
+        top_k = llama_model_dflash_selector_top_k(m);
+        stride = llama_model_n_embd(m);
+        vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(target)));
+        char buf[64] = {};
+        if (llama_model_dflash_variant(m) != LLAMA_DFLASH_VARIANT_DFLASH2 ||
+            llama_model_meta_val_str(m, "dflash.block_size", buf, sizeof(buf)) < 0 ||
+            std::atoi(buf) != width || top_k <= 0 || top_k > 128 || top_k * (top_k + 1) > stride ||
+            llama_n_seq_max(target) < uint32_t(leaves) ||
+            llama_n_ubatch(target) < uint32_t(width) || llama_n_ubatch(draft) < uint32_t(width) ||
+            !llama_supports_embd_row(draft) || !ids || !count ||
+            std::adjacent_find(ids, ids + count, [](int a, int b) { return a >= b; }) != ids + count) {
+            throw std::invalid_argument("incompatible DFlash2 draft or batch size for tree verification");
+        }
+    }
+
+    bool active() const { return !plan.rows.empty(); }
+
+    void render(llama_context * target, llama_context * draft, common_batch & view) {
+        const auto * scores = llama_get_embeddings_nextn(draft);
+        const auto & root = view.tokens.front();
+        start = root.pos[0];
+        plan = xavier_tree::propose(scores, stride, top_k, width, width, root.id, vocab,
+                                   leaves, temperature, bias);
+        if (int(plan.rows.size()) != width || plan.leaves == 1) {
+            plan = {};
+            return;
+        }
+        view.clear();
+        for (const auto & row : plan.rows) {
+            std::vector<llama_seq_id> seqs;
+            for (int i = 0; i < plan.leaves; ++i) {
+                if ((row.mask >> i) & 1u) seqs.push_back(i);
+            }
+            view.add(row.id, start + row.depth, seqs, true);
+        }
+        // All paths inherit the committed prefix. Copies within a unified
+        // store change membership bits without copying any K or V data.
+        const auto mem = llama_get_memory(target);
+        for (int i = 1; i < plan.leaves; ++i) {
+            llama_memory_seq_cp(mem, 0, i, -1, start);
+        }
+    }
+
+    void release(llama_context * target) {
+        const auto mem = llama_get_memory(target);
+        for (int i = 1; i < plan.leaves; ++i) {
+            if (!llama_memory_seq_rm(mem, i, -1, -1)) {
+                throw std::runtime_error("failed to release a verifier sequence");
+            }
+        }
+        plan = {};
+    }
+
+    llama_tokens accept(llama_context * target, llama_context * draft, common_sampler * sampler,
+                        std::vector<int> & indices) {
+        const auto * dict = llama_model_get_vocab(llama_get_model(target));
+        llama_tokens result;
+        std::vector<int> path;
+        int row = 0;
+        while (row >= 0) {
+            path.push_back(row);
+            const auto id = common_sampler_sample(sampler, target, indices.at(row));
+            common_sampler_accept(sampler, id, true);
+            result.push_back(id);
+            if (llama_vocab_is_eog(dict, id)) break;
+            row = plan.child(row, id);
+        }
+        const llama_pos end = start + int(path.size());
+        const auto mask = plan.rows[path.back()].mask;
+        int selected = 0;
+        while (((mask >> selected) & 1u) == 0) ++selected;
+        const auto mem = llama_get_memory(target);
+        if (!llama_memory_seq_rm(mem, 0, selected == 0 ? end : start, -1)) {
+            throw std::runtime_error("failed to discard rejected verifier rows");
+        }
+        if (selected != 0) llama_memory_seq_cp(mem, selected, 0, start, end);
+        release(target);
+
+        // DFlash2 must consume the target features *in path order*. Padding
+        // preserves the fixed graph shape. The caller trims both caches to
+        // the committed prefix immediately after processing the draft.
+        common_batch inj(draft);
+        for (int i = 0; i < width; ++i) {
+            const llama_pos pos = start + i;
+            const llama_pos p[4] = { pos, pos, pos, 0 };
+            inj.add_embd_row(i < int(path.size()) ? path[i] : 0, p, 0, false);
+        }
+        if (llama_process(draft, LLAMA_PROCESS_TYPE_DECODE, inj.get()) != 0) {
+            throw std::runtime_error("DFlash2 accepted path injection failed");
+        }
+        for (size_t i = 0; i < path.size(); ++i) {
+            indices[i] = indices[path[i]];
+        }
+        return result;
+    }
+};

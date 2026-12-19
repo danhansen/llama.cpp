@@ -23,6 +23,7 @@
 #include "log.h"
 #include "sampling.h"
 #include "speculative.h"
+#include "server-dflash-tree.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
 #include "base64.hpp"
@@ -1176,6 +1177,7 @@ private:
     bool share_prompt_exact = false;
 
     common_speculative_ptr spec;
+    server_dflash_tree verifier;
 
     bool add_bos_token = true;
 
@@ -1409,7 +1411,19 @@ private:
             params_base.load_progress_callback_user_data = &load_progress_text;
         }
 
+        try {
+            verifier.configure(params_base);
+        } catch (const std::exception & e) {
+            SRV_ERR("DFlash2 tree configuration: %s\n", e.what());
+            return false;
+        }
+
+        if (verifier.leaves) {
+            params_base.kv_unified = true;
+            params_base.n_parallel = verifier.leaves;
+        }
         llama_init = common_init_from_params(params_base);
+        if (verifier.leaves) params_base.n_parallel = 1;
 
         model_tgt = llama_init->model();
         ctx_tgt   = llama_init->context();
@@ -1616,6 +1630,22 @@ private:
 
         if (ctx_dft) {
             ctx_dft_seq_rm_type = common_context_can_seq_rm(ctx_dft);
+        }
+
+        if (verifier.leaves) {
+            if (!spec || !ctx_dft || ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_PART ||
+                ctx_dft_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_PART) {
+                SRV_ERR("%s", "DFlash2 tree needs removable target and draft KV suffixes\n");
+                return false;
+            }
+            try {
+                verifier.check(ctx_tgt, ctx_dft);
+            } catch (const std::exception & e) {
+                SRV_ERR("DFlash2 tree setup: %s\n", e.what());
+                return false;
+            }
+            SRV_INF("DFlash2 tree: up to %d paths in %d target rows, score temperature %.3f, depth bias %.3f\n",
+                    verifier.leaves, verifier.width, verifier.temperature, verifier.bias);
         }
 
         if (spec) {
@@ -2298,7 +2328,9 @@ private:
 
             const bool need_pre_sample_logits = task.params.sampling.n_probs > 0 && !task.params.post_sampling_probs;
 
-            bool use_backend_sampling = task.params.sampling.backend_sampling;
+            // A tree selects a different sequence at every accepted fork.
+            // Keep the target sampler's history on the one client sequence.
+            bool use_backend_sampling = task.params.sampling.backend_sampling && !verifier.leaves;
 
             // TODO: getting pre sampling logits is not yet supported with backend sampling
             use_backend_sampling &= !need_pre_sample_logits;
@@ -4962,6 +4994,21 @@ private:
             has_output |= batch.tokens[i].output;
         }
 
+        // Keep the normal draft for partial batches (including the last
+        // tokens of a request) and for non-greedy sampling.
+        if (verifier.leaves && off == 0 && batch.view.size() == verifier.width &&
+            batch.size() == verifier.width && !batch.has_embd()) {
+            auto & slot = slots.front();
+            if (slot.state == SLOT_STATE_GENERATING && !slot.spec_is_replay &&
+                int(slot.spec_draft.size()) + 1 == verifier.width &&
+                int(slot.spec_i_batch.size()) == verifier.width && slot.task->params.sampling.temp <= 0) {
+                verifier.render(ctx_tgt, ctx_dft, batch.view);
+                if (verifier.active() && slot.stats.n_draft_verif_steps == 0) {
+                    SRV_INF("DFlash2 tree verification active, %d leaves\n", verifier.plan.leaves);
+                }
+            }
+        }
+
         // Stage one future prompt batch without reading or writing any KV
         // state. A local future joins before the batch releases its model.
         using hint_fn=int (*)(const llama_model *,const llama_token *,int,int);
@@ -5011,6 +5058,7 @@ private:
         }
 
         if (ret != 0) {
+            if (verifier.active()) verifier.release(ctx_tgt);
             {
                 std::string err;
 
@@ -5066,7 +5114,8 @@ private:
         // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
         //       for now, always re-evaluate for simplicity
         //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
-        if (spec) {
+        // A branched pass needs to gather accepted rows after sampling.
+        if (spec && !verifier.active()) {
             bool ok = true;
             queue_tasks.yield_to_queue([&]() {
                 ok = common_speculative_process(spec.get(), batch.view);
@@ -5255,7 +5304,9 @@ private:
                 const bool use_rejection = slot.use_spec_rejection() && !slot.spec_draft_q.empty();
 
                 std::vector<llama_token> accepted;
-                if (!synth_probs.empty()) {
+                if (verifier.active()) {
+                    accepted = verifier.accept(ctx_tgt, ctx_dft, slot.smpl.get(), spec_i_batch);
+                } else if (!synth_probs.empty()) {
                     // synthetic acceptance replaces verification entirely, so it comes first
                     accepted = server_sample_and_accept_synth(
                             slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft,
