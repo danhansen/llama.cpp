@@ -938,13 +938,23 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         return kv_rows || gqa_ratio % 4 != 0 ? BEST_FATTN_KERNEL_NONE : BEST_FATTN_KERNEL_TILE;
     }
 
-    // without a bias only the MMA and vec kernels read K/V through kv_rows
     if (kv_rows) {
+        float logit_softcap = 0.0f;
+        memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
+        // Xavier Qwen4. One list per decode token, or the union of a
+        // small prompt group. The mask filters the union per query.
+        if (cc == 720 && gqa_opt_applies && gqa_ratio == 8 && Q->ne[2] == 16 &&
+                (Q->ne[1] == 1 || Q->ne[1] == 2 || Q->ne[1] == 4 || Q->ne[1] == 8) &&
+                Q->ne[0] == 256 && K->ne[0] == 256 &&
+                Q->type == GGML_TYPE_F32 && K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16 &&
+                mask->type == GGML_TYPE_F16 && mask->ne[0] == n_kv && !dst->src[4] &&
+                logit_softcap == 0.f && !bias_indexed && kv_rows->type == GGML_TYPE_I32 &&
+                ggml_is_contiguous(kv_rows) && K->ne[3] == 1 && V->ne[3] == 1) {
+            return BEST_FATTN_KERNEL_TILE;
+        }
         if (!(GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc) && mask)) {
             return BEST_FATTN_KERNEL_NONE;
         }
-        float logit_softcap = 0.0f;
-        memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
 
         // the vec kernel reads quantized/bf16/f8 K/V in place, the MMA kernel would convert the whole cache to f16
         // only for K/V pairs with a compiled vec kernel, the f16 fallback of the vec kernel also converts the whole cache
@@ -1110,6 +1120,11 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         case BEST_FATTN_KERNEL_NONE:
             GGML_ABORT("fatal error");
         case BEST_FATTN_KERNEL_TILE:
+            if (dst->src[5] && dst->src[0]->ne[0] == 256 && !ggml_flash_attn_ext_bias_is_indexed(dst) &&
+                    ggml_cuda_info().devices[ctx.device].cc == 720) {
+                launch_fattn_tile_switch_ncols1<256, 256, 8, false, GGML_TYPE_F16, GGML_TYPE_F16, false, true>(ctx, dst);
+                break;
+            }
             ggml_cuda_flash_attn_ext_tile(ctx, dst);
             break;
         case BEST_FATTN_KERNEL_VEC:
