@@ -99,6 +99,14 @@ static ggml_type ggml_cuda_cublas_preferred_type(const ggml_type compute_type, c
 // through a temporary half matrix and improving the dot-product error.
 static bool sm72_dense32(const ggml_tensor *w,const ggml_tensor *x,const ggml_tensor *y,int cc) {
 #if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (cc == 720 && w->type == GGML_TYPE_Q4_K && x->type == GGML_TYPE_F32 && y->type == GGML_TYPE_F32 &&
+        ggml_is_matrix(w) && ggml_is_matrix(x) && ggml_is_matrix(y) &&
+        ggml_is_contiguous(w) && ggml_is_contiguous(x) && ggml_is_contiguous(y) &&
+        x->ne[1] >= 32 && x->ne[1] <= 2048 && w->ne[0] % 256 == 0 && w->ne[1] % 64 == 0 &&
+        !ggml_get_src_scale(y,0) && !ggml_get_src_scale(y,1)) {
+        static const int policy = getenv("GGML_CUDA_SM72_Q4_ACC") ? atoi(getenv("GGML_CUDA_SM72_Q4_ACC")) : 0;
+        return (policy & (w->ne[1] >= w->ne[0] ? 1 : 2)) != 0;
+    }
     if (cc!=720 || w->type!=GGML_TYPE_Q8_0 || x->type!=GGML_TYPE_F32 || y->type!=GGML_TYPE_F32 ||
             x->ne[1]<32 || x->ne[1]>2048 || !ggml_is_matrix(w) || !ggml_is_matrix(x) ||
             !ggml_is_matrix(y) || w->ne[0]!=x->ne[0] || w->ne[1]!=y->ne[0] || y->ne[1]!=x->ne[1] ||
