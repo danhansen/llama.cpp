@@ -1163,14 +1163,14 @@ bool sm72_resident_supported(const ggml_tensor * y, int cc) {
         ggml_cuda_op_mul_mat_use_fwht(y)) return false;
     static const int vector = getenv("GGML_CUDA_SM72_RESIDENT_VECTOR") ?
             atoi(getenv("GGML_CUDA_SM72_RESIDENT_VECTOR")) : 0;
-    if (vector && x->ne[1]==1 && !sm72_dense_supported(w,x,y,cc)) {
+    if (vector && x->ne[1]>=1 && x->ne[1]<=3 && !sm72_dense_supported(w,x,y,cc)) {
         return w->type==GGML_TYPE_Q4_K && x->type==GGML_TYPE_F32 && y->type==GGML_TYPE_F32 &&
-               ggml_is_matrix(w) && ggml_is_vector(x) && ggml_is_vector(y) &&
+               ggml_is_matrix(w) && ggml_is_matrix(x) && ggml_is_matrix(y) &&
                ggml_is_contiguous(w) && ggml_is_contiguous(x) && ggml_is_contiguous(y) &&
                w->ne[0]%512==0 && w->ne[0]>=1024 && w->ne[0]<=65536 && w->ne[1]<=524288 &&
                !(uintptr_t(w->data)%16) && sm72_imma_compiled(cc) &&
                !ggml_get_src_scale(y,0) && !ggml_get_src_scale(y,1) &&
-               !ggml_cuda_should_use_mmq_few(w,x,nullptr,y,cc) && ggml_cuda_should_use_mmvq(w->type,cc,1);
+               !ggml_cuda_should_use_mmq_few(w,x,nullptr,y,cc) && ggml_cuda_should_use_mmvq(w->type,cc,x->ne[1]);
     }
     if (sm72_dense_supported(w, x, y, cc)) {
         static const int wide = getenv("GGML_CUDA_SM72_DA8_WIDE") ? atoi(getenv("GGML_CUDA_SM72_DA8_WIDE")) : 0;
@@ -2098,7 +2098,7 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     // matrix on the same stream so all following paths see canonical Q4_K.
     ggml_cuda_pool_alloc<unsigned char> scratch(ctx.pool());
     ggml_tensor plain;
-    if (ne11>1 && src0->type == GGML_TYPE_Q4_K && sm72_resident_packed(src0)) {
+    if (ne11>3 && src0->type == GGML_TYPE_Q4_K && sm72_resident_packed(src0)) {
         plain = *src0;
         plain.data = scratch.alloc(ggml_nbytes(src0));
         plain.view_src = const_cast<ggml_tensor *>(src0);

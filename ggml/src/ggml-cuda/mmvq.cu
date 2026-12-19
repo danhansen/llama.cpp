@@ -2599,8 +2599,8 @@ static __device__ __forceinline__ float sm72_compact_dot(
     return __fmaf_rn(gain.x, sd, -__fmul_rn(gain.y, sm));
 }
 
-// Decode a single token without converting an entire resident buffer back
-// to Q4_K for the last target call. Each warp owns one of four 64-code
+// Decode one to three tokens without restoring the resident buffer
+// for the last target call. Each warp owns one of four 64-code
 // groups. The low/high row pair shares the same 16-byte transaction.
 static __device__ __forceinline__ float2 sm72_resident_dot(
         const uint4 * table, int blocks, int m, int b, const sm72_vector_q8 & a) {
@@ -2617,18 +2617,24 @@ static __device__ __forceinline__ float2 sm72_resident_dot(
     return make_float2(sm72_compact_dot(u,a.v,a.d,a.sum),sm72_compact_dot(v,a.v,a.d,a.sum));
 }
 
-template<bool Pair>
+template<bool Pair, int Warps = 2>
 static __global__ void __launch_bounds__(128) sm72_resident_q4(
         const uint4 * __restrict__ up, const uint4 * __restrict__ gate,
-        const block_q8_1 * __restrict__ act, float * __restrict__ dst, int blocks, int m) {
+        const block_q8_1 * __restrict__ act, float * __restrict__ dst, int blocks, int m, int stride = 0) {
     const int g=threadIdx.y, lane=threadIdx.x, p=lane%4, r=lane/4;
     constexpr int Count=Pair ? 2 : 1;
-    float2 sum[Count][4]={};
-    // Preserve the original reduction order over four interleaved blocks.
+    static_assert(Warps==2 || Warps==4);
+    if constexpr (Warps==4) {
+        act += blockIdx.y*stride;
+        dst += blockIdx.y*m;
+    }
+    // Mirror MMVQ, which partitions K over two warps for one column
+    // and four warps for two or three. Match its serial partial sums.
+    float2 sum[Count][2*Warps]={};
 #pragma unroll 1
-    for (int j=0; j<blocks; j+=4) {
+    for (int j=0; j<blocks; j+=2*Warps) {
 #pragma unroll
-        for (int i=0; i<4; ++i) {
+        for (int i=0; i<2*Warps; ++i) {
             if (j+i>=blocks) break;
             const auto a=sm72_vector_input(act,j+i,g*4+p);
 #pragma unroll
@@ -2642,9 +2648,14 @@ static __global__ void __launch_bounds__(128) sm72_resident_q4(
     __shared__ float partial[Count][2][4][32];
 #pragma unroll
     for (int w=0;w<Count;++w) {
-        const auto * s=sum[w];
-        partial[w][0][g][lane]=(s[0].x+s[2].x)+(s[1].x+s[3].x);
-        partial[w][1][g][lane]=(s[0].y+s[2].y)+(s[1].y+s[3].y);
+        auto * s=sum[w];
+#pragma unroll
+        for (int i=2; i<2*Warps; ++i) {
+            s[i%2].x += s[i].x;
+            s[i%2].y += s[i].y;
+        }
+        partial[w][0][g][lane]=s[0].x+s[1].x;
+        partial[w][1][g][lane]=s[0].y+s[1].y;
     }
     __syncthreads();
     if (g>=2) return;
@@ -2924,11 +2935,19 @@ void ggml_cuda_mul_mat_vec_q(
 
 #if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 #if CUDART_VERSION >= 11080
-    if (!ids && src0->type == GGML_TYPE_Q4_K && ne11 == 1) {
+    if (!ids && src0->type == GGML_TYPE_Q4_K && ne11 <= 3) {
         const bool up = sm72_resident_packed(src0);
         const bool gate = fusion && fusion->gate && sm72_resident_packed(fusion->gate);
         if (up || gate) {
-            if (sm72_resident_vector(ctx, src0, src1, dst, fusion, src1_q8_1_d, up, gate)) return;
+            if (up && !fusion && ne11>=2 && ggml_is_matrix(src1) && ggml_is_matrix(dst) &&
+                    ggml_is_contiguous(src1) && ggml_is_contiguous(dst)) {
+                sm72_resident_q4<false,4><<<dim3(ne01/16, ne11), dim3(32,4), 0, stream>>>(
+                        static_cast<const uint4 *>(src0->data), nullptr, static_cast<const block_q8_1 *>(src1_q8_1_d),
+                        static_cast<float *>(dst->data), ne00/256, ne01, stride_col_y);
+                CUDA_CHECK(cudaGetLastError());
+                return;
+            }
+            if (ne11==1 && sm72_resident_vector(ctx, src0, src1, dst, fusion, src1_q8_1_d, up, gate)) return;
             // Mixed or unsupported fusions use the original MMVQ. Keep
             // both temporary layouts local to this stream and invocation.
             ggml_cuda_pool_alloc<unsigned char> up_data(ctx.pool()), gate_data(ctx.pool());
