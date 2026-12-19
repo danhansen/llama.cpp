@@ -95,7 +95,7 @@ def check_replay(data, log, db):
         if n < 32:
             check("sm72_imma_moe" not in names, label + " unexpected grouped kernel")
             continue
-        widths = (16, 32) if n > 256 else (16,)
+        widths = (16, 32) if int(row.get("rows", n)) > 256 else (16,)
         prefix = ["mm_ids_helper", "sm72_imma_token", "sm72_imma_gather"]
         if "sm72_split_tiles" in names:
             prefix.append("sm72_split_tiles")
