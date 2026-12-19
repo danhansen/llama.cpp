@@ -15,6 +15,7 @@ struct server_dflash_tree {
     int leaves = 0;
     int width = 0;
     bool reuse = false;
+    bool media = false;
     int high = 1;
     int rounds = 0;
     int forks = 0;
@@ -58,12 +59,16 @@ struct server_dflash_tree {
             }
             ++dflash2;
         }
-        if (p.n_parallel != 1 || !p.mmproj.path.empty() || p.embedding ||
+        // Image embeddings are consumed by the ordinary DFlash2 prefill
+        // callback. Tree verification only ever sees generated text tokens.
+        media = !p.mmproj.path.empty();
+        if (p.n_parallel != 1 || (media && p.ctx_shift) || p.embedding ||
             dflash2 != 1 ||
             d.probabilistic || d.p_min > 0 || d.n_max < 2 || d.n_max >= 32 || s.has_synth() ||
             d.n_max + 1 > p.n_ubatch || (dev && !std::atoi(dev))) {
-            throw std::invalid_argument("LLAMA_DFLASH_TREE needs one text slot with DFlash2, "
-                                        "device features, p-min 0 and non-probabilistic drafts");
+            throw std::invalid_argument("LLAMA_DFLASH_TREE needs one generation slot with DFlash2, "
+                                        "device features, p-min 0, non-probabilistic drafts and "
+                                        "no context shift with a projector");
         }
         leaves = count;
         reuse = !p.ctx_shift;
@@ -73,6 +78,13 @@ struct server_dflash_tree {
     }
 
     void check(llama_context * target, llama_context * draft) {
+        if (media) {
+            // render() uses one absolute scalar position per generated token.
+            const auto rope = llama_model_rope_type(llama_get_model(target));
+            if (rope != LLAMA_ROPE_TYPE_NORM && rope != LLAMA_ROPE_TYPE_NEOX) {
+                throw std::invalid_argument("DFlash2 tree requires scalar text positions with a projector");
+            }
+        }
         const auto * m = llama_get_model(draft);
         const auto * ids = llama_model_target_layer_ids(m);
         const auto count = llama_model_target_layer_ids_n(m);
