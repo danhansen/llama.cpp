@@ -88,6 +88,77 @@ for lt in 1 2; do
 done
 ```
 
+## Direct decode with optional compact weights
+
+For one-token generation, the following keeps the Balanced prefill corrections, disables the draft tree and uses the raw GGUF weights for every matrix. This path needs no additional persistent weight cache.
+
+```bash
+export LLAMA_DFLASH_TREE=0 GGML_CUDA_SM72_LT8_OUTLIERS=7
+export GGML_CUDA_SM72_STREAM=1 GGML_CUDA_SM72_GLU4=1
+export GGML_CUDA_SM72_COMPACT_MIB=0
+python3 benches/xavier/muse_chat.py --model "$MODEL" --batch 2048 --timings --chat
+```
+
+On a 32 GB board running a single target and no draft, the following opts into a **9 GiB** cache of compact Q4_K records.
+
+```bash
+export GGML_CUDA_SM72_COMPACT_MIB=9216 GGML_CUDA_SM72_COMPACT_KIND=3
+python3 benches/xavier/muse_chat.py --model "$MODEL" --batch 2048 --timings --chat
+```
+
+Each eligible CUDA weight buffer gets a separate allocation. The cap is in MiB. Set it to 0 to disable, or 16–10,240 to request a size. Allocation requires more than 2 GiB free beyond that amount at the time of the request. This does not reserve memory for a drafter or other clients. Use 0 with DFlash2. The kind mask selects paired SwiGLU projections (1), single projections (2), or both (3). Paired projections also require `GGML_CUDA_SM72_GLU4=1`. Single projections also require `GGML_CUDA_SM72_STREAM=1`.
+
+The cache stores 128 code bytes, two unmodified half coefficients and one minimum multiplier per 256 weights. The preparation kernel verifies that all subscales equal one and all minimum multipliers are identical within each block. One inconsistent block disqualifies the entire matrix or pair. Preparation runs once per eligible resident entry outside CUDA graph capture. Interleaving the gate and up codes allows the next 128-bit read while the current pair finishes its floating-point correction. The single-vector path uses 64-bit code reads and a short loop. Both keep the original product and reduction order. General operations and cache misses can still use the unmodified GGUF representation.
+
+Only enable this option with immutable inference weights. Backend writes disable the derived cache for the lifetime of that buffer. A generation change forces older graph captures to refresh before use. Directly modifying CUDA pointers outside the backend bypasses those checks.
+
+### Check the projection results
+
+Run the [graph test](check_stream.cpp) in separate processes on an SM72 device. It exercises graph warmup and replay on both sides of writes and checks that writes affect results. Compare the entire saved FP32 buffers.
+
+```bash
+out=$(mktemp -d)
+unset GGML_CUDA_DISABLE_GRAPHS
+GGML_CUDA_SM72_STREAM=0 GGML_CUDA_SM72_GLU4=0 GGML_CUDA_SM72_COMPACT_MIB=0 \
+    build/bin/check_stream "$out/original"
+GGML_CUDA_SM72_STREAM=1 GGML_CUDA_SM72_GLU4=1 GGML_CUDA_SM72_COMPACT_MIB=0 \
+    build/bin/check_stream "$out/stream"
+GGML_CUDA_SM72_STREAM=1 GGML_CUDA_SM72_GLU4=1 GGML_CUDA_SM72_COMPACT_MIB=16 \
+    GGML_CUDA_SM72_COMPACT_KIND=3 build/bin/check_stream "$out/packed"
+cmp "$out/original" "$out/stream"
+cmp "$out/original" "$out/packed"
+```
+
+Use `nsys profile --cuda-graph-trace=node` to inspect individual launches inside captured graphs. In the test the packed kernel ran 88 times before mutation and zero afterward. All 88,048 floats matched in each output file.
+
+### Measured direct generation
+
+On the 32 GB Xavier these are mean unprofiled server rates with one slot, a 32K context and Balanced prefill. The controls and single-vector version generated 96 tokens in one order and 128 in reverse order. The 9 GiB cache runs generated 128 in each order. There were two measurements per cell. The same inputs were profiled separately, using the first 18 output tokens for a shorter replay.
+
+| Input tokens | Paired SwiGLU control | Plus single-vector kernel | Plus 9 GiB compact cache |
+|---:|---:|---:|---:|
+| 176 | 6.247 tok/s | 6.427 tok/s | 6.701 tok/s |
+| 2,048 | 6.166 tok/s | 6.349 tok/s | 6.601 tok/s |
+| 8,192 | 6.064 tok/s | 6.213 tok/s | 6.459 tok/s |
+
+The compact kernels handled 266 of 365 projection launches per token, reducing the nominal matrix payload by 799 MB, to 14.112 GB. For the first row, summed projection time fell from 158.19 to 143.61 ms per generated token in the traces. Each packed run's 384 output IDs matched the control. Mean time from server startup to readiness increased by about two seconds. Minimum available memory across the two packed runs was 2,872 MiB. The 9 GiB cache is a speed and memory trade-off for a long-lived, target-only server. The 16-row DFlash2 verifier uses different kernels.
+
+The 9 GiB configuration was also checked on a fixed source history through position 32,768. At 16 depths the test recorded one prompt endpoint and each of the next 64 direct token positions. The complete FP32 vocabulary output was byte-identical to Balanced at all 1,040 positions, covering 210,129,920 logits. This tests the two kernel paths on the same quantized model and input. It does not compare quantizations or establish accuracy on other prompts.
+
+To repeat the full-vocabulary test, keep the Balanced settings above and compare a control and a candidate with the same sliding-window allocation. Use a source file long enough to supply 32,769 tokens. Check the allocation message, since a failed or refused reservation falls back to raw weights.
+
+```bash
+out=$(mktemp -d)
+source_file=ggml/src/ggml-cuda/ggml-cuda.cu
+GGML_CUDA_SM72_STREAM=0 GGML_CUDA_SM72_COMPACT_MIB=0 \
+    build/bin/muse_history direct "$MODEL" "$source_file" 2048 "$out/base" --slot >"$out/base.csv"
+GGML_CUDA_SM72_STREAM=1 GGML_CUDA_SM72_COMPACT_MIB=9216 \
+    build/bin/muse_history direct "$MODEL" "$source_file" 2048 "$out/cache" --slot >"$out/cache.csv" 2>"$out/cache.log"
+grep -F 'using 9216 MiB for compact Q4_K weights' "$out/cache.log"
+cmp "$out/base.csv" "$out/cache.csv"
+cmp "$out/base" "$out/cache"
+```
+
 ## Single-token Q4_K kernel probes
 
 The [load sweep](stream_probe.cu) reads real GGUF rows at layer 8 and repeats the sweep in reverse order at layer 41. The [compact layout test](tight_probe.cu) checks several lossless layouts including interleaved gate and up projections. It rejects a deliberately corrupted final block. The inputs are deterministic Q8_1 vectors. The paired reference includes SwiGLU. The single reference isolates the same Q4_K dot and rounding order in a standalone kernel. Use a server comparison to measure the change from the normal llama.cpp dispatch.
