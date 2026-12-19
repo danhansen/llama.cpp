@@ -241,11 +241,39 @@ static bool ggml_cuda_match_shared_expert(const ggml_cgraph * graph, int routed_
     return true;
 }
 
+#include <cstdlib>
+
+// The Xavier MMQ path takes two 8xJ accumulators, one for gate and
+// one for up. One activation pack services both matrices. Keep the same
+// graph liveness constraints as the original fused GLU path.
+static bool sm72_prompt_pair(const ggml_tensor * up, const ggml_tensor * gate,
+        const ggml_tensor * glu, int device) {
+#if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (ggml_cuda_info().devices[device].cc != 720 || up->op != GGML_OP_MUL_MAT_ID ||
+            gate->op != GGML_OP_MUL_MAT_ID || ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU) return false;
+    const auto *w = up->src[0];
+    const auto *x = up->src[1];
+    static const int mask = std::getenv("GGML_CUDA_SM72_MMA") ? std::atoi(std::getenv("GGML_CUDA_SM72_MMA")) : 0;
+    if ((w->type == GGML_TYPE_Q5_K ? !(mask&1) : w->type != GGML_TYPE_Q6_K || !(mask&2)) ||
+            w->ne[0]!=2048 || w->ne[1]!=512 || w->ne[2]!=256 || w->ne[3]!=1 ||
+            x->ne[1]!=1 || x->ne[3]!=1 || up->src[2]->ne[0]!=8 ||
+            x->type!=GGML_TYPE_F32 || glu->type!=GGML_TYPE_F32 ||
+            !ggml_is_contiguous(w) || !ggml_is_contiguous(x) || !ggml_is_contiguous(glu) ||
+            ggml_get_src_scale(up,0) || ggml_get_src_scale(gate,0)) return false;
+    return ggml_cuda_should_fuse_mul_mat(up,gate,glu) &&
+           ggml_prec_get_src(up,1)==ggml_prec_get_src(gate,1);
+#else
+    GGML_UNUSED_VARS(up,gate,glu,device);
+    return false;
+#endif
+}
+
 // Buffer- and batch-size independent, so graph_optimize produces the same graph topology for every ubatch size (see #29986).
 static bool ggml_cuda_mul_mat_q_fusion_matches(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu, const int device) {
     const ggml_tensor * x_up = up->src[0];
     const ggml_tensor * y    = up->src[1];
 
+    if (sm72_prompt_pair(up,gate,glu,device)) return true;
     if ((up->op != GGML_OP_MUL_MAT && up->op != GGML_OP_MUL_MAT_ID) || !ggml_cuda_mmq_fusion_supported(x_up->type) ||
             (y->type != GGML_TYPE_F32 && y->type != GGML_TYPE_BF16)) {
         return false;
@@ -295,6 +323,9 @@ static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_t
     const ggml_tensor * y    = up->src[1];
     const int           cc   = ggml_cuda_info().devices[device].cc;
 
+    if (sm72_prompt_pair(up,gate,glu,device)) {
+        return y->ne[2] >= 32 && y->ne[2] <= 2048 && (uintptr_t(y->data) & 15U)==0;
+    }
     // For MUL_MAT_ID: the MMVQ/MMQ choice of ggml_cuda_mul_mat_id, with the nominal tiles of all experts (the per-expert token counts are only known on the GPU).
     const bool    is_id     = up->op == GGML_OP_MUL_MAT_ID;
     const int64_t ncols     = is_id ? y->ne[2]    : y->ne[1];

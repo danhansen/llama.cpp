@@ -3,6 +3,8 @@
 #include "mmq-config.cuh"
 #include "quantize.cuh"
 #include "mmid.cuh"
+#include "unary.cuh"
+#include <cstdlib>
 
 #include <climits>
 #include <cstdint>
@@ -71,21 +73,33 @@ static __device__ __forceinline__ void sm72_mma4(float *d, const uint2 a, const 
 #endif
 }
 
-// Gather and pack FP32 activations in groups of 16 K values per sorted column.
+// Pack the original gate/up activations just once per token. The down
+// projection has a distinct input for each route and uses sorted columns.
 // The map's unused tail is zeroed by the caller for skipped experts.
 static __global__ void sm72_pack_mma(const float4 * __restrict__ src, const int * __restrict__ ids,
         uint2 * __restrict__ out, int k, int n) {
     const int col = blockIdx.y*16 + threadIdx.y;
     if (col >= n) return;
     const int x = blockIdx.x*32 + threadIdx.x;
-    const float4 v = src[ids[col]*(k/4) + x];
+    const float4 v = src[(ids ? ids[col] : col)*(k/4) + x];
     out[(x/4*n + col)*4 + x%4] = make_uint2(sm72_half_bits(__floats2half2_rn(v.x,v.y)),
                                             sm72_half_bits(__floats2half2_rn(v.z,v.w)));
 }
 
-template<typename W, int J, int Rows>
-static __global__ void __launch_bounds__(128, 2) sm72_routed_mma(
-        const W * __restrict__ weights, const uint2 * __restrict__ y,
+// The four independent m8n8k4 products hold interleaved partial sums.
+// Reduce-scatter four values per lane with three shuffles. The split-K
+// addition order stays the same, but all lanes participate in the stores.
+static __device__ __forceinline__ float sm72_scatter4(float a, float b, float c, float d, int group) {
+    const bool odd = group & 1;
+    const float x = (odd ? b : a) + __shfl_xor_sync(0xffffffffU,odd ? a : b,4);
+    const float y = (odd ? d : c) + __shfl_xor_sync(0xffffffffU,odd ? c : d,4);
+    return (group < 2 ? x : y) + __shfl_xor_sync(0xffffffffU,group < 2 ? y : x,8);
+}
+
+template<typename W, int J, bool Pair>
+static __global__ void __launch_bounds__(128, 3) sm72_merged_mma(
+        const W * __restrict__ weights, const W * __restrict__ gate, const uint2 * __restrict__ y,
+        const int * __restrict__ src_ids,
         const int * __restrict__ dst_ids, const ggml_cuda_mm_id_tile_spec * __restrict__ tiles,
         float * __restrict__ dst, int k, int m, int n) {
     const auto spec = tiles[blockIdx.y];
@@ -94,23 +108,33 @@ static __global__ void __launch_bounds__(128, 2) sm72_routed_mma(
     const int lane = threadIdx.x;
     const int group = (lane/4)%4;
     const int local = lane%4 + (lane/16)*4;
-    const int row0 = (blockIdx.x*4 + threadIdx.y)*Rows*8;
+    constexpr int Rows = 2;
+    const int row0 = (blockIdx.x*4 + threadIdx.y)*(Pair?8:16);
     const int blocks = k/256;
     const int base = (spec.expert*m + row0 + local)*blocks;
     constexpr int Cols = J/8;
     float acc[Rows][Cols][8] = {};
-    const uint2 * b = y + (spec.col_low + min(local,count-1))*4 + group;
+    int b[Cols];
+#pragma unroll
+    for (int j=0; j<Cols; ++j) {
+        const int i = spec.col_low + min(local + j*8,count-1);
+        b[j] = (Pair ? src_ids[i] : i)*4 + group;
+    }
     for (int ib=0; ib<blocks; ++ib) {
 #pragma unroll
         for (int h=0; h<16; h++) {
             uint2 a[Rows];
 #pragma unroll
             for (int i=0; i<Rows; i++) {
-                a[i] = sm72_decode4(weights[base+i*8*blocks+ib], h, group);
+                if constexpr (Pair) {
+                    a[i] = sm72_decode4((i==0 ? weights : gate)[base+ib], h, group);
+                } else {
+                    a[i] = sm72_decode4(weights[base+i*8*blocks+ib], h, group);
+                }
             }
 #pragma unroll
             for (int j=0; j<Cols; ++j) {
-                const uint2 v = b[((ib*16+h)*n + min(j*8, max(0,count-1-local)))*4];
+                const uint2 v = y[(ib*16+h)*n*4 + b[j]];
 #pragma unroll
                 for (int i=0; i<Rows; ++i) sm72_mma4(acc[i][j], a[i], v);
             }
@@ -119,21 +143,28 @@ static __global__ void __launch_bounds__(128, 2) sm72_routed_mma(
 #pragma unroll
     for (int j=0; j<Cols; ++j) {
 #pragma unroll
-        for (int i=0; i<Rows; ++i) {
+        for (int l=0; l<8; l+=4) {
+            const int c = j*8 + (lane & 2) + l + (group & 1);
+            const int r = row0 + (local & ~2) + (group & 2);
+            float v[2];
 #pragma unroll
-            for (int l=0; l<8; ++l) {
-                float val = acc[i][j][l];
-                val += __shfl_xor_sync(0xffffffffU,val,4);
-                val += __shfl_xor_sync(0xffffffffU,val,8);
-                const int c = j*8 + (lane & 2) + (l & 5);
-                const int r = row0 + i*8 + (local & ~2) + (l & 2);
-                if (group==0 && c<count) dst[dst_ids[spec.col_low+c]*m+r] = val;
+            for (int i=0; i<2; ++i) {
+                const float * p = &acc[i][j][l];
+                v[i] = sm72_scatter4(p[0],p[1],p[2],p[3],group);
+            }
+            if (c<count) {
+                float * out = dst + dst_ids[spec.col_low+c]*m + r;
+                if constexpr (Pair) {
+                    out[0] = v[0]*ggml_cuda_op_silu_single(v[1]);
+                } else {
+                    out[0] = v[0];
+                    out[8] = v[1];
+                }
             }
         }
     }
 }
 #endif
-
 
 static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream, const ggml_prec prec_src1) {
     switch (args.type_x) {
@@ -373,7 +404,7 @@ void ggml_cuda_mul_mat_q(
 #if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     // Scope the treatment to contiguous router matrices in Qwen4. The
     // original MMQ implementation handles every other case.
-    const bool expert_72 = cc==720 && ids && !fusion && ne02==256 && ne03==1 &&
+    const bool expert_72 = cc==720 && ids && (!fusion || (gate && fusion->glu_op==GGML_GLU_OP_SWIGLU)) && ne02==256 && ne03==1 &&
         ne13==1 && ne1==8 && ne12>=32 && ne12<=2048 && ids->ne[0]==8 &&
         ((ne00==2048 && ne01==512 && ne11==1) || (ne00==512 && ne01==2048 && ne11==8)) &&
         (src0->type==GGML_TYPE_Q5_K || src0->type==GGML_TYPE_Q6_K) &&
@@ -390,18 +421,24 @@ void ggml_cuda_mul_mat_q(
         const int ntiles = ggml_cuda_mm_ids_n_tiles(ne02,n,J);
         ggml_cuda_pool_alloc<int32_t> src_map(ctx.pool(),n), dst_map(ctx.pool(),n);
         ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> tiles(ctx.pool(),ntiles);
-        ggml_cuda_pool_alloc<uint2> packed(ctx.pool(),size_t(n)*ne00/4);
-        CUDA_CHECK(cudaMemsetAsync(src_map.get(),0,n*sizeof(int),stream));
+        const int n_pack = gate ? int(ne12) : n;
+        ggml_cuda_pool_alloc<uint2> packed(ctx.pool(),size_t(n_pack)*ne00/4);
+        if (!gate) CUDA_CHECK(cudaMemsetAsync(src_map.get(),0,n*sizeof(int),stream));
         ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data,src_map.get(),dst_map.get(),tiles.get(),
             ne02,ne12,8,ne11,J,ids->nb[1]/sizeof(int),ne11,false,dst_d,ne0,s1,s2,dst->type,stream);
-        sm72_pack_mma<<<dim3(ne00/128,(n+15)/16),dim3(32,16),0,stream>>>(
-            (const float4 *) src1->data,src_map.get(),packed.get(),ne00,n);
+        sm72_pack_mma<<<dim3(ne00/128,(n_pack+15)/16),dim3(32,16),0,stream>>>(
+            (const float4 *) src1->data,gate ? nullptr : src_map.get(),packed.get(),ne00,n_pack);
         const auto launch = [&](auto *weights, auto width) {
             constexpr int W = decltype(width)::value;
-            constexpr int Rows = 2;
-            sm72_routed_mma<std::remove_pointer_t<decltype(weights)>,W,Rows>
-                <<<dim3(ne01/(4*8*Rows),ntiles),dim3(32,4),0,stream>>>
-                (weights,packed.get(),dst_map.get(),tiles.get(),(float *) dst_d,ne00,ne01,n);
+            using Data = std::remove_pointer_t<decltype(weights)>;
+            if (gate) {
+                sm72_merged_mma<Data,W,true><<<dim3(ne01/32,ntiles),dim3(32,4),0,stream>>>(
+                    weights,(const Data *) gate->data,packed.get(),src_map.get(),dst_map.get(),
+                    tiles.get(),(float *) dst_d,ne00,ne01,n_pack);
+            } else {
+                sm72_merged_mma<Data,W,false><<<dim3(ne01/64,ntiles),dim3(32,4),0,stream>>>(
+                    weights,nullptr,packed.get(),nullptr,dst_map.get(),tiles.get(),(float *) dst_d,ne00,ne01,n_pack);
+            }
         };
         const auto dispatch = [&](auto *weights) {
             switch (J) {
