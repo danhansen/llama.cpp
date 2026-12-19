@@ -1198,20 +1198,26 @@ static __global__ void __launch_bounds__(128, 2) flash_attn_ext_f16_window(
     // The mask may be circular or contain a finite bias. Skip a block
     // only if every entry in all valid rows is exactly FP16 minus infinity.
     __shared__ uint32_t live[32768 / 256];
+    // A live tile still needs masking if any entry has a nonzero bit
+    // pattern. This preserves finite biases as well as partial windows.
+    __shared__ uint32_t nonzero[32768 / 256];
     __shared__ int2 extent[4];
     int lo = kv/64;
     int hi = -1;
     for (int b = warp; b < kv/256; b += 4) {
-        unsigned any = 0;
+        unsigned any = 0, change = 0;
 #pragma unroll
         for (int r = 0; r < 4; ++r) {
             const int row = min(jt*4+r, int(nq.z)-1);
             const uint4 m = reinterpret_cast<const uint4 *>(mask + int64_t(row)*sm1)[b*32+lane];
             constexpr unsigned neg = 0xfc00fc00u;
+            change |= m.x | m.y | m.z | m.w;
             any |= (m.x ^ neg) | (m.y ^ neg) | (m.z ^ neg) | (m.w ^ neg);
         }
         const unsigned bits = __ballot_sync(0xffffffffu, any != 0);
+        const unsigned has_bias = __ballot_sync(0xffffffffu, change != 0);
         if (lane == 0) {
+            nonzero[b] = has_bias;
             live[b] = bits;
             if (bits) {
                 lo = min(lo, 4*b + (__ffs(bits)-1)/8);
@@ -1232,7 +1238,7 @@ static __global__ void __launch_bounds__(128, 2) flash_attn_ext_f16_window(
     flash_attn_ext_f16_process_tile<128, 128, 4, 16, 4, false, false, false, false, false, false, half2, half2>(
         q + head*sq2, k + group*sk2, v + group*sv2, mask, nullptr, nullptr, out + head*64, nullptr,
         scale, 1.f, 0.f, nq, heads, 16, kv, sq1, sq2, sk1, sv1, sm1, fattn_bias_indexed{}, jt, 0,
-        empty ? 0 : lo, empty ? kv/64 : hi+1, kv/64, empty ? nullptr : live);
+        empty ? 0 : lo, empty ? kv/64 : hi+1, kv/64, empty ? nullptr : live, empty ? nullptr : nonzero);
 #endif
 }
 
