@@ -256,7 +256,8 @@ static bool sm72_prompt_pair(const ggml_tensor * up, const ggml_tensor * gate,
     const auto *w = up->src[0];
     const auto *x = up->src[1];
     static const int mask = std::getenv("GGML_CUDA_SM72_MMA") ? std::atoi(std::getenv("GGML_CUDA_SM72_MMA")) : 0;
-    if ((w->type == GGML_TYPE_Q5_K ? !(mask&1) : w->type != GGML_TYPE_Q6_K || !(mask&2)) ||
+    if (((w->type == GGML_TYPE_Q5_K || w->type == GGML_TYPE_Q4_K) ? !(mask&1) :
+            w->type != GGML_TYPE_Q6_K || !(mask&2)) || w->type!=gate->src[0]->type ||
             w->ne[0]!=2048 || w->ne[1]!=512 || w->ne[2]!=256 || w->ne[3]!=1 ||
             x->ne[1]!=1 || x->ne[3]!=1 || up->src[2]->ne[0]!=8 ||
             x->type!=GGML_TYPE_F32 || glu->type!=GGML_TYPE_F32 ||
@@ -284,7 +285,8 @@ static bool sm72_can_chain(const ggml_cgraph *graph,int i,const ggml_tensor *up,
             down->ne[0]!=2048 || down->ne[1]!=8 || down->ne[2]!=up->src[1]->ne[2] ||
             down->ne[3]!=1 || ggml_get_src_scale(down,0)) return false;
     const auto *d=down->src[0];
-    return d->type==GGML_TYPE_Q6_K && d->ne[0]==512 && d->ne[1]==2048 &&
+    return (d->type==GGML_TYPE_Q6_K || d->type==GGML_TYPE_Q5_K || d->type==GGML_TYPE_Q4_K) &&
+           d->ne[0]==512 && d->ne[1]==2048 &&
            d->ne[2]==256 && d->ne[3]==1 && ggml_is_contiguous(d);
 }
 

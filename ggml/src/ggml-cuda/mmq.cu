@@ -309,7 +309,20 @@ static __device__ __forceinline__ uint2 sm72_q5_words8(const block_q5_K &w,int s
     return make_uint2(((lo.x>>(4*(s%2)))&0x0f0f0f0fu)|(((hi.x>>s)&0x01010101u)<<4),
                       ((lo.y>>(4*(s%2)))&0x0f0f0f0fu)|(((hi.y>>s)&0x01010101u)<<4));
 }
-static __device__ __forceinline__ int2 sm72_q5_factors(const block_q5_K &w,int s) {
+// Q4_K and Q5_K store the same 6-bit affine scale and minimum
+// metadata. Q4_K needs no extra high-bit plane and feeds unsigned
+// values 0..15 directly into the signed byte WMMA fragments.
+static __device__ __forceinline__ unsigned sm72_s8s(const block_q4_K &w,int s,int p) {
+    static_assert(sizeof(block_q4_K)==144 && offsetof(block_q4_K,qs)%8==0);
+    const unsigned lo=*(const unsigned *)(w.qs+(s/2)*32+p);
+    return (lo>>(4*(s%2)))&0x0f0f0f0fu;
+}
+static __device__ __forceinline__ uint2 sm72_q5_words8(const block_q4_K &w,int s,int p) {
+    const uint2 lo=*(const uint2 *)(w.qs+(s/2)*32+p);
+    return make_uint2((lo.x>>(4*(s%2)))&0x0f0f0f0fu,(lo.y>>(4*(s%2)))&0x0f0f0f0fu);
+}
+template<class W>
+static __device__ __forceinline__ int2 sm72_q5_factors(const W &w,int s) {
     const int d=s<4?w.scales[s]&63:(w.scales[s+4]&15)|((w.scales[s-4]>>6)<<4);
     const int m=s<4?w.scales[s+4]&63:(w.scales[s+4]>>4)|((w.scales[s]>>6)<<4);
     return make_int2(d,m);
@@ -329,7 +342,7 @@ static __device__ __forceinline__ void sm72_imma_k16(sm72_acc8 &acc,
 }
 #endif
 
-template<typename W,int J,bool Pair,bool QuantOut=false>
+template<typename W,int J,bool Pair,bool QuantOut=false,bool NextOffset=false>
 static __global__ void __launch_bounds__(128,3) sm72_imma_moe(
         const W * __restrict__ w, const W * __restrict__ gate,
         const uint4 * __restrict__ y, const float4 * __restrict__ scales,
@@ -426,6 +439,10 @@ static __global__ void __launch_bounds__(128,3) sm72_imma_moe(
         // The down kernel reads the same expert and tile order directly.
         static_assert(Pair);
         __shared__ float peak[Parts][4][16];
+        // Q4_K and Q5_K down projections use affine levels. Prepare
+        // one quantized input sum for each 32-element activation group
+        // as part of the SwiGLU pack. Keep Q6_K on the original path.
+        __shared__ int partial[NextOffset?Parts:1][4][16];
         const int g=lane%4;
 #pragma unroll
         for (int j=0;j<Parts;++j) {
@@ -447,7 +464,7 @@ static __global__ void __launch_bounds__(128,3) sm72_imma_moe(
             for(int c=0;c<4;++c) {
                 const int idx=4*g+c;
                 const float a=fmaxf(fmaxf(peak[j][0][idx],peak[j][1][idx]),fmaxf(peak[j][2][idx],peak[j][3][idx]));
-                if (threadIdx.y==0 && lane<4) next_d[pos*16+idx]=a*(1.f/127.f);
+                if (threadIdx.y==0 && lane<4) next_d[pos*(NextOffset?32:16)+idx]=a*(1.f/127.f);
                 v[c]=result[j][0][c]*(a==0?0.f:__fdiv_rn(127.f,a));
             }
             const unsigned per_row=sm72_pack4_rn(make_float4(v[0],v[1],v[2],v[3]),1.f);
@@ -465,6 +482,26 @@ static __global__ void __launch_bounds__(128,3) sm72_imma_moe(
             const int chunk=2*threadIdx.y+lane/16;
             const int out=(pos*32+col*4+chunk%4)*4+chunk/4+2*(column/2);
             next[out]=word;
+            if constexpr (NextOffset) {
+                // The other half warp holds four more bytes from the
+                // same column. Sum both, then combine the four warps.
+                int sum=__dp4a(int(word),0x01010101,0);
+                sum+=__shfl_xor_sync(0xffffffffu,sum,16);
+                if(lane<16) partial[j][threadIdx.y][4*g+column]=sum;
+            }
+        }
+        if constexpr (NextOffset) {
+            __syncthreads();
+            if(threadIdx.y==0 && lane<16) {
+#pragma unroll
+                for(int j=0;j<Parts;++j) {
+                    const int idx=((blockIdx.y*tile_parts+j)*16+blockIdx.x)*32+lane;
+                    int sum=0;
+#pragma unroll
+                    for(int r=0;r<4;r++)sum+=partial[j][r][lane];
+                    next_d[idx+16]=next_d[idx]*float(sum);
+                }
+            }
         }
         return;
     }
@@ -494,11 +531,14 @@ bool sm72_try_routed_chain(ggml_backend_cuda_context &ctx, const ggml_tensor *up
         const ggml_tensor *gate, ggml_tensor *down) {
     const auto *w=up->src[0], *x=up->src[1], *d=down->src[0], *ids=up->src[2];
     const int n=x->ne[2];
-    const bool q5=w->type==GGML_TYPE_Q5_K;
+    const bool affine=w->type==GGML_TYPE_Q5_K || w->type==GGML_TYPE_Q4_K;
+    const bool offset_down=d->type==GGML_TYPE_Q5_K || d->type==GGML_TYPE_Q4_K;
+    if ((!affine && w->type!=GGML_TYPE_Q6_K) || (!offset_down && d->type!=GGML_TYPE_Q6_K) ||
+            gate->src[0]->type!=w->type) return false;
     static const int mask=std::getenv("GGML_CUDA_SM72_MMA")?std::atoi(std::getenv("GGML_CUDA_SM72_MMA")):0;
     static const int im=std::getenv("GGML_CUDA_SM72_INT8")?std::atoi(std::getenv("GGML_CUDA_SM72_INT8")):7;
     static const int width=std::getenv("GGML_CUDA_SM72_WIDTH")?std::atoi(std::getenv("GGML_CUDA_SM72_WIDTH")):0;
-    const int want=4|(q5?1:2);
+    const int want=4|(affine?1:2);
     const int J=width?width:n>256?32:16;
     static const bool chain=!std::getenv("GGML_CUDA_SM72_CHAIN") || std::atoi(std::getenv("GGML_CUDA_SM72_CHAIN"))!=0;
     if (!chain || (mask&im&want)!=want || (J!=16 && J!=32) || n<32 || n>2048 ||
@@ -512,9 +552,9 @@ bool sm72_try_routed_chain(ggml_backend_cuda_context &ctx, const ggml_tensor *up
     ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> tiles(ctx.pool(),ntiles);
     const size_t cols=size_t(ntiles)*J;
     ggml_cuda_pool_alloc<uint4> input(ctx.pool(),cols*2048/16);
-    ggml_cuda_pool_alloc<float> factors(ctx.pool(),cols*2048/32*(q5?2:1));
+    ggml_cuda_pool_alloc<float> factors(ctx.pool(),cols*2048/32*(affine?2:1));
     ggml_cuda_pool_alloc<uint4> hidden(ctx.pool(),cols*512/16);
-    ggml_cuda_pool_alloc<float> hscales(ctx.pool(),cols*512/32);
+    ggml_cuda_pool_alloc<float> hscales(ctx.pool(),cols*512/32*(offset_down?2:1));
     ggml_cuda_launch_mm_ids_helper((const int32_t *)ids->data,srcmap.get(),dstmap.get(),tiles.get(),
             256,n,8,1,J,ids->nb[1]/sizeof(int),1,false,down->data,2048,2048,8*2048,GGML_TYPE_F32,stream);
     ggml_cuda_pool_alloc<uint2> raw(ctx.pool(),size_t(n)*2048/8);
@@ -526,22 +566,33 @@ bool sm72_try_routed_chain(ggml_backend_cuda_context &ctx, const ggml_tensor *up
         sm72_imma_gather<Offset><<<dim3(16,ntiles*parts),dim3(32,4),0,stream>>>(
             raw.get(),meta.get(),srcmap.get(),tiles.get(),input.get(),factors.get(),parts);
     };
-    if (q5)prepare(std::true_type{});else prepare(std::false_type{});
+    if (affine)prepare(std::true_type{});else prepare(std::false_type{});
     auto launch=[&](auto *weight,auto width_tag) {
         constexpr int Width=decltype(width_tag)::value;
         using T=std::remove_pointer_t<decltype(weight)>;
-        sm72_imma_moe<T,Width,true,true><<<dim3(16,ntiles),dim3(32,4),0,stream>>>(
-            weight,(const T *)gate->src[0]->data,input.get(),(const float4 *)factors.get(),
-            nullptr,tiles.get(),nullptr,2048,512,parts,(unsigned *)hidden.get(),hscales.get());
-        sm72_imma_moe<const block_q6_K,Width,false><<<dim3(32,ntiles),dim3(32,4),0,stream>>>(
-            (const block_q6_K *)d->data,nullptr,hidden.get(),(const float4 *)hscales.get(),
-            dstmap.get(),tiles.get(),(float *)down->data,512,2048,parts);
+        auto pair=[&](auto kind) {
+            constexpr bool Offset=decltype(kind)::value;
+            sm72_imma_moe<T,Width,true,true,Offset><<<dim3(16,ntiles),dim3(32,4),0,stream>>>(
+                weight,(const T *)gate->src[0]->data,input.get(),(const float4 *)factors.get(),
+                nullptr,tiles.get(),nullptr,2048,512,parts,(unsigned *)hidden.get(),hscales.get());
+        };
+        if(offset_down)pair(std::true_type{});else pair(std::false_type{});
+        auto out=[&](auto *dw) {
+            using D=std::remove_pointer_t<decltype(dw)>;
+            sm72_imma_moe<D,Width,false><<<dim3(32,ntiles),dim3(32,4),0,stream>>>(
+                dw,nullptr,hidden.get(),(const float4 *)hscales.get(),
+                dstmap.get(),tiles.get(),(float *)down->data,512,2048,parts);
+        };
+        if(d->type==GGML_TYPE_Q4_K)out((const block_q4_K *)d->data);
+        else if(d->type==GGML_TYPE_Q5_K)out((const block_q5_K *)d->data);
+        else out((const block_q6_K *)d->data);
     };
     auto run=[&](auto *weight){
         launch(weight,std::integral_constant<int,16>{});
         if(J==32)launch(weight,std::integral_constant<int,32>{});
     };
-    if(q5)run((const block_q5_K*)w->data);
+    if(w->type==GGML_TYPE_Q4_K)run((const block_q4_K*)w->data);
+    else if(affine)run((const block_q5_K*)w->data);
     else run((const block_q6_K*)w->data);
     CUDA_CHECK(cudaGetLastError());
     return true;
@@ -789,31 +840,32 @@ void ggml_cuda_mul_mat_q(
     const bool expert_72 = cc==720 && ids && (!fusion || (gate && fusion->glu_op==GGML_GLU_OP_SWIGLU)) && ne02==256 && ne03==1 &&
         ne13==1 && ne1==8 && ne12>=32 && ne12<=2048 && ids->ne[0]==8 &&
         ((ne00==2048 && ne01==512 && ne11==1) || (ne00==512 && ne01==2048 && ne11==8)) &&
-        (src0->type==GGML_TYPE_Q5_K || src0->type==GGML_TYPE_Q6_K) &&
+        (src0->type==GGML_TYPE_Q4_K || src0->type==GGML_TYPE_Q5_K || src0->type==GGML_TYPE_Q6_K) &&
         src1->type==GGML_TYPE_F32 && dst->type==GGML_TYPE_F32 &&
         ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst) &&
         (uintptr_t(src1->data) & 15U)==0 && nb0==sizeof(float);
     static const int mma72 = std::getenv("GGML_CUDA_SM72_MMA") ? std::atoi(std::getenv("GGML_CUDA_SM72_MMA")) : 0;
     static const int width72 = std::getenv("GGML_CUDA_SM72_WIDTH") ? std::atoi(std::getenv("GGML_CUDA_SM72_WIDTH")) : 0;
-    const bool use_mma72 = expert_72 && (mma72 & (ne00==512 ? 4 : src0->type==GGML_TYPE_Q5_K ? 1 : 2));
+    static const int masks = std::getenv("GGML_CUDA_SM72_INT8") ? std::atoi(std::getenv("GGML_CUDA_SM72_INT8")) : 7;
+    const int bit=ne00==512 ? 4 : src0->type==GGML_TYPE_Q6_K ? 2 : 1;
+    const int J = width72 ? width72 : ne12 > 256 ? 32 : 16;
+    const bool int8_path=J>=16 && !(uintptr_t(src0_d)&7u) && (!gate || !(uintptr_t(gate->data)&7u)) && (masks&bit);
+    const bool use_mma72 = expert_72 && (mma72&bit) && (src0->type!=GGML_TYPE_Q4_K || int8_path);
     if (use_mma72) {
-        const int J = width72 ? width72 : ne12 > 256 ? 32 : 16;
         GGML_ASSERT(J==8 || J==16 || J==32);
         const int n = ne12*8;
         const int ntiles = ggml_cuda_mm_ids_n_tiles(ne02,n,J);
         ggml_cuda_pool_alloc<int32_t> src_map(ctx.pool(),n), dst_map(ctx.pool(),n);
         ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> tiles(ctx.pool(),ntiles);
         const int n_pack = gate ? int(ne12) : n;
-        static const int masks = std::getenv("GGML_CUDA_SM72_INT8") ? std::atoi(std::getenv("GGML_CUDA_SM72_INT8")) : 7;
-        const bool int8_path=J>=16 && !(uintptr_t(src0_d)&7u) && (!gate || !(uintptr_t(gate->data)&7u)) && (masks & (ne00==512 ? 4 : src0->type==GGML_TYPE_Q5_K ? 1 : 2));
         ggml_cuda_pool_alloc<uint2> packed(ctx.pool(),int8_path ? size_t(ntiles)*J*ne00/8 : size_t(n_pack)*ne00/4);
         if (!gate && !int8_path) CUDA_CHECK(cudaMemsetAsync(src_map.get(),0,n*sizeof(int),stream));
         ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data,src_map.get(),dst_map.get(),tiles.get(),
             ne02,ne12,8,ne11,J,ids->nb[1]/sizeof(int),ne11,false,dst_d,ne0,s1,s2,dst->type,stream);
         if (int8_path) {
             const int parts=J/16;
-            const bool q5=src0->type==GGML_TYPE_Q5_K;
-            ggml_cuda_pool_alloc<float> factors(ctx.pool(),size_t(ntiles)*J*ne00/32*(q5?2:1));
+            const bool affine=src0->type!=GGML_TYPE_Q6_K;
+            ggml_cuda_pool_alloc<float> factors(ctx.pool(),size_t(ntiles)*J*ne00/32*(affine?2:1));
             const dim3 quant_grid(ne00/32,ntiles*parts), quant_block(32,4);
             const auto *input=(const float4 *)src1->data;
             auto *codes=(uint4 *)packed.get();
@@ -827,8 +879,8 @@ void ggml_cuda_mul_mat_q(
                     sm72_imma_gather<Offset><<<dim3(16,ntiles*parts),dim3(32,4),0,stream>>>(
                         raw.get(),meta.get(),src_map.get(),tiles.get(),codes,factors.get(),parts);
                 };
-                if (q5)prepare(std::true_type{});else prepare(std::false_type{});
-            } else if (q5) {
+                if (affine)prepare(std::true_type{});else prepare(std::false_type{});
+            } else if (affine) {
                 sm72_imma_quantize<true><<<quant_grid,quant_block,0,stream>>>(
                     input,src_map.get(),tiles.get(),codes,factors.get(),ne00,parts);
             } else {
@@ -852,7 +904,8 @@ void ggml_cuda_mul_mat_q(
                 run8(weights,std::integral_constant<int,16>{});
                 if (J==32) run8(weights,std::integral_constant<int,32>{});
             };
-            if (src0->type==GGML_TYPE_Q5_K) run_type((const block_q5_K *)src0_d);
+            if (src0->type==GGML_TYPE_Q4_K) run_type((const block_q4_K *)src0_d);
+            else if (src0->type==GGML_TYPE_Q5_K) run_type((const block_q5_K *)src0_d);
             else run_type((const block_q6_K *)src0_d);
             CUDA_CHECK(cudaGetLastError());
             return;
