@@ -1,4 +1,5 @@
 #include "models.h"
+#include "llama-replay.h"
 
 #include "llama-impl.h"
 #include "llama-memory-recurrent.h"
@@ -211,7 +212,6 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
 
     const auto kv_head = mctx_cur->get_head();
 
-    const int64_t n_pend       = cparams.n_rs_seq + 1;
     const int64_t n_seqs       = ubatch.n_seqs;
     const int64_t n_seq_tokens = ubatch.n_seq_tokens;
 
@@ -230,6 +230,13 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
     ggml_tensor * spv  = mctx_cur->get_spv_l(il);
     ggml_tensor * spgb = mctx_cur->get_spgb_l(il);
 
+    const int64_t n_pend = spk->ne[0] / (S_k*H_k);
+    const bool history = n_pend != int64_t(cparams.n_rs_seq) + 1;
+    if (history) {
+        GGML_ASSERT(n_seqs == 1 && spk->ne[1] == 1 && kv_head == 0 && g0 == 1 && S_v == 128);
+        GGML_ASSERT(n_pend == 2*llama_replay::capacity(hparams));
+    }
+
     ggml_tensor * ck  = ggml_reshape_4d(ctx0, spk,  S_k, H_k,   n_pend, spk->ne[1]);
     ggml_tensor * cv  = ggml_reshape_4d(ctx0, spv,  S_v, H_v,   n_pend, spv->ne[1]);
     ggml_tensor * cgb = ggml_reshape_4d(ctx0, spgb, g0,  H_v, 2*n_pend, spgb->ne[1]);
@@ -239,11 +246,13 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
         return ggml_reshape_4d(ctx0, build_rs(inp, rows, rows->ne[0], n_seqs, nullptr, true), c->ne[0], c->ne[1], c->ne[2], n_seqs);
     };
 
-    ggml_tensor * pk  = gather(spk,  ck);
-    ggml_tensor * pv  = gather(spv,  cv);
-    ggml_tensor * pgb = gather(spgb, cgb);
+    // SM72 writes disjoint slots in these persistent rows, so the normal
+    // pending-row gather and the four trailing copies are unnecessary.
+    ggml_tensor * pk  = history ? ck  : gather(spk,  ck);
+    ggml_tensor * pv  = history ? cv  : gather(spv,  cv);
+    ggml_tensor * pgb = history ? cgb : gather(spgb, cgb);
 
-    const bool keep = rs_replay_keep(cparams, n_seq_tokens);
+    const bool keep = rs_replay_keep(cparams, n_seq_tokens) || (history && n_seq_tokens == 1);
 
     ggml_tensor * state_dst = ggml_view_2d(ctx0, ssm_states_all, hparams.n_embd_s(), n_seqs, ssm_states_all->nb[1], kv_head*row_size);
 
@@ -279,7 +288,11 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
             ggml_row_size(result->type, S_v*H_v*n_seq_tokens*n_seqs));
     ggml_build_forward_expand(gf, ggml_cpy(ctx0, new_state, state_dst));
 
-    store_inputs();
+    if (history) {
+        result->op_params[3] = llama_replay::op_tag;
+    } else {
+        store_inputs();
+    }
 
     return output;
 }

@@ -4268,8 +4268,20 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
     GGML_UNUSED(reg);
 }
 
+#if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+static bool ggml_cuda_sm72_replay_v1(ggml_backend_dev_t dev) {
+    const auto * ctx = static_cast<const ggml_backend_cuda_device_context *>(dev->context);
+    return ggml_cuda_info().devices[ctx->device].cc == 720;
+}
+#endif
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+#if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (strcmp(name, "ggml_cuda_sm72_replay_v1") == 0) {
+        return (void *) ggml_cuda_sm72_replay_v1;
+    }
+#endif
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
         return (void *)ggml_backend_cuda_comm_init;
     }

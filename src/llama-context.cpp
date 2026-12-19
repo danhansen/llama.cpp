@@ -1,4 +1,5 @@
 #include "llama-context.h"
+#include "llama-replay.h"
 
 #include "ggml.h"
 #include "llama-arch.h"
@@ -192,6 +193,16 @@ llama_context::llama_context(
     }
 
     cparams.n_rs_seq = params.n_rs_seq;
+    // Direct decode can also use the pending-state path. The extra slot
+    // gives it a convolution window, without changing ordinary contexts.
+    const bool scalar_gdn = model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE ||
+                            model.arch == LLM_ARCH_QWEN4EXP || model.arch == LLM_ARCH_CLOVER_MOE;
+    if (params.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && scalar_gdn && llama_replay::capacity(hparams)) {
+        if (cparams.n_seq_max != 1 || cparams.n_rs_seq > 2 || !params.offload_kqv) {
+            throw std::runtime_error("LLAMA_SM72_REPLAY needs a single sequence, GPU state and at most two rollback slots");
+        }
+        cparams.n_rs_seq = std::max(cparams.n_rs_seq, 1u);
+    }
     if (cparams.n_rs_seq > 0 && (!llm_arch_supports_rs_rollback(model.arch) || !hparams.causal_attn)) {
         LLAMA_LOG_DEBUG("%s: n_rs_seq=%u requested but model does not support recurrent partial rollback; clamping to 0\n",
                         __func__, cparams.n_rs_seq);

@@ -10,6 +10,31 @@
 
 constexpr int gdn_cols_per_warp = 4;
 
+// Versioned together with the CUDA registry probe and llama-replay.h.
+// Pending tensors hold keys, value corrections and scalar decays.
+constexpr int32_t sm72_history_tag = 0x52534d31;
+
+// The eight lanes owning one column gather the same elements in the
+// same order as the default kernel. Store consecutive per-lane groups
+// as float4 so each replay needs four vector loads in place of 16 scalars.
+static __device__ __forceinline__ void sm72_replay_load(float * reg, const float * ptr, int lane) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float4 v = reinterpret_cast<const float4 *>(ptr)[8*i+lane];
+        reg[4*i] = v.x;
+        reg[4*i+1] = v.y;
+        reg[4*i+2] = v.z;
+        reg[4*i+3] = v.w;
+    }
+}
+
+static __device__ __forceinline__ void sm72_replay_store(float * ptr, const float * reg, int lane) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        reinterpret_cast<float4 *>(ptr)[8*i+lane] = make_float4(reg[4*i],reg[4*i+1],reg[4*i+2],reg[4*i+3]);
+    }
+}
+
 // replay: pending tokens to run before the new ones (see ggml_gated_delta_net_ext)
 struct gdn_replay_args {
     const float *   pk;    // [S_v, H_k, n_pend, n_seqs]
@@ -79,7 +104,7 @@ static __global__ void sm72_recurrent_inputs(
 #endif
 
 // prologue: q and k are the raw rows, beta the logits and g the alpha of the gate (see ggml_cuda_gated_delta_net_prologue)
-template <typename T, int S_v, bool KDA, bool keep_rs_t, bool replay = false, int cols_per_warp = gdn_cols_per_warp, bool prologue = false, bool packed_qk = false>
+template <typename T, int S_v, bool KDA, bool keep_rs_t, bool replay = false, int cols_per_warp = gdn_cols_per_warp, bool prologue = false, bool packed_qk = false, bool history = false>
 __global__ void __launch_bounds__((ggml_cuda_get_physical_warp_size() < S_v ? ggml_cuda_get_physical_warp_size() : S_v) * 4, 2)
 gated_delta_net_cuda(const T *     q,
                                      const T *     k,
@@ -141,13 +166,46 @@ gated_delta_net_cuda(const T *     q,
     // state is stored transposed: M[col][i] = S[i][col], row col is contiguous
 
     ggml_cuda_pdl_sync();
+    if constexpr (history) {
+        static_assert(lanes_per_col == 8 && rows_per_lane == 16);
+        sm72_replay_load(s_shard, curr_state, lane_in_col);
+    } else {
 #pragma unroll
-    for (int r = 0; r < rows_per_lane; r++) {
-        const int i = r * lanes_per_col + lane_in_col;
-        s_shard[r]  = curr_state[i];
+        for (int r = 0; r < rows_per_lane; r++) {
+            const int i = r * lanes_per_col + lane_in_col;
+            s_shard[r]  = curr_state[i];
+        }
     }
 
-    if constexpr (replay) {
+    int write_base = 0;
+    if constexpr (history) {
+        static_assert(replay && !KDA && !keep_rs_t && S_v == 128 && std::is_same_v<T, float>);
+        const int cursor = rep.n_rep[sequence];
+        const int count = cursor & 255;
+        const int bank = (cursor >> 8) & 1;
+        const int limit = rep.n_pend/2;
+        const bool flush = count + n_tokens > limit;
+        const int base = bank*limit;
+        write_base = flush ? (1-bank)*limit : base + count;
+        // A copied state needs the unchanged checkpoint in the output
+        // tail. The in-place fast path avoids this store until overflow.
+        if (rep.keep && !flush && curr_state != state + col*S_v) {
+            sm72_replay_store(state+col*S_v, s_shard, lane_in_col);
+        }
+        for (int t = base; t < base + count; ++t) {
+            float key[16];
+            sm72_replay_load(key, rep.pk + sequence*rep.sk3 + t*rep.sk2 + iq1*rep.sk1, lane_in_col);
+            const float correction = rep.pv[sequence*rep.sv3 + t*rep.sv2 + h_idx*rep.sv1 + col];
+            const float decay = rep.pgb[sequence*rep.sg3 + t*rep.sg2 + h_idx*rep.sg1];
+#pragma unroll
+            for (int r = 0; r < rows_per_lane; ++r) {
+                s_shard[r] = decay*s_shard[r] + key[r]*correction;
+            }
+        }
+        if (rep.keep && flush) {
+            sm72_replay_store(state+col*S_v, s_shard, lane_in_col);
+        }
+    } else if constexpr (replay) {
         const int     n_r = rep.n_rep[sequence];
         const float * pk  = rep.pk  + sequence * rep.sk3 + iq1   * rep.sk1;
         const float * pv  = rep.pv  + sequence * rep.sv3 + h_idx * rep.sv1;
@@ -250,7 +308,7 @@ gated_delta_net_cuda(const T *     q,
             g_log = ((alpha > 20.0f) ? alpha : log1pf(expf(alpha))) * rep.a[h_idx];
         }
 
-        if constexpr (replay && !KDA) {
+        if constexpr (replay && !KDA && !history) {
             if (rep.st[0] != nullptr) {
                 // keep the inputs of this token pending: one CTA per k head writes k, each column its v
                 const bool first = blockIdx.z == 0 && threadIdx.y == 0 && col_in_warp == 0;
@@ -284,6 +342,21 @@ gated_delta_net_cuda(const T *     q,
 
             // delta[col] = (v[col] - g * kv[col]) * beta
             float delta_col = (ggml_cuda_cast<float>(v_t[col]) - g_val * kv_col) * beta_val;
+
+            if constexpr (history) {
+                if (rep.keep) {
+                    const int slot = write_base + t;
+                    const bool first = blockIdx.z == 0 && threadIdx.y == 0 && col_in_warp == 0;
+                    if (first && h_idx < neqk1_magic.z) {
+                        float * out_k = rep.st[0] + sequence*rep.sk3 + slot*rep.sk2 + h_idx*rep.sk1;
+                        sm72_replay_store(out_k, k_reg, lane_in_col);
+                    }
+                    if (lane_in_col == 0) {
+                        rep.st[1][sequence*rep.sv3+slot*rep.sv2+h_idx*rep.sv1+col] = delta_col;
+                        if (first) rep.st[2][sequence*rep.sg3+slot*rep.sg2+h_idx*rep.sg1] = g_val;
+                    }
+                }
+            }
 
             // fused: S[i][col] = g * S[i][col] + k[i] * delta[col]
             // attn[col] = (S^T @ q)[col] = sum_i S[i][col] * q[i]
@@ -354,6 +427,10 @@ gated_delta_net_cuda(const T *     q,
 
     if constexpr (!keep_rs_t) {
         if (replay && rep.keep) {
+            return;
+        }
+        if constexpr (history) {
+            sm72_replay_store(state+col*S_v, s_shard, lane_in_col);
             return;
         }
 #pragma unroll
@@ -482,7 +559,7 @@ bool ggml_cuda_gated_delta_net_prologue_supported(int device, const ggml_tensor 
     }
     if (dst->src[6] != nullptr) {
         // replay: with the stores the kernel runs all the tokens of the ubatch
-        return cache.in_dst[0] != nullptr;
+        return cache.in_dst[0] != nullptr || ggml_get_op_params_i32(dst, 3) == sm72_history_tag;
     }
     ggml_cuda_gdn_mma_args<float> args = ggml_cuda_gdn_mma_args_from_tensor<float>(dst);
     args.state_out = cache.data;
@@ -615,6 +692,47 @@ static void ggml_cuda_op_gated_delta_net_t(
         S_v, H, N_TOKENS, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3, \
         sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, REP, stream)
 #define GDN_LAUNCH(KDA, KEEP, REPLAY) GDN_LAUNCH_N(KDA, KEEP, REPLAY, n_tokens, rep)
+
+    if (src_pend && ggml_get_op_params_i32(dst, 3) == sm72_history_tag) {
+        GGML_ASSERT(ggml_cuda_info().devices[ctx.device].cc == 720 && n_seqs > 0 && rq3 == 1 &&
+                    !kda && !keep_rs && S_v == 128 && rep.n_pend >= 6 && rep.n_pend <= 64 &&
+                    rep.n_pend % 2 == 0 && (!rep.keep || n_tokens <= 3));
+        if constexpr (std::is_same_v<T, float>) {
+            rep.st[0] = (float *) dst->src[6]->data;
+            rep.st[1] = (float *) dst->src[7]->data;
+            rep.st[2] = (float *) dst->src[8]->data;
+            if (pro) {
+                rep.eps = pro->eps;
+                rep.qk_scale = pro->qk_scale;
+                rep.dt = pro->dt;
+                rep.a = pro->a;
+            }
+            const dim3 grid(H,n_seqs,8), block(32,4);
+            const auto run = [&](auto mode) {
+                constexpr bool normalize = decltype(mode)::value;
+                gated_delta_net_cuda<float,128,false,false,true,4,normalize,false,true><<<grid,block,0,stream>>>(
+                    q_d,k_d,v_d,g_d,b_d,s_d,dst_d,state_d,H,n_tokens,n_seqs,sq1,sq2,sq3,sv1,sv2,sv3,
+                    sb1,sb2,sb3,init_fastdiv_values(neqk1),init_fastdiv_values(1),scale,state_slot_stride,K,rep);
+            };
+#if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+            if (pro && n_seqs == 1 && n_tokens >= 32 && n_tokens <= 2048 && H == 32 &&
+                (neqk1 == 8 || neqk1 == 16 || neqk1 == 32)) {
+                const int elems=128*neqk1*n_tokens;
+                ggml_cuda_pool_alloc<float> scratch(ctx.pool(),2*elems+2*H*n_tokens);
+                float *Q=scratch.get(), *K0=Q+elems, *G=K0+elems, *B=G+H*n_tokens;
+                sm72_recurrent_inputs<<<dim3(n_tokens,neqk1/4),dim3(32,4),0,stream>>>(
+                    q_d,k_d,g_d,b_d,rep.dt,rep.a,Q,K0,G,B,neqk1,sq1,sq2,sb1,sb2,rep.eps,rep.qk_scale);
+                gated_delta_net_cuda<float,128,false,false,true,4,false,true,true><<<grid,block,0,stream>>>(
+                    Q,K0,v_d,G,B,s_d,dst_d,state_d,H,n_tokens,1,128,128*neqk1,elems,sv1,sv2,sv3,
+                    1,H,H*n_tokens,init_fastdiv_values(neqk1),init_fastdiv_values(1),scale,state_slot_stride,K,rep);
+            } else
+#endif
+            if (pro) run(std::true_type{}); else run(std::false_type{});
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
+        GGML_ABORT("SM72 replay requires F32 input");
+    }
 
     if (pro) {
         GGML_ASSERT(cache && ggml_cuda_gated_delta_net_prologue_supported(ctx.device, dst, *cache));

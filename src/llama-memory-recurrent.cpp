@@ -1,4 +1,6 @@
 #include "llama-memory-recurrent.h"
+#include "llama-replay.h"
+#include <cstdlib>
 
 #include "ggml-backend.h"
 #include "llama-impl.h"
@@ -12,6 +14,29 @@
 #include <limits>
 #include <map>
 #include <stdexcept>
+
+#ifndef LLAMA_SM72_REPLAY_DEFAULT
+#define LLAMA_SM72_REPLAY_DEFAULT 0
+#endif
+
+uint32_t llama_replay::capacity(const llama_hparams & hp) {
+    if (hp.n_embd_head_kda != 0 || hp.ssm_d_state != 128 || hp.ssm_dt_rank == 0 ||
+        hp.ssm_n_group == 0 || hp.ssm_dt_rank % hp.ssm_n_group != 0 ||
+        hp.ssm_d_inner != 128*hp.ssm_dt_rank) {
+        return 0;
+    }
+    static const uint32_t limit = []() -> uint32_t {
+        const char * value = std::getenv("LLAMA_SM72_REPLAY");
+        if (!value) return LLAMA_SM72_REPLAY_DEFAULT;
+        char * end = nullptr;
+        const long n = std::strtol(value, &end, 10);
+        if (end == value || *end || (n && (n < 3 || n > 32))) {
+            throw std::runtime_error("LLAMA_SM72_REPLAY must be 0 or 3 through 32");
+        }
+        return uint32_t(n);
+    }();
+    return limit;
+}
 
 //
 // llama_memory_recurrent
@@ -37,6 +62,9 @@ llama_memory_recurrent::llama_memory_recurrent(
     this->n_rs_seq  = n_rs_seq;
     this->rs_replay = rs_replay && n_rs_seq > 0;
     rs_idx.assign(n_seq_max, 0);
+    if (this->rs_replay && llama_replay::capacity(hparams)) {
+        LLAMA_LOG_INFO("%s: SM72 replay history = %u updates per bank\n", __func__, llama_replay::capacity(hparams));
+    }
 
     cells.clear();
     cells.resize(mem_size);
@@ -125,9 +153,22 @@ llama_memory_recurrent::llama_memory_recurrent(
             const int64_t n_k  = kda ? (int64_t) hparams.n_embd_head_kda*hparams.n_head() : (int64_t) hparams.ssm_d_state*hparams.ssm_n_group;
             const int64_t n_v  = kda ? n_k : (int64_t) hparams.ssm_d_inner;
             const int64_t n_gb = kda ? n_k : (int64_t) hparams.ssm_dt_rank;
-            ggml_tensor * spk  = ggml_new_tensor_2d(ctx, type_s, n_k*n_pend, mem_size);
-            ggml_tensor * spv  = ggml_new_tensor_2d(ctx, type_s, n_v*n_pend, mem_size);
-            ggml_tensor * spgb = ggml_new_tensor_2d(ctx, type_s, n_gb*2*n_pend, mem_size);
+            const uint32_t limit = llama_replay::capacity(hparams);
+            if (limit) {
+                // Fail before creating any history in an incompatible backend.
+                auto * dev = offload ? model.dev_layer(i) : nullptr;
+                auto * reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+                using supports_fn = bool (*)(ggml_backend_dev_t);
+                auto supports = reg ? (supports_fn) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_sm72_replay_v1") : nullptr;
+                if (mem_size != 1 || n_seq_max != 1 || type_s != GGML_TYPE_F32 ||
+                    n_pend > 3 || !supports || !supports(dev)) {
+                    throw std::runtime_error("LLAMA_SM72_REPLAY requires a matching single-sequence SM72 CUDA backend");
+                }
+            }
+            const int64_t steps = limit ? 2*limit : n_pend;
+            ggml_tensor * spk  = ggml_new_tensor_2d(ctx, type_s, n_k*steps, mem_size);
+            ggml_tensor * spv  = ggml_new_tensor_2d(ctx, type_s, n_v*steps, mem_size);
+            ggml_tensor * spgb = ggml_new_tensor_2d(ctx, type_s, n_gb*2*steps, mem_size);
             ggml_format_name(spk,  "cache_spk_l%d",  i);
             ggml_format_name(spv,  "cache_spv_l%d",  i);
             ggml_format_name(spgb, "cache_spgb_l%d", i);
@@ -726,7 +767,9 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
         if (rs_replay) {
             // replay what the last ubatch left pending, then keep this ubatch pending if it can be rolled back
             cell.rs_rep  = cell.src >= 0 ? cell.rs_pend : 0;
-            cell.rs_pend = cell.rs_max > 0 ? n_seq_tokens : 0;
+            const uint32_t limit = llama_replay::capacity(hparams);
+            cell.rs_pend = limit ? llama_replay::append(cell.rs_rep, n_seq_tokens, n_rs_seq + 1, limit) :
+                           (cell.rs_max > 0 ? n_seq_tokens : 0);
         }
         cell.seq_id.clear();
         for (int32_t j = 0; j < ubatch.n_seq_id[i]; ++j) {
@@ -1129,6 +1172,7 @@ bool llama_memory_recurrent::state_read_meta(llama_io_read_i & io, uint32_t cell
 
             if (rs_replay) {
                 io.read(&rs_pend[i], sizeof(rs_pend[i]));
+                if (!llama_replay::valid(rs_pend[i], n_rs_seq + 1, llama_replay::capacity(hparams))) return false;
             }
 
             ubatch.pos[i] = pos;
@@ -1195,6 +1239,7 @@ bool llama_memory_recurrent::state_read_meta(llama_io_read_i & io, uint32_t cell
 
             if (rs_replay) {
                 io.read(&cell.rs_pend, sizeof(cell.rs_pend));
+                if (!llama_replay::valid(cell.rs_pend, n_rs_seq + 1, llama_replay::capacity(hparams))) return false;
             }
         }
 

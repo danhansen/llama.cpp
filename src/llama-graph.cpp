@@ -1,4 +1,5 @@
 #include "llama-graph.h"
+#include "llama-replay.h"
 
 #include "llama-impl.h"
 #include "llama-model.h"
@@ -602,10 +603,14 @@ void llm_graph_input_rs::set_input_rep(const llama_memory_recurrent_context * mc
     GGML_ASSERT(ggml_backend_buffer_is_host(rep_cols->buffer));
 
     for (int64_t s = 0; s < n_seqs; ++s) {
-        const int64_t n_rep = mctx->get_rs_rep(s);
+        const uint32_t word = mctx->get_rs_rep(s);
+        const bool history = (word & llama_replay::marker) != 0;
+        const int64_t n_rep = history ? llama_replay::recent(word) : word;
         GGML_ASSERT(n_rep <= n_pend);
 
-        reps[s] = n_rep;
+        // The convolution advances by the last accepted suffix. GDN
+        // replays all accepted updates since its last full checkpoint.
+        reps[s] = history ? llama_replay::total(word) + (llama_replay::bank(word) << 8) : word;
 
         // the conv history is [window | pending]: the window after the kept tokens
         for (int64_t c = 0; c < n_conv; ++c) {
