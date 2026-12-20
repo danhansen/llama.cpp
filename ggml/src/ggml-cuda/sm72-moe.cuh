@@ -1,7 +1,69 @@
 #pragma once
 
+#include "common-env.cuh"
 #include "ggml.h"
 #include <cstdint>
+
+struct ggml_backend_cuda_context;
+
+struct sm72_moe_plan {
+    int  columns; // Zero selects the ordinary backend.
+    bool int8;
+};
+
+// The same selection is used for isolated projections, a fused pair and
+// both ends of a chain. Graph planning can check the mask before the
+// microbatch length and addresses are known.
+struct sm72_moe_policy {
+    int  products;
+    int  int8_products;
+    int  width;
+    bool chain;
+
+    static constexpr int bit(ggml_type type, bool down) {
+        return down ? 4 : type == GGML_TYPE_Q6_K ? 2 : 1;
+    }
+
+    constexpr bool enabled(ggml_type type, bool down) const {
+        return (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K) &&
+               (products & bit(type, down)) != 0;
+    }
+
+    static bool accepts_input(const ggml_tensor * x) {
+        return x->ne[2] >= 32 && x->ne[2] <= 2048 && !(uintptr_t(x->data) & 15u);
+    }
+
+    sm72_moe_plan select(const ggml_tensor * w, const ggml_tensor * x, const ggml_tensor * gate = nullptr) const {
+        const bool down = x->ne[1] != 1;
+        const int64_t n = x->ne[2];
+        const int columns = width ? width : (n > 256 ? 32 : 16);
+        if (!enabled(w->type, down) || !accepts_input(x) || (columns != 8 && columns != 16 && columns != 32)) {
+            return {};
+        }
+        const bool integer = columns >= 16 && (int8_products & bit(w->type, down)) &&
+                             !(uintptr_t(w->data) & 15u) && (!gate || !(uintptr_t(gate->data) & 15u));
+        // The FP16 specialization only handles Q5_K and Q6_K.
+        if (!integer && w->type == GGML_TYPE_Q4_K) {
+            return {};
+        }
+        return { columns, integer };
+    }
+};
+
+inline const sm72_moe_policy & sm72_moe_options() {
+    static const sm72_moe_policy options{
+        ggml_cuda_env_int("GGML_CUDA_SM72_MMA",   0),
+        ggml_cuda_env_int("GGML_CUDA_SM72_INT8",  7),
+        ggml_cuda_env_int("GGML_CUDA_SM72_WIDTH", 0),
+        ggml_cuda_env_int("GGML_CUDA_SM72_CHAIN", 1) != 0,
+    };
+    return options;
+}
+
+#if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+bool sm72_try_routed_chain(ggml_backend_cuda_context & ctx, const ggml_tensor * up,
+                           const ggml_tensor * gate, ggml_tensor * down);
+#endif
 
 // The model supplies dimensions. Tensor Core and K-quant formats determine
 // the tile sizes. Keep this predicate identical at graph and launch time.

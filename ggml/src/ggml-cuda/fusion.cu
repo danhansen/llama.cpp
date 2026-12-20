@@ -4,6 +4,7 @@
 #include "common-reduce.cuh"
 #include <cstdlib>
 #include "fusion.cuh"
+#include "sm72-imma.cuh"
 #include "sm72-moe.cuh"
 #include "graph.cuh"
 #include "binbcast.cuh"
@@ -412,40 +413,40 @@ static bool ggml_cuda_match_shared_expert(const ggml_cgraph * graph, int routed_
 static bool sm72_prompt_pair(const ggml_tensor * up, const ggml_tensor * gate,
         const ggml_tensor * glu, int device) {
 #if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-    if (ggml_cuda_info().devices[device].cc != 720 || up->op != GGML_OP_MUL_MAT_ID ||
-            gate->op != GGML_OP_MUL_MAT_ID || ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU) return false;
-    const auto *w = up->src[0];
-    const auto *x = up->src[1];
-    static const int mask = ggml_cuda_env_int("GGML_CUDA_SM72_MMA", 0);
-    if (((w->type == GGML_TYPE_Q5_K || w->type == GGML_TYPE_Q4_K) ? !(mask&1) :
-            w->type != GGML_TYPE_Q6_K || !(mask&2)) || w->type!=gate->src[0]->type ||
-            x->ne[1]!=1 || !sm72_moe_shape::matches(w,x,up->src[2],glu) ||
-            !ggml_are_same_stride(w,gate->src[0]) ||
-            ggml_get_src_scale(up,0) || ggml_get_src_scale(gate,0)) return false;
-    return ggml_cuda_should_fuse_mul_mat(up,gate,glu) &&
-           ggml_prec_get_src(up,1)==ggml_prec_get_src(gate,1);
+    if (!sm72_imma_compiled(ggml_cuda_info().devices[device].cc) || up->op != GGML_OP_MUL_MAT_ID ||
+            gate->op != GGML_OP_MUL_MAT_ID || glu->op != GGML_OP_GLU || ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU) {
+        return false;
+    }
+    const auto * w = up->src[0];
+    const auto * x = up->src[1];
+    return sm72_moe_options().enabled(w->type, false) && w->type == gate->src[0]->type &&
+           x->ne[1] == 1 && sm72_moe_shape::matches(w, x, up->src[2], glu) &&
+           ggml_are_same_stride(w, gate->src[0]) &&
+           !ggml_get_src_scale(up, 0) && !ggml_get_src_scale(gate, 0) &&
+           ggml_cuda_should_fuse_mul_mat(up, gate, glu) && ggml_prec_get_src(up, 1) == ggml_prec_get_src(gate, 1);
 #else
     GGML_UNUSED_VARS(up,gate,glu,device);
     return false;
 #endif
 }
 
-// Buffer- and batch-size independent, so graph_optimize produces the same graph topology for every ubatch size (see #29986).
-// Only match the exact contiguous routed FFN. Keep the dependency check
-// independent of token count so allocation planning sees the same graph.
-extern bool sm72_try_routed_chain(ggml_backend_cuda_context &, const ggml_tensor *,
-        const ggml_tensor *, ggml_tensor *);
-static bool sm72_can_chain(const ggml_cgraph *graph,int i,const ggml_tensor *up,
-        const ggml_tensor *gate,const ggml_tensor *glu,int device) {
-    if (!sm72_prompt_pair(up,gate,glu,device) || i+3>=graph->n_nodes) return false;
-    const auto *down=graph->nodes[i+3];
-    if (down->op!=GGML_OP_MUL_MAT_ID || down->src[1]!=glu || down->src[2]!=up->src[2] ||
-            ggml_get_src_scale(down,0)) return false;
-    const auto *d=down->src[0];
-    return d->ne[1]==up->src[0]->ne[0] && d->ne[2]==up->src[0]->ne[2] &&
-           sm72_moe_shape::matches(d,glu,up->src[2],down);
+// Keep topology independent of the batch size and buffers during graph planning.
+static bool sm72_can_chain(const ggml_cgraph * graph, int i, const ggml_tensor * up,
+                           const ggml_tensor * gate, const ggml_tensor * glu, int device) {
+    if (i + 3 >= graph->n_nodes || !sm72_prompt_pair(up, gate, glu, device)) {
+        return false;
+    }
+    const auto * down = graph->nodes[i + 3];
+    if (down->op != GGML_OP_MUL_MAT_ID || down->src[1] != glu || down->src[2] != up->src[2] ||
+            ggml_get_src_scale(down, 0)) {
+        return false;
+    }
+    const auto * d = down->src[0];
+    return d->ne[1] == up->src[0]->ne[0] && d->ne[2] == up->src[0]->ne[2] &&
+           sm72_moe_shape::matches(d, glu, up->src[2], down);
 }
 
+// Buffer- and batch-size independent, so graph_optimize produces the same graph topology for every ubatch size (see #29986).
 static bool ggml_cuda_mul_mat_q_fusion_matches(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu, const int device) {
     const ggml_tensor * x_up = up->src[0];
     const ggml_tensor * y    = up->src[1];
@@ -501,13 +502,7 @@ static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_t
     const int           cc   = ggml_cuda_info().devices[device].cc;
 
     if (sm72_prompt_pair(up,gate,glu,device)) {
-        static const int width = ggml_cuda_env_int("GGML_CUDA_SM72_WIDTH", 0);
-        static const int masks = ggml_cuda_env_int("GGML_CUDA_SM72_INT8", 7);
-        if (width != 0 && width != 8 && width != 16 && width != 32) return false;
-        // Q4_K has no half-precision fallback in the SM72 fused kernel.
-        if (x_up->type == GGML_TYPE_Q4_K && (width == 8 || !(masks & 1) ||
-                ((uintptr_t(x_up->data) | uintptr_t(gate->src[0]->data)) & 15U))) return false;
-        return y->ne[2] >= 32 && y->ne[2] <= 2048 && (uintptr_t(y->data) & 15U)==0;
+        return sm72_moe_options().select(x_up, y, gate->src[0]).columns != 0;
     }
     // For MUL_MAT_ID: the MMVQ/MMQ choice of ggml_cuda_mul_mat_id, with the nominal tiles of all experts (the per-expert token counts are only known on the GPU).
     const bool    is_id     = up->op == GGML_OP_MUL_MAT_ID;
@@ -2840,6 +2835,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 fusion_data.glu_limit  = ggml_get_op_params_f32(glu, 3);
                 fusion_data.prec_src1  = ggml_prec_get_src(up, 1);
 
+#if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
                 if (sm72_can_chain(cgraph,i,up,gate,glu,cuda_ctx->device)) {
                     const int idxs[]={i,i+1,i+2,i+3};
                     const ggml_op ops[]={GGML_OP_MUL_MAT_ID,GGML_OP_MUL_MAT_ID,GGML_OP_GLU,GGML_OP_MUL_MAT_ID};
@@ -2850,6 +2846,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                         break;
                     }
                 }
+#endif
                 ggml_cuda_mul_mat_q(*cuda_ctx, src0, src1, ids, glu, &fusion_data);
                 fused_mul_mat_vec = true;
                 fused_node_count  = 3;

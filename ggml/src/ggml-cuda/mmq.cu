@@ -537,27 +537,21 @@ static __global__ void __launch_bounds__(128,3) sm72_imma_moe(
 #endif
 
 #if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-// Callback from the four-node graph match in fusion.cu.
-bool sm72_try_routed_chain(ggml_backend_cuda_context &ctx, const ggml_tensor *up,
-        const ggml_tensor *gate, ggml_tensor *down);
-bool sm72_try_routed_chain(ggml_backend_cuda_context &ctx, const ggml_tensor *up,
-        const ggml_tensor *gate, ggml_tensor *down) {
-    const auto *w=up->src[0], *x=up->src[1], *d=down->src[0], *ids=up->src[2];
-    const int n=x->ne[2], hidden_dim=w->ne[0], inner=w->ne[1];
-    const int experts=w->ne[2], routes=ids->ne[0];
-    const bool affine=w->type==GGML_TYPE_Q5_K || w->type==GGML_TYPE_Q4_K;
-    const bool offset_down=d->type==GGML_TYPE_Q5_K || d->type==GGML_TYPE_Q4_K;
-    if ((!affine && w->type!=GGML_TYPE_Q6_K) || (!offset_down && d->type!=GGML_TYPE_Q6_K) ||
-            gate->src[0]->type!=w->type) return false;
-    static const int mask = ggml_cuda_env_int("GGML_CUDA_SM72_MMA", 0);
-    static const int im = ggml_cuda_env_int("GGML_CUDA_SM72_INT8", 7);
-    static const int width = ggml_cuda_env_int("GGML_CUDA_SM72_WIDTH", 0);
-    const int want=4|(affine?1:2);
-    const int J=width?width:n>256?32:16;
-    static const bool chain = ggml_cuda_env_int("GGML_CUDA_SM72_CHAIN", 1) != 0;
-    if (!chain || (mask&im&want)!=want || (J!=16 && J!=32) || n<32 || n>2048 ||
-            (uintptr_t(x->data)&15u) ||
-            ((uintptr_t(w->data)|uintptr_t(d->data)|uintptr_t(gate->src[0]->data))&15u)) return false;
+// The structural and liveness checks are in sm72_can_chain and ggml_can_fuse_subgraph_ext.
+bool sm72_try_routed_chain(ggml_backend_cuda_context & ctx, const ggml_tensor * up,
+                           const ggml_tensor * gate, ggml_tensor * down) {
+    const auto & policy = sm72_moe_options();
+    const auto * w = up->src[0], * x = up->src[1], * d = down->src[0], * ids = up->src[2];
+    const auto first = policy.select(w, x, gate->src[0]);
+    const auto second = policy.select(d, down->src[1]);
+    if (!policy.chain || !first.int8 || !second.int8 || first.columns != second.columns ||
+            !sm72_imma_compiled(ggml_cuda_info().devices[ctx.device].cc)) {
+        return false;
+    }
+    const int n = x->ne[2], hidden_dim = w->ne[0], inner = w->ne[1];
+    const int experts = w->ne[2], routes = ids->ne[0], J = first.columns;
+    const bool affine = w->type != GGML_TYPE_Q6_K;
+    const bool offset_down = d->type != GGML_TYPE_Q6_K;
     const int ntiles=ggml_cuda_mm_ids_n_tiles(experts,n*routes,J);
     const int parts=J/16;
     cudaStream_t stream=ctx.stream();
@@ -843,17 +837,15 @@ void ggml_cuda_mul_mat_q(
     const int64_t s3  =  dst->nb[3] / ts_dst;
 
 #if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-    const bool expert_72 = cc == 720 && ne12 >= 32 && ne12 <= 2048 &&
-        (!fusion || (gate && ne11 == 1 && fusion->glu_op == GGML_GLU_OP_SWIGLU)) &&
-        sm72_moe_shape::matches(src0,src1,ids,dst) && (uintptr_t(src1->data) & 15U) == 0;
-    static const int mma72 = ggml_cuda_env_int("GGML_CUDA_SM72_MMA", 0);
-    static const int width72 = ggml_cuda_env_int("GGML_CUDA_SM72_WIDTH", 0);
-    static const int masks = ggml_cuda_env_int("GGML_CUDA_SM72_INT8", 7);
-    const int bit=ne11!=1 ? 4 : src0->type==GGML_TYPE_Q6_K ? 2 : 1;
-    const int J = width72 ? width72 : ne12 > 256 ? 32 : 16;
-    const bool int8_path=J>=16 && !(uintptr_t(src0_d)&15u) && (!gate || !(uintptr_t(gate->data)&15u)) && (masks&bit);
-    const bool use_mma72 = expert_72 && (J==8 || J==16 || J==32) && (mma72&bit) && (src0->type!=GGML_TYPE_Q4_K || int8_path);
-    if (use_mma72) {
+    const auto & policy = sm72_moe_options();
+    const bool expert_72 = ids && sm72_imma_compiled(cc) && policy.accepts_input(src1) &&
+            (!fusion || (gate && ne11 == 1 && fusion->glu_op == GGML_GLU_OP_SWIGLU &&
+                         !fusion->x_scale && !fusion->gate_scale)) &&
+            sm72_moe_shape::matches(src0, src1, ids, dst);
+    const auto plan = expert_72 ? policy.select(src0, src1, gate) : sm72_moe_plan{};
+    if (plan.columns) {
+        const int J = plan.columns;
+        const bool int8_path = plan.int8;
         const int n = ne12*ne1;
         const int ntiles = ggml_cuda_mm_ids_n_tiles(ne02,n,J);
         ggml_cuda_pool_alloc<int32_t> src_map(ctx.pool(),n), dst_map(ctx.pool(),n);
@@ -962,10 +954,15 @@ void ggml_cuda_mul_mat_q(
     }
     GGML_ASSERT(J_best > 0);
 #if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-    if (expert_72 && width72) {
-        const int tile = ggml_cuda_mmq_get_J_best(src0->type,width72,fallback,cc,smpbo,prec_src1,&nthreads_best);
-        GGML_ASSERT(tile==width72);
-        J_best = tile;
+    // WIDTH also permits a controlled comparison against ordinary MMQ.
+    // Ignore unsupported overrides without changing the chosen block size.
+    if (expert_72 && policy.width >= 8 && policy.width <= 128 && policy.width % 8 == 0) {
+        int threads = 0;
+        const int tile = ggml_cuda_mmq_get_J_best(src0->type, policy.width, fallback, cc, smpbo, prec_src1, &threads);
+        if (tile == policy.width) {
+            J_best = tile;
+            nthreads_best = threads;
+        }
     }
 #endif
 

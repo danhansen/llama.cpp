@@ -1,0 +1,76 @@
+// Test graph selection and microbatch policy without a CUDA device.
+#include "../../ggml/src/ggml-cuda/sm72-moe.cuh"
+
+#include <cstdio>
+#include <cstdlib>
+#include <initializer_list>
+#include <utility>
+
+static void check(bool ok, const char * message) {
+    if (!ok) {
+        std::fprintf(stderr, "check_moe_policy: %s\n", message);
+        std::exit(1);
+    }
+}
+
+int main() {
+    ggml_context * ctx = ggml_init({ 1024*1024, nullptr, true });
+    check(ctx != nullptr, "metadata context");
+    auto * w = ggml_new_tensor_3d(ctx, GGML_TYPE_Q4_K, 1536, 768, 16);
+    auto * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1536, 1, 273);
+    auto * y = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 768, 4, 273);
+    auto * map = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 6, 273);
+    auto * ids = ggml_view_2d(ctx, map, 4, 273, 6*sizeof(int32_t), 0);
+    check(sm72_moe_shape::matches(w, x, ids, y), "padded ID pitch");
+    ids->nb[1] = 3*sizeof(int32_t);
+    check(!sm72_moe_shape::matches(w, x, ids, y), "short ID pitch");
+    ids->nb[1] = 6*sizeof(int32_t);
+    std::swap(ids->ne[0], ids->ne[1]);
+    check(!sm72_moe_shape::matches(w, x, ids, y), "transposed ID view");
+    std::swap(ids->ne[0], ids->ne[1]);
+
+    auto * down = ggml_new_tensor_3d(ctx, GGML_TYPE_Q6_K, 768, 1536, 16);
+    auto * out = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1536, 4, 273);
+    check(sm72_moe_shape::matches(down, y, ids, out), "down layout");
+    out->nb[1] += sizeof(float);
+    check(!sm72_moe_shape::matches(down, y, ids, out), "noncontiguous output");
+    check(!sm72_moe_shape::matches(w, x, nullptr, y), "missing IDs");
+
+    // Each bit denotes a distinct projection family, independent of its dimensions.
+    const sm72_moe_policy all{ 7, 7, 0, true };
+    const sm72_moe_policy none{ 0, 7, 0, true };
+    const sm72_moe_policy half{ 7, 0, 0, false };
+    const sm72_moe_policy q6{ 2, 2, 0, true };
+    const sm72_moe_policy output{ 4, 4, 0, true };
+    check(all.select(w, x).int8 && all.select(down, y).int8, "integer projections");
+    check(!none.select(w, x).columns && !none.select(down, y).columns, "disabled");
+    check(!half.select(w, x).columns, "Q4_K has no half fallback");
+    check(half.select(down, y).columns == 32 && !half.select(down, y).int8, "Q6_K half fallback");
+    check(!q6.select(down, y).columns && output.select(down, y).int8, "direction takes precedence");
+
+    alignas(16) char view[16] = {};
+    ggml_tensor gate = *w;
+    gate.data = view + 2;
+    check(!all.select(w, x, &gate).columns, "misaligned affine gate");
+    x->data = view + 4;
+    check(!all.select(w, x).columns, "misaligned activation");
+    x->data = view;
+    for (int n : { 1, 31, 32, 255, 256, 257, 2048, 2049 }) {
+        x->ne[2] = n;
+        const bool valid = n >= 32 && n <= 2048;
+        check(all.select(w, x).columns == (valid ? (n <= 256 ? 16 : 32) : 0), "automatic width");
+        for (int width : { -1, 1, 8, 16, 24, 32, 64, 128 }) {
+            const sm72_moe_policy forced{ 7, 7, width, true };
+            const bool integer = valid && (width == 16 || width == 32);
+            check(forced.select(w, x).int8 == integer, "Q4_K forced width");
+            check(forced.select(w, x).columns == (integer ? width : 0), "Q4_K fallback");
+            gate.type = GGML_TYPE_Q5_K;
+            gate.data = view;
+            const auto p = forced.select(&gate, x);
+            check(p.columns == (integer || (valid && width == 8) ? width : 0) && p.int8 == integer,
+                  "Q5_K forced width");
+        }
+    }
+    ggml_free(ctx);
+    std::puts("MoE policy checks passed");
+}

@@ -619,17 +619,6 @@ struct sm72_dense_inputs {
     float4 sum_block[4];
 };
 
-// Do not dispatch an empty specialization from a binary that contains
-// only an older Volta cubin or PTX.
-static bool sm72_imma_compiled(int cc) {
-#if defined(__CUDA_ARCH_LIST__)
-    return cc == 720 && ggml_cuda_highest_compiled_arch(cc) == 720;
-#else
-    GGML_UNUSED(cc);
-    return false;
-#endif
-}
-
 template<int Group>
 static __global__ void sm72_dense_pack(
         const float4 * __restrict__ x, sm72_dense_inputs * __restrict__ tmp, int blocks, int n) {
