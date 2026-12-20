@@ -443,10 +443,17 @@ bool sm72_vision_split(ggml_backend_cuda_context & ctx, ggml_tensor * up, ggml_t
         reinterpret_cast<const float4 *>(pre.get()), static_cast<const float4 *>(b->data),
         reinterpret_cast<half2 *>(input.get()), keep/4);
     CUDA_CHECK(cudaGetLastError());
-    const size_t stride = ggml_row_size(d->type,keep);
-    ggml_cuda_pool_alloc<char> scratch(ctx.pool(), stride*width);
-    CUDA_CHECK(cudaMemcpy2DAsync(scratch.get(), stride, d->data, d->nb[1], stride, width, cudaMemcpyDeviceToDevice, ctx.stream()));
-    auto wout = resize(*d, keep, width, d->type, scratch.get());
+    auto wout = *d;
+    wout.ne[0] = keep;
+    ggml_cuda_pool_alloc<char> scratch(ctx.pool());
+    const char * direct = std::getenv("GGML_CUDA_SM72_VISION_STRIDE");
+    if (!direct || std::atoi(direct) != 1) {
+        const size_t stride = ggml_row_size(d->type,keep);
+        scratch.alloc(stride*width);
+        CUDA_CHECK(cudaMemcpy2DAsync(scratch.get(), stride, d->data, d->nb[1], stride, width, cudaMemcpyDeviceToDevice, ctx.stream()));
+        wout = resize(*d, keep, width, d->type, scratch.get());
+    }
+    // A prefix with the original pitch uses the Q8_0 strided conversion.
     auto hidden = resize(*act, keep, rows, GGML_TYPE_F16, input.get());
     ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_F16>(ctx, &wout, &hidden, dst);
     GGML_ASSERT(sm72_vision_cb(ctx.stream(), 2, up, b, d, dst) == keep);
