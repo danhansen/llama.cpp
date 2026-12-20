@@ -212,14 +212,79 @@ struct Scenario:Owner {
         require(!bad,"validation failed on "+to_string(bad)+" vectors");
     }
 };
+// Read counters only during a single powered interval. They can reset on
+// power transitions. Checking residency outside a timed window also keeps
+// sysfs traffic out of the latency samples.
+static const string cvnas_path="/sys/bus/platform/devices/14000000.cvnas/";
+
+static bool cvnas_active() {
+    std::ifstream f(cvnas_path+"power/runtime_status");
+    string s;
+    require(bool(f >> s) && (s=="active" || s=="suspended"),"CVNAS power state");
+    return s=="active";
+}
+
+struct SliceCounters {
+    uint32_t value[4][4]{};
+
+    explicit SliceCounters(bool active) {
+        require(cvnas_active()==active,"unexpected CVNAS residency");
+        if (!active) return;
+
+        std::ifstream f(cvnas_path+"counters");
+        string header;
+        require(bool(std::getline(f,header)) &&
+                header=="slice reads writes stalled_reads stalled_writes","CVNAS counter header");
+        for (int i=0;i<4;++i) {
+            int slice;
+            require(bool(f >> slice) && slice==i,"CVNAS slice order");
+            for (auto &count : value[i]) require(bool(f >> count),"CVNAS counter value");
+        }
+    }
+};
+
 struct Row {
     string tag,storage,mode;
     int bytes,layers,sram,slots,queued,reps;
-    void run(const string &dir,bool profile) const{
+    void observe(const string &dir) const {
+        require(storage=="device" && (mode=="direct" || mode=="second" || mode=="fanout"),
+                "cvsram expects direct, second or fanout with device memory");
+        require(layers>=2 && !cvnas_active(),"cvsram needs a chain and an idle CVNAS");
+        {
+            Scenario test(dir,storage,mode,bytes,layers,sram,1);
+            // This test plan pairs a 4 KiB budget with a larger one that
+            // should fit one or more complete intermediate activations.
+            const bool active=sram>4;
+            SliceCounters last(active);
+            for (int count : {1,4,16}) {
+                for (int j=0;j<count;++j) {
+                    test.enqueue(0);
+                    test.sync();
+                }
+                test.validate();
+                const SliceCounters now(active);
+                uint64_t deltas[4]{};
+                for (int i=0;i<4;++i) {
+                    for (int k=0;k<4;++k) {
+                        deltas[k]+=uint32_t(now.value[i][k]-last.value[i][k]);
+                    }
+                }
+                require(!active || (deltas[0] && deltas[1]),"missing CVNAS reads or writes");
+                std::printf("%s,%s,%d,%d,%d,%d,%d",tag.c_str(),mode.c_str(),bytes,layers,sram,test.cores,count);
+                for (auto v : deltas) std::printf(",%llu",static_cast<unsigned long long>(v));
+                std::puts(",0");
+                last=now;
+            }
+        }
+        for (int i=0;i<50 && cvnas_active();++i) usleep(10000);
+        require(!cvnas_active(),"CVNAS stayed active after module release");
+    }
+    void run(const string &dir,bool profile,bool probe) const{
         require(bytes>=1024 && bytes<=(32<<20) && bytes%1024==0 && slots>=1 && slots<=8 &&
             queued>=1 && queued<=128 && reps>0 && reps<=2000 && layers>=1 && layers<=4 &&
             sram>=4 && sram<=4096 && (sram&(sram-1))==0,"case limits");
         std::fprintf(stderr,"case %s %s %s %d\n",tag.c_str(),storage.c_str(),mode.c_str(),bytes);
+        if (probe) return observe(dir);
         Scenario test(dir,storage,mode,bytes,layers,sram,slots);
         const int trials=profile?1:reps;
         const int batch=profile?std::min(queued,std::max(4,slots*2)):queued;
@@ -253,10 +318,11 @@ struct Row {
 
 int main(int argc,char**argv) try {
     using namespace trip;
-    require(argc==4,"usage: roundtrip DIRECTORY plan.tsv check|time|profile");
+    require(argc==4,"usage: roundtrip DIRECTORY plan.tsv check|time|profile|cvsram");
     const string action=argv[3];
     bool prof=action=="profile";
-    require(prof || action=="time" || action=="check","bad action");
+    const bool probe=action=="cvsram";
+    require(prof || probe || action=="time" || action=="check","bad action");
     std::ifstream plan(argv[2]);
     require(bool(plan),"open plan");
     RT_CHECK(cudaSetDeviceFlags(cudaDeviceMapHost));
@@ -265,7 +331,8 @@ int main(int argc,char**argv) try {
     std::set<string> tags;
     string line;
     if(prof)RT_CHECK(cudaProfilerStart());
-    std::puts("tag,storage,mode,bytes,layers,sram_kib,cores,slots,batch,trial,wall_us,enqueue_us,module_us,alloc_us,bind_us,errors");
+    if(probe) std::puts("tag,mode,bytes,layers,sram_kib,cores,passes,reads,writes,stalled_reads,stalled_writes,errors");
+    else std::puts("tag,storage,mode,bytes,layers,sram_kib,cores,slots,batch,trial,wall_us,enqueue_us,module_us,alloc_us,bind_us,errors");
     while(std::getline(plan,line)){
         if(line.empty()||line[0]=='#')continue;
         std::istringstream input(line);
@@ -274,7 +341,7 @@ int main(int argc,char**argv) try {
         input>>std::ws;
         require(input.eof() && tags.insert(row.tag).second,"duplicate or malformed row");
         if(action=="check")row.reps=2;
-        row.run(argv[1],prof);
+        row.run(argv[1],prof,probe);
     }
     if(prof)RT_CHECK(cudaProfilerStop());
     require(!tags.empty(),"empty plan");

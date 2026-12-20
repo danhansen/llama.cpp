@@ -32,3 +32,26 @@ Each plan row gives the tag, storage, schedule, payload bytes per DLA in **each*
 * The optional `sci` storage uses NvSciBuf allocations and NvSciSync fences with cuDLA standalone. `scifixed` uses deterministic fences. `scinc` requests uncached GPU mappings. `scifast` skips global NvSciBuf memory maintenance **only** when all imported buffers are reported uncached and require no software coherence on this GPU. Use it in an isolated process. These support `direct`, `events` and `fanout`.
 
 With one iteration per sample the wall clock measures warm request latency, including the final CUDA stream wait. For queued runs it is the batch duration divided by the iteration count. The p95 of those samples describes variation in throughput. Logical bandwidth counts each DLA input and output once. It excludes weights, CUDA work and cache effects. It cannot be compared directly to a DRAM counter. Allocation, registration and module setup are outside the warm timings. Keep clocks, fan, power state and page size consistent across comparisons.
+
+## CVSRAM on Xavier
+
+The optional `cvsram` action checks the intermediate of a convolution chain. It requires a T194 CVNAS driver with runtime power management and a four-slice `counters` attribute under `/sys/bus/platform/devices/14000000.cvnas`. Run it on an idle board. CPU and GPU access only the external device buffers. The compiler decides whether the DLA can place internal activations in the 4 MiB heap shared by the two engines.
+
+Use the build instructions above, then generate the matched programs for this plan.
+
+```bash
+set -euo pipefail
+awk '{print $4, $5, $6}' trip_cvsram.tsv | sort -u |
+while read -r bytes layers cap; do
+    out/compile "$bytes" "$cap" "$layers" "out/B$bytes-S$cap-L$layers.dla"
+done
+out/roundtrip out trip_cvsram.tsv cvsram > out/counters.csv
+out/roundtrip out trip_cvsram.tsv time > out/latency.csv
+nsys profile --trace=cuda,nvtx,cudla --accelerator-trace=tegra-accelerators \
+    --capture-range=cudaProfilerApi --capture-range-end=stop --sample=none \
+    -o out/cvtrace out/roundtrip out trip_cvsram.tsv profile
+```
+
+The probe runs 1, 4 and 16 changing passes with a single buffer slot per case. It reads the counters between groups with the modules kept resident and checks for runtime suspension after release. A 4 KiB allowance must leave the domain suspended. These control rows report zero activity without waking it. A larger allowance must activate the domain and produce nonzero read and write deltas. Counter values are sums of raw 32-bit differences from four slices in one powered interval. The probe checks all output vectors. Use the separate time and profile modes for latency and queue depth.
+
+Check the actual CVNAS rate while the modules are loaded. A maximum listed by the power model does not establish the operating clock. On a 64 KiB Xavier test kernel the CVNAS clock stayed at 115.2 MHz during work. With a temporary request for the board's rated 1,356.8 MHz, the queued four-layer, 1 MiB two-engine trial went from 561 to 485 µs per pass compared with DRAM. The low-rate SRAM run took 1,316 µs. These are averages of the two run medians in opposite orders. Each pass includes the GPU producer and validator. The probe itself leaves clocks alone.

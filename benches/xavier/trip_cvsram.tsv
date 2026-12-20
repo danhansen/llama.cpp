@@ -1,0 +1,10 @@
+d0d device direct 65536 2 4 1 1 111
+d0s device direct 65536 2 256 1 1 111
+d1d device second 65536 2 4 1 1 111
+d1s device second 65536 2 256 1 1 111
+twod device fanout 65536 2 4 1 1 111
+twos device fanout 65536 2 256 1 1 111
+q4d device fanout 1048576 4 4 2 16 9
+q4s device fanout 1048576 4 2048 2 16 9
+q2d device fanout 2097152 2 4 2 16 9
+q2s device fanout 2097152 2 2048 2 16 9
