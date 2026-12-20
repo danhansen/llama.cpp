@@ -1893,14 +1893,22 @@ static bool sm72_gqa128_compute(ggml_backend_cuda_context & ctx, ggml_tensor * d
     return false;
 }
 
-static bool sm72_gqa128(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+static bool sm72_gqa128(ggml_backend_cuda_context & ctx, ggml_tensor * dst, bool vector_path = false) {
 #if defined(__CUDA_ARCH_LIST__)
     static const int tile = ggml_cuda_env_int("GGML_CUDA_SM72_GQA", 0);
     static const int limit = ggml_cuda_env_int("GGML_CUDA_SM72_GQA_MIN", 4);
     const ggml_tensor * q=dst->src[0], * k=dst->src[1], * v=dst->src[2], * mask=dst->src[3];
     const bool packed = k->type == GGML_TYPE_Q4_1 && v->type == GGML_TYPE_Q4_1;
+    static const int route = ggml_cuda_env_int("GGML_CUDA_SM72_Q4_KV", 0);
+    static const int short_kv = ggml_cuda_env_int("GGML_CUDA_SM72_Q4_SHORT_KV", 0);
+    const bool short_request = packed && (route == 2 || route == 3) && q->ne[1] >= 1 && q->ne[1] < 16 &&
+            short_kv >= 1024 && short_kv <= sm72_partial_kv_max && short_kv % 256 == 0 &&
+            k->ne[1] >= 2048 && k->ne[1] % 256 == 0;
+    if (vector_path && !short_request) {
+        return false;
+    }
     if (!tile || !sm72_compiled(ggml_cuda_info().devices[ctx.device].cc) ||
-        q->ne[1]<limit || q->ne[0]!=128 || k->ne[0]!=128 || v->ne[0]!=128 ||
+        (!short_request && q->ne[1]<limit) || q->ne[0]!=128 || k->ne[0]!=128 || v->ne[0]!=128 ||
         k->ne[2]!=v->ne[2] || k->ne[1]!=v->ne[1] || q->ne[2]!=16*k->ne[2] ||
         k->ne[3]!=1 || v->ne[3]!=1 || q->ne[3]!=1 || q->type!=GGML_TYPE_F32 ||
         (!packed && (k->type!=GGML_TYPE_F16 || v->type!=GGML_TYPE_F16)) || !mask || mask->type!=GGML_TYPE_F16 ||
@@ -1918,7 +1926,6 @@ static bool sm72_gqa128(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     // The native packed cache is [head dimension, KV heads, tokens].
     // Its attention view swaps the head and token axes. A prefix of a
     // bigger buffer is allowed. Do not assume other views are dense.
-    static const int route = ggml_cuda_env_int("GGML_CUDA_SM72_Q4_KV", 0);
     if (route < 1 || route > 3 || tile != 4 || k->ne[1] <= 0 || k->ne[2] <= 0 ||
             k->ne[1] > sm72_window_long_kv || k->ne[2] > 64) {
         return false;
@@ -1927,6 +1934,14 @@ static bool sm72_gqa128(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         if (t->nb[2] != 4*sizeof(block_q4_1) || t->nb[1] != t->nb[2]*t->ne[2]) {
             return false;
         }
+    }
+
+    if (short_request) {
+        // At most half the history per split. VEC never reserves TILE's
+        // expansion buffer, so a rejected split must resume native dispatch.
+        static const bool stage = ggml_cuda_env_flag("GGML_CUDA_SM72_VERIFY_STAGE_KV");
+        const int span = std::min(short_kv, int(k->ne[1]/512)*256);
+        return sm72_fattn_partials<4, block_q4_1>(ctx, dst, span, stage);
     }
 
     // Read packed groups directly for all supported shapes, or only
@@ -1976,7 +1991,7 @@ static bool sm72_gqa128(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     }
     return sm72_gqa128_compute<half2>(ctx, &view, tile);
 #else
-    GGML_UNUSED_VARS(ctx,dst);
+    GGML_UNUSED_VARS(ctx,dst,vector_path);
 #endif
     return false;
 }
@@ -2060,6 +2075,9 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             ggml_cuda_flash_attn_ext_tile(ctx, dst);
             break;
         case BEST_FATTN_KERNEL_VEC:
+#if defined(__CUDACC__) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HIP)
+            if (sm72_gqa128(ctx, dst, true)) break;
+#endif
             ggml_cuda_flash_attn_ext_vec(ctx, dst);
             break;
         case BEST_FATTN_KERNEL_MMA_F16:
