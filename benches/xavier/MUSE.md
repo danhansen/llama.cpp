@@ -403,6 +403,30 @@ The direct and batched runs agreed on 1,028 of 1,040 sampled top choices, includ
 
 For an additional control, leave quantization unchanged and repeat the fast run with `GGML_CUDA_SM72_IMMUTABLE_MIB=0`, `GGML_CUDA_SM72_RMS=0`, `GGML_CUDA_SM72_WINDOW=0` and `GGML_CUDA_SM72_SWIZZLE=0`. Use a fresh logit filename. These two runs produced identical files across all 210,129,920 FP32 values. This isolates just those four switches. The same comparison on the shorter coding prompts produced identical score files.
 
+### CPU and GPU pages
+
+The allocation checks below run on a single Xavier with either 4 KiB or 64 KiB Linux base pages. Both verify every device word after writing on the GPU. The ordinary allocation check includes a partial final page and address reuse. The VMM check uses multiple physical handles inside a CUDA virtual address reservation. It requires CUDA virtual memory management support.
+
+```bash
+getconf PAGE_SIZE
+nvcc -std=c++17 -O3 -arch=sm_72 benches/xavier/page_gpu_os.cu -lcuda -o build/bin/check_pages
+nvcc -std=c++17 -O3 -arch=sm_72 benches/xavier/page_vmm.cu -lcuda -o build/bin/check_vmm
+build/bin/check_pages device
+build/bin/check_vmm
+```
+
+The checks leave boot configuration, GPU parameters and VM policy unchanged. A successful allocation or an aligned virtual address cannot establish GPU page size. The comparison below also traced the final GMMU mapping page index on a GV11B. The 64 KiB kernel used the large index on 50 ordinary allocation mappings, 53 VMM mappings and all 221 mappings observed across a text run and its separate profile. The GPU still used that index with optional Linux transparent huge pages disabled.
+
+| Input tokens | 4 KiB prefill | 64 KiB prefill | 4 KiB DFlash2 | 64 KiB DFlash2 |
+|---:|---:|---:|---:|---:|
+| 4,096 | 260.03 | 266.28 | 31.59 | 32.40 |
+| 8,192 | 248.20 | 255.19 | 26.68 | 27.38 |
+| 32,640 | 215.56 | 219.44 | 20.19 | 20.86 |
+
+Rates are tokens/s on a loaded server with Balanced corrections, reversible weights, 2,048-token microbatches, a 12-path tree, greedy sampling and a 32,768-token context. Both boots ran the same binaries. The three responses contained 434, 413 and 128 tokens, respectively. Every output ID and draft count matched across boots. A separate Nsight Systems pass replayed 128 IDs per case. On a 32,640-token prompt the total request time fell from 157.75 to 154.87 seconds. The 7.3.8 kernels also differed in virtual address width (VA39 versus VA48) and device tree. This is a paired comparison of configurations on one board. It cannot isolate the contribution of the GPU TLB.
+
+The 64 KiB configuration supported 512 MiB PMD-sized CPU transparent huge pages. With the CPU policy set to `madvise`, the Linux minimum free target was 1,408 MiB. Temporarily selecting `never` reduced it to about 21 MiB and raised reported available memory by 3.7 GiB at essentially unchanged free memory. This reflects allocator watermarks and reclaim discounts. A repeated 4,096-token request remained within 1% of the original speed. The test restored the original policy. Check free, available and swap counters together before sizing a larger KV cache.
+
 ### Draft capacity
 
 A DFlash2 block has an anchor and a fixed set of masks. If the complete block would exceed the draft context, the server finishes the sequence on the target. At the exact context limit llama-server can still mark an answer truncated even when it has emitted the requested count. Check the streamed token IDs, the reported count and the termination reason together.
