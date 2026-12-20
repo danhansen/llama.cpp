@@ -9,12 +9,14 @@
 #include "speculative.h"
 
 #include <cstdlib>
+#include <limits>
 #include <string>
 
 struct server_dflash_tree {
     int leaves = 0;
     int width = 0;
     bool reuse = false;
+    bool shared_prefix = false;
     bool media = false;
     int high = 1;
     int rounds = 0;
@@ -46,6 +48,11 @@ struct server_dflash_tree {
         const double value = option("LLAMA_DFLASH_TREE", 0, 0, 16);
         const int count = int(value);
         if (count != value) throw std::invalid_argument("LLAMA_DFLASH_TREE must be an integer");
+        const char * shared = std::getenv("LLAMA_SWA_SHARED_PREFIX");
+        shared_prefix = shared && std::string(shared) == "1";
+        if (shared_prefix && (count < 2 || p.ctx_shift || p.swa_full || !p.mmproj.path.empty())) {
+            throw std::invalid_argument("LLAMA_SWA_SHARED_PREFIX requires a text tree with a fixed, rolling window");
+        }
         if (count < 2) return;
         const auto & s = p.speculative;
         const auto & d = s.draft;
@@ -123,14 +130,28 @@ struct server_dflash_tree {
             }
             view.add(row.id, start + row.depth, seqs, true);
         }
-        // All paths inherit the committed prefix. Copies within a unified
-        // store change membership bits without copying any K or V data.
-        const auto mem = llama_get_memory(target);
         high = std::max(high, plan.leaves);
-        for (int i = 1; i < plan.leaves; ++i) {
-            const llama_pos first = llama_memory_seq_pos_max(mem, i) + 1;
-            if (first > start) throw std::runtime_error("stale DFlash2 alias");
-            if (first < start) llama_memory_seq_cp(mem, 0, i, first, start);
+        extend_prefix(llama_get_memory(target), shared_prefix ? high : plan.leaves, start);
+    }
+
+    // A shared rolling cache can reuse an old cell only after every
+    // sequence referring to it has advanced. Include temporarily inactive
+    // branches even during ordinary generation between tree passes.
+    void refresh_idle(llama_memory_t mem) const {
+        if (!shared_prefix || high == 1 || active()) return;
+        const llama_pos last = llama_memory_seq_pos_max(mem, 0);
+        if (last == std::numeric_limits<llama_pos>::max()) {
+            throw std::runtime_error("DFlash2 prefix position overflow");
+        }
+        extend_prefix(mem, high, last + 1);
+    }
+
+    // Copies within the unified store change membership without copying K/V.
+    static void extend_prefix(llama_memory_t mem, int count, llama_pos end) {
+        for (int i = 1; i < count; ++i) {
+            const llama_pos last = llama_memory_seq_pos_max(mem, i);
+            if (last >= end) throw std::runtime_error("stale DFlash2 alias");
+            if (last + 1 < end) llama_memory_seq_cp(mem, 0, i, last + 1, end);
         }
     }
 

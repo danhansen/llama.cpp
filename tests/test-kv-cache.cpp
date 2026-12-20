@@ -20,6 +20,87 @@ static void init_model(llama_model & model, uint32_t n_layer) {
     model.layers.resize(n_layer);
 }
 
+// A single client can verify branches in a shared rolling window. Keep the
+// prefix of every allocated branch current, including temporarily idle ones.
+// Check the logical visible keys after the ring wraps and a new branch wins.
+static void test_shared_window() {
+    constexpr int window = 128;
+    constexpr int capacity = 256;
+    constexpr int leaves = 12;
+    std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+    init_model(*model, 1);
+    llama_kv_cache cache(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+            false, false, true, capacity, leaves, window, LLAMA_SWA_TYPE_STANDARD, nullptr, nullptr, nullptr, nullptr);
+
+    llama_seq_id seq[leaves];
+    std::iota(seq, seq + leaves, 0);
+    std::vector<uint32_t> committed;
+    ggml_context_ptr ctx(ggml_init({ 4096, nullptr, true }));
+    llm_attn_mask mask;
+    mask.raw = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, capacity, leaves + 1);
+    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), ggml_backend_cpu_buffer_type()));
+    GGML_ASSERT(buf);
+
+    for (int step = 0; step < 700; ++step) {
+        const llama_pos start = (llama_pos) committed.size();
+        // Some leaves go unused for longer than a complete cache rotation.
+        const int active = step < 96 || step >= 500 ? leaves : (step%5 == 0 ? 1 : 2);
+        for (int i = 1; i < leaves; ++i) {
+            cache.seq_cp(0, i, cache.seq_pos_max(i) + 1, start);
+        }
+
+        llama_pos      pos[leaves + 1] = { start };
+        int32_t        count[leaves + 1] = { active };
+        llama_seq_id * ids[leaves + 1] = { seq };
+        for (int i = 1; i <= active; ++i) {
+            pos[i]   = start + 1;
+            count[i] = 1;
+            ids[i]   = seq + i - 1;
+        }
+
+        llama_ubatch ub = {};
+        ub.n_tokens = ub.n_seq_tokens = active + 1;
+        ub.n_seqs   = ub.n_seqs_unq   = active;
+        ub.n_pos      = 1;
+        ub.pos        = pos;
+        ub.n_seq_id   = count;
+        ub.seq_id     = ids;
+        ub.seq_id_unq = seq;
+
+        const auto slot = cache.find_slot(ub, false);
+        GGML_ASSERT(!slot.empty());
+        cache.apply_ubatch(slot, ub);
+        const auto & columns = slot.idxs[0];
+        cache.set_input_attn_mask(mask, &ub, true);
+        const auto * data = static_cast<const float *>(mask.raw->data);
+        for (int i = 0; i <= active; ++i) {
+            std::vector<float> expected(capacity, -std::numeric_limits<float>::infinity());
+            for (int p = std::max(0, pos[i] - window + 1); p < start; ++p) {
+                expected[committed[p]] = 0.0f;
+            }
+            expected[columns[0]] = 0.0f;
+            expected[columns[i]] = 0.0f;
+            GGML_ASSERT(std::equal(expected.begin(), expected.end(), data + i*capacity));
+        }
+
+        const int chosen = step%active;
+        const bool keep_child = step%3 != 0;
+        const llama_pos end = start + 1 + keep_child;
+        GGML_ASSERT(cache.seq_rm(0, chosen == 0 ? end : start, -1));
+        if (chosen != 0) {
+            cache.seq_cp(chosen, 0, start, end);
+        }
+        for (int i = 1; i < active; ++i) {
+            GGML_ASSERT(cache.seq_rm(i, start, -1));
+        }
+        committed.push_back(columns[0]);
+        if (keep_child) {
+            committed.push_back(columns[chosen + 1]);
+        }
+        GGML_ASSERT(cache.seq_pos_max(0) == end - 1);
+    }
+}
+
 int main() {
     for (int bit = 0; bit < 64; ++bit) {
         GGML_ASSERT(ctz64(uint64_t{1} << bit) == bit);
@@ -95,6 +176,7 @@ int main() {
     }
 
     llama_backend_init();
+    test_shared_window();
 
     {
         // Two heads per n-gram, with 64-bit multipliers that wrap on multiplication.

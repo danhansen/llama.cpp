@@ -5047,6 +5047,10 @@ private:
             }
         }
 
+        if (verifier.shared_prefix) {
+            verifier.refresh_idle(llama_get_memory(ctx_tgt));
+        }
+
         // The worker owns a token snapshot and joins before the model can
         // be unloaded. The main thread alone accesses the live KV state.
         std::future<std::pair<int, int64_t>> upcoming;

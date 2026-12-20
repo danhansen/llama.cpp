@@ -742,6 +742,8 @@ Add `GGML_CUDA_SM72_SPLIT_MAJOR=1` in a separate process to group neighbouring q
 
 Set `GGML_CUDA_SM72_SKIP_EMPTY_KV=1` to skip K and V reads when every mask entry in a bounded partition is negative infinity. The block writes a zero numerator and row sum for the FP32 merge. Check both empty leading and trailing partitions, wrapped windows, finite biases and partial query tiles.
 
+For one text-only DFlash2 tree request, `LLAMA_SWA_SHARED_PREFIX=1` allows a unified standard sliding-window cache to reserve one shared window plus a microbatch of temporary rows. Keep context shifting and full SWA storage disabled. The server advances all allocated branch IDs before a pass, including idle branches. This preserves the ability to evict old cells on wraparound. The base cache and the logical sequence count stay unchanged. Do not set this environment variable for independent sequences or other callers that cannot guarantee this shared-prefix lifetime.
+
 Run the uniform test with and without the limit. The test includes large values, signed channels and short visible windows at high capacity. A passing constant-value test does not bound the error on arbitrary attention distributions. Always compare the random, masked and end-to-end tests too.
 
 ```bash

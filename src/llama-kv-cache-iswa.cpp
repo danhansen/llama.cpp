@@ -6,6 +6,8 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cstdlib>
+#include <cstring>
 
 //
 // llama_kv_cache_iswa
@@ -70,7 +72,18 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
 
     // note: the SWA cache is always padded to 256 for performance
     //       https://github.com/ggml-org/llama.cpp/issues/17037
-    uint32_t size_swa = GGML_PAD(std::min(size_base, hparams.n_swa*(unified ? n_seq_max : 1) + n_ubatch), 256);
+    // One committed prefix plus temporary branches occupying at most
+    // one microbatch. The caller must advance idle aliases between steps.
+    // Keep the full logical sequence count for masks and state operations.
+    const char * shared = std::getenv("LLAMA_SWA_SHARED_PREFIX");
+    const bool single_prefix = unified && !swa_full && !mem_other && n_seq_max > 1 &&
+            hparams.swa_type == LLAMA_SWA_TYPE_STANDARD && shared && std::strcmp(shared, "1") == 0;
+    const uint32_t windows = unified && !single_prefix ? n_seq_max : 1;
+    const uint64_t needed = uint64_t(hparams.n_swa)*windows + n_ubatch;
+    uint32_t size_swa = GGML_PAD(std::min<uint64_t>(size_base, needed), 256);
+    if (single_prefix) {
+        LLAMA_LOG_INFO("%s: shared prefix, %u aliases and %u temporary rows\n", __func__, n_seq_max - 1, n_ubatch);
+    }
 
     // when using full-size SWA cache, we set the SWA cache size to be equal to the base cache size
     if (swa_full) {
