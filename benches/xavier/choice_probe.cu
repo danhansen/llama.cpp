@@ -13,6 +13,7 @@ static void nvtxRangePop() {}
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <limits>
@@ -314,8 +315,11 @@ struct study {
                 group_limit ? group_limit : std::min(capacity, 512/rows);
         require(groups > 0 && groups <= capacity, "groups");
         tree plan = make_plan(rows, cols, length);
-        if (test_only && length > 1) {
-            plan.parent[rows-1] = -1; // terminal token
+        // Keep one terminal edge in the out-of-place tree. In-place
+        // branches and full chains must reach their last requested row
+        // so test 8 really checks that a late miss preserves *all* rows.
+        if (test_only && !inplace && length > 1 && length < rows) {
+            plan.parent[rows-1] = -1;
         }
         complete();
         cudaGraph_t graph;
@@ -374,8 +378,13 @@ struct study {
                 for (int rows : {1, 3, 8, 16, 31, 32}) {
                     const int cols = 12307 + rows % 4;
                     measure<128>(v, rows, cols, 519, (rows+1)/2, false, true);
-                    measure<128>(v, rows, cols+1, 517, rows, false, true,
-                                 v == variant::split || v == variant::cooperative || v == variant::raw);
+                    const bool inplace = v == variant::split || v == variant::cooperative || v == variant::raw;
+                    measure<128>(v, rows, cols+1, 517, rows, false, true, inplace);
+                    if (inplace) {
+                        // Unlike a linear chain, a branching hit compacts rows
+                        // over siblings and pads unused destination rows.
+                        measure<128>(v, rows, cols, 519, (rows+1)/2, false, true, true);
+                    }
                 }
             }
         }
