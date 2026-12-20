@@ -1,5 +1,6 @@
 // Graph shapes and logits for a unified target verifier. No external model required.
 #include "llama-graph.h"
+#include "llama-feature-view.h"
 
 #include "llama-cpp.h"
 #include "ggml-backend.h"
@@ -110,7 +111,46 @@ static void compare_logits() {
 }
 
 
+static void test_feature_view() {
+    const ggml_init_params init = { ggml_tensor_overhead()*3, nullptr, true };
+    ggml_context_ptr ctx(ggml_init(init));
+    GGML_ASSERT(ctx);
+    llm_graph_params p = {};
+    p.layer_inp_src = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 64, 16);
+    auto & b = p.ubatch;
+    b.n_tokens = 16;
+    b.data = std::make_shared<llama_ubatch::data_t>();
+    int32_t indices[16] = {};
+    b.embd_row = indices;
+    llm_graph_input_feature_view input(p.layer_inp_src, 16);
+    for (int i = 0; i < 16; ++i) {
+        indices[i] = i;
+    }
+    GGML_ASSERT(!input.can_reuse(p));
+    b.data->batch_idxs.resize(16);
+    GGML_ASSERT(input.can_reuse(p));
+    input.set_input(&b);
+    for (int i = 0; i < 16; ++i) {
+        for (int j : {-1,0,1,15,16}) {
+            indices[i] = j;
+            GGML_ASSERT(input.can_reuse(p) == (i == j));
+        }
+        indices[i] = i;
+    }
+    b.n_tokens = 8;
+    b.data->batch_idxs.resize(8);
+    GGML_ASSERT(!input.can_reuse(p));
+    GGML_ASSERT(llm_graph_input_feature_view::ordered(b, p.layer_inp_src));
+    b.n_tokens = 16;
+    b.data->batch_idxs.resize(16);
+    p.layer_inp_src = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 64, 16);
+    GGML_ASSERT(!input.can_reuse(p));
+    p.layer_inp_src = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 64, 8);
+    GGML_ASSERT(!llm_graph_input_feature_view::ordered(b, p.layer_inp_src));
+}
+
 int main() {
+    test_feature_view();
     llama_token tokens[16] = {};
     ggml_tensor features = {};
     llm_graph_params p = {};

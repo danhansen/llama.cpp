@@ -3,6 +3,7 @@
 #include "llama-impl.h"
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
+#include "llama-feature-view.h"
 
 void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
 
@@ -274,12 +275,18 @@ static ggml_tensor * build_inp_target_features(llm_graph_context & g, llm_graph_
 ggml_tensor * llama_model_dflash::build_inject_inp(llm_graph_context & g, const llama_model & model) {
     const int64_t n_embd_inp = g.hparams.n_embd_inp_enc();
 
-    auto inp = std::make_unique<llm_graph_input_embd>(n_embd_inp);
-
-    ggml_tensor * inp_target = build_inp_target_features(g, *inp, n_embd_inp);
+    ggml_tensor * inp_target = nullptr;
+    if (llm_graph_input_feature_view::ordered(g.ubatch, g.layer_inp_src)) {
+        auto * src = g.layer_inp_src;
+        GGML_ASSERT(src->ne[0] == n_embd_inp);
+        inp_target = ggml_view_2d(g.ctx0, src, n_embd_inp, g.n_tokens, src->nb[1], 0);
+        g.res->add_input(std::make_unique<llm_graph_input_feature_view>(src, g.ubatch.n_tokens));
+    } else {
+        auto inp = std::make_unique<llm_graph_input_embd>(n_embd_inp);
+        inp_target = build_inp_target_features(g, *inp, n_embd_inp);
+        g.res->add_input(std::move(inp));
+    }
     g.cb(inp_target, "inp_target_features", -1);
-
-    g.res->add_input(std::move(inp));
 
     if (model.fc_norm) {
         inp_target = ggml_reshape_3d(g.ctx0, inp_target, g.n_embd, model.target_layer_ids.size(), g.n_tokens);
