@@ -1030,7 +1030,7 @@ static __global__ void sm72_t_prepare(const block_q4_K * __restrict__ w, uint4 *
 #endif
 }
 
-template<int Warps,int Residency,int Bits,int Convert,int Stripe,int Order,int Preload>
+template<int Warps,int Residency,int Bits,int Convert,int Stripe,int Order,int Preload, bool ApplyGate = false>
 static __global__ void __launch_bounds__(32*Warps,Residency) sm72_tile_q4(
         const block_q4_K * __restrict__ w, const uint4 * __restrict__ table,
         const sm72_dense_inputs * __restrict__ x, float * __restrict__ y, int blocks,int m,int n) {
@@ -1081,7 +1081,16 @@ static __global__ void __launch_bounds__(32*Warps,Residency) sm72_tile_q4(
 #pragma unroll
     for (int i=0;i<8;++i) {
         const int col=2*p+8*(i/4)+i%2;
-        if (col<n) y[col*m+row+g+8*((i/2)%2)]=result[i];
+        if (col < n) {
+            const int out = col*m + row + g + 8*((i/2)%2);
+            if constexpr (ApplyGate) {
+                // The preceding up projection wrote this element. Each lane
+                // owns the same disjoint output elements in both launches.
+                y[out] = ggml_cuda_op_silu_single(result[i]) * y[out];
+            } else {
+                y[out] = result[i];
+            }
+        }
     }
 #endif
 }
@@ -2126,18 +2135,54 @@ static bool sm72_try_lt(ggml_backend_cuda_context & ctx, const ggml_tensor * w, 
     }
 }
 
-bool sm72_lt_pair(ggml_backend_cuda_context & ctx,ggml_tensor * up,const ggml_tensor * gate,ggml_tensor * glu) {
-    static const bool use = ggml_cuda_env_flag("GGML_CUDA_SM72_LT8_GLU");
-    if (!use || up->op!=GGML_OP_MUL_MAT || gate->op!=GGML_OP_MUL_MAT ||
-        glu->type!=GGML_TYPE_F32 || gate->type!=GGML_TYPE_F32 || !ggml_is_contiguous(glu) ||
-        ggml_get_glu_op(glu)!=GGML_GLU_OP_SWIGLU || ggml_get_op_params_i32(glu,1) ||
-        glu->src[0]!=gate || glu->src[1]!=up || gate->src[1]!=up->src[1] ||
-        gate->src[0]->type!=GGML_TYPE_Q4_K || uintptr_t(gate->src[0]->data)%16 ||
-        !ggml_are_same_shape(gate->src[0],up->src[0]) || !ggml_are_same_shape(up,glu) ||
-        !ggml_is_contiguous(gate->src[0]) || ggml_get_src_scale(gate,0) || ggml_get_src_scale(gate,1)) {
+// Reuse one group-32 activation pack for sibling projections. Only the
+// final GLU tensor is live outside the fused graph. Use it as the up
+// projection's destination, then finish the elementwise product in place.
+static bool sm72_verify_pair(ggml_backend_cuda_context & ctx, const ggml_tensor * up,
+                             const ggml_tensor * gate, ggml_tensor * glu, int cc) {
+    const auto * x = up->src[1];
+    const auto * a = up->src[0];
+    const auto * b = gate->src[0];
+    if (x->ne[1] < 4 || x->ne[1] > 16 || sm72_dense_group() != 32 ||
+        !sm72_dense_supported(a, x, up, cc) || !sm72_dense_supported(b, x, gate, cc) ||
+        !sm72_resident_supported(up, cc) || !sm72_resident_supported(gate, cc) ||
+        !sm72_resident_packed(a) || !sm72_resident_packed(b)) {
         return false;
     }
-    return sm72_try_lt(ctx,up->src[0],up->src[1],up,ggml_cuda_info().devices[ctx.device].cc,gate->src[0],glu);
+
+    const int blocks = int(a->ne[0]/256);
+    const int m = int(a->ne[1]);
+    const int n = int(x->ne[1]);
+    auto * dst = static_cast<float *>(glu->data);
+    const auto stream = ctx.stream();
+    ggml_cuda_pool_alloc<sm72_dense_inputs> packed(ctx.pool(), blocks);
+    sm72_dense_pack<32><<<dim3(blocks, 4), dim3(32, 4), 0, stream>>>(
+        static_cast<const float4 *>(x->data), packed.get(), blocks, n);
+    sm72_tile_q4<4, 5, 15, 1, 1, 0, -1><<<m/64, dim3(32, 4), 0, stream>>>(
+        static_cast<const block_q4_K *>(a->data), static_cast<const uint4 *>(a->data), packed.get(), dst, blocks, m, n);
+    sm72_tile_q4<4, 5, 15, 1, 1, 0, -1, true><<<m/64, dim3(32, 4), 0, stream>>>(
+        static_cast<const block_q4_K *>(b->data), static_cast<const uint4 *>(b->data), packed.get(), dst, blocks, m, n);
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
+bool sm72_dense_pair(ggml_backend_cuda_context & ctx, ggml_tensor * up, const ggml_tensor * gate, ggml_tensor * glu) {
+    static const bool prefill = ggml_cuda_env_flag("GGML_CUDA_SM72_LT8_GLU");
+    static const bool verify = ggml_cuda_env_flag("GGML_CUDA_SM72_VERIFY_SWIGLU");
+    if ((!prefill && !verify) || up->op != GGML_OP_MUL_MAT || gate->op != GGML_OP_MUL_MAT ||
+        glu->type != GGML_TYPE_F32 || gate->type != GGML_TYPE_F32 || !ggml_is_contiguous(glu) ||
+        ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || ggml_get_op_params_i32(glu, 1) ||
+        glu->src[0] != gate || glu->src[1] != up || gate->src[1] != up->src[1] ||
+        gate->src[0]->type != GGML_TYPE_Q4_K || uintptr_t(gate->src[0]->data)%16 ||
+        !ggml_are_same_shape(gate->src[0], up->src[0]) || !ggml_are_same_shape(up, glu) ||
+        !ggml_is_contiguous(gate->src[0]) || ggml_get_src_scale(gate, 0) || ggml_get_src_scale(gate, 1)) {
+        return false;
+    }
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    if (verify && sm72_verify_pair(ctx, up, gate, glu, cc)) {
+        return true;
+    }
+    return prefill && sm72_try_lt(ctx, up->src[0], up->src[1], up, cc, gate->src[0], glu);
 }
 #endif
 

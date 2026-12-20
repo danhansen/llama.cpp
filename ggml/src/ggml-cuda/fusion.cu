@@ -2793,7 +2793,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             const ggml_tensor * ids  = op == GGML_OP_MUL_MAT_ID ? up->src[2] : nullptr;
 
 #if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
-            if (op==GGML_OP_MUL_MAT && sm72_lt_pair(*cuda_ctx,up,gate,glu)) {
+            if (op==GGML_OP_MUL_MAT && sm72_dense_pair(*cuda_ctx,up,gate,glu)) {
                 fused_mul_mat_vec=true;
                 fused_node_count=3;
                 break;
