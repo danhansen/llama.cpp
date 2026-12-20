@@ -1,5 +1,6 @@
 #include "llama-kv-cache.h"
 #include "llama-model.h"
+#include "llama-text-hint.h"
 
 #include <algorithm>
 #include <numeric>
@@ -51,6 +52,35 @@ int main() {
     }
 
     llama_backend_init();
+
+    {
+        // Only the lazily mapped table can benefit from prompt lookahead.
+        std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_QWEN4EXP, llama_model_default_params()));
+        init_model(*model, 1);
+        auto & hp = model->hparams;
+        hp.ple_ngram_size = 3;
+        hp.ple_n_heads = 2;
+        hp.ple_heads_per_ngram = 1;
+        hp.ple_head_vocab_sizes = {7, 11};
+        hp.ple_head_offsets = {0, 7};
+        hp.ple_layer_multipliers = {17, 47, 71};
+
+        ggml_context_ptr ctx(ggml_init({ 4096, nullptr, true }));
+        auto * table = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 16, 18);
+        ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), ggml_backend_cpu_buffer_type()));
+        GGML_ASSERT(buffer);
+        ggml_backend_buffer_clear(buffer.get(), 0);
+        GGML_ASSERT(!sm72_can_hint_text(model.get()));
+        model->per_layer_tok_embd = table;
+        GGML_ASSERT(!sm72_can_hint_text(model.get()));
+        model->can_prefetch.insert(table);
+        GGML_ASSERT(sm72_can_hint_text(model.get()));
+        const llama_token text[] = {1, 2, 3, 4};
+        GGML_ASSERT(sm72_hint_text(model.get(), text, 4, 1) == 0);
+        GGML_ASSERT(sm72_hint_text(model.get(), text, 4, 2) == 4);
+        model->can_prefetch.clear();
+        GGML_ASSERT(sm72_hint_text(model.get(), text, 4, 2) == 0);
+    }
 
     {
         std::string errors;

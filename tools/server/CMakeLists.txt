@@ -38,7 +38,7 @@ endif()
 target_include_directories(${TARGET} PRIVATE ../mtmd)
 target_include_directories(${TARGET} PRIVATE ${PROJECT_SOURCE_DIR})
 target_link_libraries(${TARGET} PUBLIC llama-common mtmd ${CMAKE_THREAD_LIBS_INIT})
-target_link_libraries(${TARGET} PRIVATE vendor::hash)
+target_link_libraries(${TARGET} PRIVATE vendor::hash ${CMAKE_DL_LIBS})
 
 # llama-server-impl: server logic, reusable by app
 

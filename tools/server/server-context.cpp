@@ -1,7 +1,9 @@
 #include "server-context.h"
 #include <atomic>
 #include <future>
+#if defined(__linux__)
 #include <dlfcn.h>
+#endif
 #include <thread>
 #include "base64.hpp"
 #include "server-chat.h"
@@ -19,6 +21,7 @@
 #include "common.h"
 #include "fit.h"
 #include "llama.h"
+#include "../../src/llama-text-hint.h"
 #include "../../src/llama-ext.h" // staging API: llama_get_embeddings_pool_span
 #include "log.h"
 #include "sampling.h"
@@ -30,6 +33,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstring>
 #include <cinttypes>
 #include <deque>
 #include <exception>
@@ -49,6 +53,35 @@
 #endif
 
 constexpr int HTTP_POLLING_SECONDS = 1;
+
+// Resolve at model load. Do not create a worker or copy tokens for models
+// that have no eligible, lazily mapped embedding table.
+static auto server_load_text_hint(const llama_model * model) -> decltype(&sm72_hint_text) {
+#if defined(__linux__)
+    const auto hint = reinterpret_cast<decltype(&sm72_hint_text)>(dlsym(RTLD_DEFAULT, "sm72_hint_text"));
+    if (!hint) {
+        return nullptr;
+    }
+    const auto supports = reinterpret_cast<decltype(&sm72_can_hint_text)>(dlsym(RTLD_DEFAULT, "sm72_can_hint_text"));
+    if (supports) {
+        return supports(model) ? hint : nullptr;
+    }
+
+    // Older libraries expose only the Qwen4 PLE hook. They check the
+    // backing store inside each hint, after this metadata check.
+    char arch[32] = {};
+    char ngram[16] = {};
+    if (llama_model_meta_val_str(model, "general.architecture", arch, sizeof(arch)) > 0 &&
+        std::strcmp(arch, "qwen4exp") == 0 &&
+        llama_model_meta_val_str(model, "qwen4exp.ple.ngram_size", ngram, sizeof(ngram)) > 0 &&
+        std::atoi(ngram) >= 2) {
+        return hint;
+    }
+#else
+    GGML_UNUSED(model);
+#endif
+    return nullptr;
+}
 
 static common_speculative_output_limits server_output_limits(const common_params & params) {
     if (!params.mmproj.path.empty()) {
@@ -1178,6 +1211,7 @@ private:
 
     common_speculative_ptr spec;
     server_dflash_tree verifier;
+    decltype(&sm72_hint_text) text_hint = nullptr;
 
     bool add_bos_token = true;
 
@@ -1249,6 +1283,7 @@ private:
 
         ctx_tgt = nullptr;
         model_tgt = nullptr;
+        text_hint = nullptr;
 
         mtmd_free(mctx);
         mctx = nullptr;
@@ -1438,6 +1473,7 @@ private:
             return false;
         }
 
+        text_hint = params_base.n_parallel == 1 ? server_load_text_hint(model_tgt) : nullptr;
         vocab = llama_model_get_vocab(model_tgt);
 
         is_enc_dec = llama_model_has_encoder(model_tgt) && llama_model_has_decoder(model_tgt);
@@ -5011,33 +5047,33 @@ private:
             }
         }
 
-        // Stage one future prompt batch without reading or writing any KV
-        // state. A local future joins before the batch releases its model.
-        using hint_fn=int (*)(const llama_model *,const llama_token *,int,int);
-        static const auto hint=(hint_fn)dlsym(RTLD_DEFAULT,"sm72_hint_text");
-        std::future<std::pair<int,int64_t>> upcoming;
-        int offset_hint=0,tokens_hint=0;
-        if (hint && slots.size()==1 && off==0 && n_batch>=128 && n_batch<=4096 &&
-                batch.view.size()>=128 && !batch.has_embd() && !has_output) {
-            auto &one=slots.front();
-            if(one.task && one.state==SLOT_STATE_PROCESSING_PROMPT){
-                const int start=one.prompt.n_tokens();
-                const int limit=std::min<int>(start+n_batch,one.task->n_tokens());
-                if(start>=32 && limit>start){
+        // The worker owns a token snapshot and joins before the model can
+        // be unloaded. The main thread alone accesses the live KV state.
+        std::future<std::pair<int, int64_t>> upcoming;
+        int offset_hint = 0;
+        int tokens_hint = 0;
+        if (text_hint && slots.size() == 1 && off == 0 && n_batch >= 128 && n_batch <= llama_text_hint_batch_max &&
+            batch.view.size() >= 128 && !batch.has_embd() && !has_output) {
+            const auto & slot = slots.front();
+            if (slot.task && slot.state == SLOT_STATE_PROCESSING_PROMPT) {
+                const int start = slot.prompt.n_tokens();
+                const int count = std::min(n_batch, slot.task->n_tokens() - start);
+                if (start >= llama_text_hint_history && count > 0) {
                     try {
-                        std::vector<llama_token> text;
-                        text.reserve(limit-start+32);
-                        for(int i=start-32;i<limit;++i)text.push_back(one.task->tokens[i]);
-                        offset_hint=start;
-                        tokens_hint=limit-start;
-                        const llama_model *m=model_tgt;
-                        upcoming=std::async(std::launch::async,[m,v=std::move(text)]{
-                            const int64_t t=ggml_time_us();
-                            const int rows=hint(m,v.data(),(int)v.size(),32);
-                            return std::make_pair(rows,ggml_time_us()-t);
+                        llama_tokens text;
+                        text.reserve(count + llama_text_hint_history);
+                        for (int i = start - llama_text_hint_history; i < start + count; ++i) {
+                            text.push_back(slot.task->tokens[i]);
+                        }
+                        offset_hint = start;
+                        tokens_hint = count;
+                        upcoming = std::async(std::launch::async, [model = model_tgt, hint = text_hint, v = std::move(text)] {
+                            const int64_t t = ggml_time_us();
+                            const int rows = hint(model, v.data(), int(v.size()), llama_text_hint_history);
+                            return std::make_pair(rows, ggml_time_us() - t);
                         });
                     } catch (const std::exception &) {
-                        SRV_WRN("%s","SM72 page lookahead unavailable\n");
+                        SRV_WRN("%s", "page lookahead unavailable\n");
                     }
                 }
             }
@@ -5052,11 +5088,11 @@ private:
                 llama_synchronize(ctx_tgt);
             }
         });
-        if(upcoming.valid()){
-            const int64_t t=ggml_time_us();
-            const auto result=upcoming.get();
+        if (upcoming.valid()) {
+            const int64_t t = ggml_time_us();
+            const auto result = upcoming.get();
             SRV_INF("SM72 next PLE start=%d tokens=%d rows=%d worker_us=%lld join_us=%lld\n",
-                    offset_hint,tokens_hint,result.first,(long long)result.second,(long long)(ggml_time_us()-t));
+                    offset_hint, tokens_hint, result.first, (long long) result.second, (long long) (ggml_time_us() - t));
         }
 
         if (ret != 0) {

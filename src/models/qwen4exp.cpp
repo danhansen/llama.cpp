@@ -1,5 +1,6 @@
 #include "models.h"
 #include "llama-impl.h"
+#include "llama-text-hint.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
 
@@ -1748,19 +1749,29 @@ static bool consume(const ggml_tensor *t,const std::vector<int32_t> &ids) {
 }
 }
 
-// Optional private server call. It can read the model and hint pages
-// for a future, contiguous text segment. The actual embedding indices are
-// always computed by the original graph input, using the live KV state.
-extern "C" __attribute__((visibility("default"))) int sm72_hint_text(
-        const llama_model *model,const llama_token *tokens,int size,int first) noexcept {
-    if(!model || !tokens || model->arch!=LLM_ARCH_QWEN4EXP || first<0 ||
-            first>=size || size-first>4096 || first>32)return 0;
-    const auto &h=model->hparams;
-    const auto *ple=model->per_layer_tok_embd;
-    if(!ple || !model->can_prefetch.count(ple) || !ple->data || !ple->buffer ||
-            !ggml_backend_buffer_is_host(ple->buffer) || h.ple_n_heads==0 ||
-            h.ple_ngram_size<2 || first+1<(int)h.ple_ngram_size ||
-            (h.ple_ngram_size-1)*h.ple_heads_per_ngram!=h.ple_n_heads)return 0;
+bool sm72_can_hint_text(const llama_model * model) noexcept {
+    if (!model || model->arch != LLM_ARCH_QWEN4EXP) {
+        return false;
+    }
+
+    const auto & h = model->hparams;
+    const auto * ple = model->per_layer_tok_embd;
+    return ple && model->can_prefetch.count(ple) && ple->data && ple->buffer &&
+           ggml_backend_buffer_is_host(ple->buffer) && h.ple_n_heads > 0 && h.ple_ngram_size >= 2 &&
+           (h.ple_ngram_size - 1)*h.ple_heads_per_ngram == h.ple_n_heads;
+}
+
+// A hint is advisory. The graph computes the actual rows from live KV state.
+int sm72_hint_text(const llama_model * model, const llama_token * tokens, int size, int first) noexcept {
+    if (!tokens || first < 0 || first >= size || size - first > llama_text_hint_batch_max ||
+        first > llama_text_hint_history || !sm72_can_hint_text(model)) {
+        return 0;
+    }
+    const auto & h = model->hparams;
+    const auto * ple = model->per_layer_tok_embd;
+    if (first + 1 < int(h.ple_ngram_size)) {
+        return 0;
+    }
     try {
         std::vector<int32_t> idx;
         idx.reserve((size-first)*h.ple_n_heads);
