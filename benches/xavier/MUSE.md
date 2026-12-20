@@ -159,7 +159,7 @@ The first eligible graph prepares entries outside capture. A second stream can u
 
 The first three responses ended naturally. The last filled the remaining 128 positions. All IDs matched their corresponding controls. The 4,096-token prompt took 61 verification steps in each run with 372 of 915 proposed tokens accepted. The first timed test went from 314 to 280 ms per step. Its separate 128-token Nsight replay showed 119 fully packed and 345 coefficient-only multiplications per complete step. The matrix kernels went from 244 to 213 ms per step. Short outputs following a long prompt may see little change in overall latency. The measurements exclude loading and the first warmup request.
 
-Use [tile_probe](tile_probe.cu) to test matrix layouts independently. Run [check_stream](check_stream.cpp) on the device to compare all FP32 outputs before and after weight updates. The verifier test includes nonuniform weights, two backends, aliases, and partial output tiles.
+Use [tile_probe](tile_probe.cu) to test matrix layouts independently. Pass `--narrow` after the model path to compare one, two and four warps per output group with a split over quantization blocks. This mode uses real attention weights, sums contributions in input order and checks every output bit at 4, 7, 13, 15 and 16 columns. Only the 16-column cases are timed. Run [check_stream](check_stream.cpp) on the device to compare all FP32 outputs before and after weight updates. The verifier test includes nonuniform weights, two backends, aliases, and partial output tiles.
 
 ```bash
 out=$(mktemp -d)

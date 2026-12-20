@@ -9,6 +9,60 @@
 #include "tile_q4.cuh"
 
 namespace {
+// K and V can have only a few 16-row output tiles. Distribute the
+// quantization blocks of each tile across a CTA. Retire the contributions
+// in their original order, including when the last round is incomplete.
+template<int Warps, int Residency, int Preload>
+static __global__ void __launch_bounds__(Warps*32, Residency) sm72_split_q4(
+        const uint4 * __restrict__ table, const sm72_dense_inputs * __restrict__ x,
+        float * __restrict__ y, int blocks, int m, int n) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 720
+    static_assert(Warps >= 1 && Warps <= 16 && (Preload == 1 || Preload == 2 || Preload == 4));
+    const int lane = threadIdx.x, warp = threadIdx.y, g = lane/4, p = lane%4;
+    const int tile = blockIdx.x;
+    extern __shared__ float sums[];
+    for (int j = warp; j < blocks; j += Warps) {
+        const uint4 * codes = table + (tile*blocks+j)*sm72_t_size<15>::words;
+        const auto & inp = x[j];
+        float partial[8] = {};
+#pragma unroll
+        for (int z = 0; z < 4; z += Preload) {
+            uint4 raw[Preload];
+#pragma unroll
+            for (int t = 0; t < Preload; ++t) {
+                raw[t] = codes[(z+t)*32+lane];
+            }
+#pragma unroll
+            for (int t = 0; t < Preload; ++t) {
+                const int d = 2*(z+t);
+                sm72_v_group<0,1>(raw[t], inp.x[d][lane], inp.scale[d][p], partial);
+                sm72_v_group<4,1>(raw[t], inp.x[d+1][lane], inp.scale[d+1][p], partial);
+            }
+        }
+        const float4 dm = reinterpret_cast<const float4 *>(codes + 128)[g];
+        const float4 sum = inp.sum_block[p];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float d = (i&2) ? dm.z : dm.x;
+            const float t = (i&2) ? dm.w : dm.y;
+            sums[(j*8+i)*32+lane] = d*partial[i] - t*sm72_dense_lane(sum, 2*(i/4)+i%2);
+        }
+    }
+    __syncthreads();
+    for (int i = warp; i < 8; i += Warps) {
+        const int col = 2*p + 8*(i/4) + i%2;
+        if (col < n) {
+            float acc = 0.0f;
+#pragma unroll 4
+            for (int j = 0; j < blocks; ++j) {
+                acc += sums[(j*8+i)*32+lane];
+            }
+            y[col*m + tile*16 + g + 8*((i/2)%2)] = acc;
+        }
+    }
+#endif
+}
+
 static __global__ void init_vector(float * data,int count,int k) {
     const int i=blockDim.x*blockIdx.x+threadIdx.x;
     if (i>=count) return;
@@ -125,6 +179,54 @@ struct shape {
         if (timed) r.measure(std::string(label)+suffix,m,k,n,work,read,launch);
         else launch();
         validate(label);
+    }
+
+    template<int Warps, int Residency, int Preload>
+    void split(bool timed) {
+        const std::string label = "split_w"+std::to_string(Warps)+"r"+std::to_string(Residency)+
+                                  "p"+std::to_string(Preload);
+        auto launch = [&] {
+            sm72_split_q4<Warps, Residency, Preload><<<m/16, dim3(32, Warps), nb*256*sizeof(float)>>>(
+                    table, act, y, nb, m, n);
+        };
+        check(nb > 0 && nb <= 32 && m%16 == 0, "split dimensions");
+        CUDA_SAFE(cudaMemset(y, 0xff, m*n*sizeof(float)));
+        if (timed) {
+            r.measure(label+suffix, m, k, n, work, double(m)*nb*136, launch);
+        } else {
+            launch();
+        }
+        validate(label);
+    }
+
+    void narrow(bool reverse) {
+        prepare<15,1,0>("prepare", false);
+        for (int cols : {16, 4, 7, 13, 15}) {
+            const int before = checked;
+            init(cols);
+            const bool timed = cols == 16;
+            attempt<4,5,15,1,1,0,-1>("resident_before", timed);
+            using trial = void (shape::*)(bool);
+            static const trial splits[] = {
+                &shape::split<4,3,1>,  &shape::split<4,5,1>, &shape::split<6,2,1>,
+                &shape::split<7,2,1>,  &shape::split<8,1,1>, &shape::split<8,2,1>,
+                &shape::split<8,2,2>,  &shape::split<8,2,4>, &shape::split<9,2,1>,
+                &shape::split<12,1,1>, &shape::split<13,1,1>, &shape::split<13,2,1>,
+                &shape::split<13,1,4>, &shape::split<16,1,1>,
+            };
+            constexpr int count = sizeof(splits)/sizeof(*splits);
+            for (int i = 0; i < count; ++i) {
+                (this->*splits[reverse ? count-1-i : i])(timed);
+            }
+            attempt<1,8,15,1,1,0,-1>("w1r8", timed);
+            attempt<1,12,15,1,1,0,-1>("w1r12", timed);
+            attempt<2,5,15,1,1,0,-1>("w2r5", timed);
+            attempt<2,6,15,1,1,0,-1>("w2r6", timed);
+            attempt<4,3,15,1,1,0,-1>("w4r3", timed);
+            attempt<4,5,15,1,1,0,-1>("resident_after", timed);
+            check(checked - before == count+7, "checks");
+        }
+        fprintf(stderr, "confirmed %s checked=%d\n", suffix.c_str(), checked);
     }
 
     void sweep(bool reverse) {
@@ -422,7 +524,9 @@ struct shape {
 } // namespace
 
 int main(int argc,char ** argv) try {
-    check(argc==3 && (std::string(argv[1])=="time" || std::string(argv[1])=="profile"),"time|profile MODEL");
+    const bool narrow = argc == 4 && std::string(argv[3]) == "--narrow";
+    check((argc == 3 || narrow) && (std::string(argv[1]) == "time" || std::string(argv[1]) == "profile"),
+            "time|profile MODEL [--narrow]");
     const bool profile=std::string(argv[1])=="profile";
     auto * meta=gguf_init_from_file(argv[2],{true,nullptr});
     std::ifstream model(argv[2],std::ios::binary);
@@ -431,6 +535,10 @@ int main(int argc,char ** argv) try {
     if (profile) CUDA_SAFE(cudaProfilerStart());
     for (int r=0;r<2;++r) {
         const int layer=r?41:8;
+        if (narrow) {
+            shape(runner,meta,model,layer,r ? "attn_v" : "attn_k",r).narrow(r);
+            continue;
+        }
         for (int j=0;j<6;++j) {
             switch (r?5-j:j) {
                 case 0:shape(runner,meta,model,layer,"ffn_up",r).sweep(r);break;
