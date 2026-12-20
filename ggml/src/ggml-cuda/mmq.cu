@@ -296,13 +296,20 @@ static __global__ void sm72_imma_quantize(
     }
 }
 
+// Two adjacent signed scales cover the two K=16 products of this group.
+static __device__ __forceinline__ int2 sm72_q6_coefficients(const block_q6_K & w, int s) {
+    static_assert(alignof(block_q6_K) >= alignof(char2) && offsetof(block_q6_K, scales) % sizeof(char2) == 0);
+    const char2 pair = __ldg(reinterpret_cast<const char2 *>(w.scales + 2*s));
+    return make_int2(static_cast<int8_t>(pair.x), static_cast<int8_t>(pair.y));
+}
+
 static __device__ __forceinline__ unsigned sm72_s8s(const block_q6_K &w, int s, int p) {
     const unsigned lo=sm72_load4(w.ql+(s/4)*64+(s%2)*32+p);
     const unsigned hi=sm72_load4(w.qh+(s/4)*32+p);
     const unsigned q=((lo>>(4*((s/2)%2)))&0x0f0f0f0fu)|(((hi>>(2*(s%4)))&0x03030303u)<<4);
-    // q in [0,63]. Add a guard in each byte so there is no borrow
-    // across lanes. Flip that guard to encode signed q - 32.
-    return ((q|0x80808080u)-0x20202020u)^0x80808080u;
+    // Every byte is at most 63, so adding 128 - 32 cannot carry.
+    // Flipping the high bit then gives signed q - 32 in each lane.
+    return (q + 0x60606060u) ^ 0x80808080u;
 }
 static __device__ __forceinline__ unsigned sm72_s8s(const block_q5_K &w, int s, int p) {
     static_assert(sizeof(block_q5_K)==176 && offsetof(block_q5_K,qs)%4==0 && offsetof(block_q5_K,qh)%4==0);
@@ -394,8 +401,8 @@ static __global__ void __launch_bounds__(128,3) sm72_imma_moe(
             }
             int2 coeff[2];
             if constexpr (q6) {
-                coeff[0]=make_int2(a.scales[2*s],a.scales[2*s+1]);
-                coeff[1]=make_int2(b.scales[2*s],b.scales[2*s+1]);
+                coeff[0] = sm72_q6_coefficients(a, s);
+                coeff[1] = sm72_q6_coefficients(b, s);
             } else {
                 coeff[0]=meta[0].factors(s);
                 coeff[1]=meta[1].factors(s);
