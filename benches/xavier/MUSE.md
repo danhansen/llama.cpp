@@ -771,3 +771,15 @@ GGML_CUDA_SM72_GQA=4 GGML_CUDA_SM72_WINDOW=1 GGML_CUDA_SM72_VERIFY_WINDOW=1 \
 The occupancy utility takes threads per block, registers per thread, static shared bytes and dynamic shared bytes from a recorded kernel. A 2,048-token projection on this system used 222 registers per thread in a 256-thread block. CUDA's allocator reserves 57,344 registers per block out of 65,536 per SM. That caps resident warps at eight out of 64. Multiple independent accumulations can keep Tensor Cores busy at that occupancy. The [NVIDIA profiling guide](https://docs.nvidia.com/nsight-compute/ProfilingGuide/) describes the distinction between occupancy and throughput.
 
 The forward-ported Xavier driver used here faulted when enabling CUPTI hardware range profiling. The results use separate Nsight Systems launch traces and unprofiled server timings. Avoid hardware-counter capture on the affected driver.
+
+### Checking verification projection rates
+
+Use a fresh process for each setting. `GGML_CUDA_SM72_VERIFY_SWIGLU=1` opts into sharing a group-32 activation pack between two resident Q4_K feed-forward projections at 4 to 16 rows. The second projection applies SiLU and multiplies by the first result. Graph eligibility, weight layout and the activation policy still have to match. The toggle is independent of the cuBLASLt prefill setting.
+
+Use an Nsight Systems SQLite export with CUDA graph node tracing and an NVTX interval around generation. Substitute the exact interval name. Time the request without tracing first. Check output token IDs and target and draft pass counts against the separate replay.
+
+```sh
+python3 benches/xavier/tile_profile.py window.sqlite long_generate
+```
+
+The report groups full-table launches by the actual matrix dimensions derived from the producer grid and the projection tile. A fused gate row with producer `up` reuses the activation pack of its immediate predecessor. Each input pack is counted once. For a given shape compare the total time across both projections, packing, activation and gaps. The stream-local delay column may overlap other work. Logical GB/s divides the minimum packed weight bytes by kernel duration. A memory clock sweep or counters are needed to establish bandwidth sensitivity.

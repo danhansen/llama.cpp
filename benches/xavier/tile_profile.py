@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""Measure resident Q4 projection shapes from an exported Nsight Systems range.
+
+Use one explicit NVTX interval on a single GPU. The byte count is a logical
+minimum for the lane-ordered weight table. It excludes activations and any
+reloads. The time after a pack is a stream-local delay and other streams
+may be active. It is not a measure of GPU idle time.
+"""
+import argparse
+import csv
+import re
+import sqlite3
+import sys
+from collections import defaultdict
+from contextlib import closing
+from pathlib import Path
+from statistics import median
+
+
+def projections(db, label):
+    intervals = db.execute("""
+        select n.start, n.end from NVTX_EVENTS n left join StringIds s on s.id=n.textId
+        where coalesce(n.text,s.value)=? and n.end>n.start
+    """, (label,)).fetchall()
+    if len(intervals) != 1:
+        raise ValueError("select one unique complete NVTX range")
+    start, end = intervals[0]
+    rows = db.execute("""
+        select k.contextId, k.streamId, k.start, k.end, s.value, d.value,
+               k.gridX, k.gridY, k.blockX, k.blockY, k.registersPerThread, k.graphNodeId
+        from CUPTI_ACTIVITY_KIND_KERNEL k join StringIds s on s.id=k.shortName
+        join StringIds d on d.id=k.demangledName
+        where k.start>=? and k.end<=? order by k.start,k.end
+    """, (start, end))
+    previous = {}
+    for ctx, stream, a, b, name, symbol, gx, gy, bx, by, regs, graph in rows:
+        prev = previous.get((ctx, stream))
+        previous[ctx, stream] = None
+        if name == "sm72_dense_pack" and gy == 4:
+            previous[ctx, stream] = ("pack", gx*256, a, b, 0)
+        if name != "sm72_tile_q4":
+            continue
+        # v1 has seven template parameters. The eighth chooses the gate
+        # epilogue, which consumes the previous projection's pack.
+        params = re.search(r"sm72_tile_q4<([^>]+)>", symbol)
+        if not params:
+            raise ValueError("missing template parameters")
+        values = re.sub(r"\((int|bool)\)|\s", "", params[1]).split(",")
+        if len(values) not in (7, 8) or int(values[0]) != by or bx != 32 or gy != 1:
+            raise ValueError("unexpected projection geometry")
+        if int(values[2]) != 15:
+            continue   # header-only and partial tables read the original codes
+        flag = values[7] if len(values) == 8 else "false"
+        if flag not in ("0", "1", "true", "false"):
+            raise ValueError("unrecognized epilogue")
+        gate = flag in ("1", "true")
+        m = gx * by * 16
+        if not prev or prev[0] != ("up" if gate else "pack") or prev[3] > a:
+            raise ValueError("missing producer in range")
+        kind, k, producer_begin, producer_end, prior_m = prev
+        if gate and prior_m != m:
+            raise ValueError("gate and up dimensions differ")
+        if not gate:
+            previous[ctx, stream] = ("up", k, a, b, m)
+        # One table tile covers 16 output channels by 256 input channels.
+        # Four 32-lane uint4 code blocks and eight float4 coefficient vectors.
+        weight_bytes = m//16 * (k//256) * (4*32 + 8) * 16
+        yield (m, k, by, regs, kind), (b-a, 0 if gate else producer_end-producer_begin,
+                                      a-producer_end, weight_bytes, int(bool(graph)))
+
+
+def summarize(db, label):
+    groups = defaultdict(list)
+    for key, event in projections(db, label):
+        groups[key].append(event)
+    if not groups:
+        raise ValueError("no full-table projections")
+    for (m, k, warps, regs, producer), events in sorted(groups.items()):
+        times, packing, delays, weights, replay = zip(*events)
+        yield dict(outputs=m, inputs=k, warps=warps, registers=regs, producer=producer,
+                   launches=len(events), in_graph=sum(replay), tile_ms=sum(times)/1e6,
+                   median_us=median(times)/1000, input_pack_ms=sum(packing)/1e6,
+                   stream_delay_ms=sum(delays)/1e6, median_delay_us=median(delays)/1000,
+                   logical_GB=sum(weights)/1e9, effective_GBs=sum(weights)/sum(times))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("database", type=Path)
+    parser.add_argument("range")
+    args = parser.parse_args()
+    uri = args.database.resolve(strict=True).as_uri()+"?mode=ro&immutable=1"
+    with closing(sqlite3.connect(uri, uri=True)) as db:
+        db.execute("pragma temp_store=memory")
+        rows = list(summarize(db, args.range))
+    writer = csv.DictWriter(sys.stdout, fieldnames=list(rows[0]))
+    writer.writeheader()
+    writer.writerows(rows)
+
+
+if __name__ == "__main__":
+    main()
