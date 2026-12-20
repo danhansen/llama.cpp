@@ -1215,6 +1215,9 @@ void llama_context::synchronize() {
     }
 
     ggml_backend_sched_synchronize(sched.get());
+    // The layer writer belongs to this scheduler. A completed target
+    // decode already covers the event recorded after its feature writes.
+    ev_layer_inp_write_pending = false;
 
     // FIXME: if multiple single tokens are evaluated without a synchronization,
     // the stats will be added to the prompt evaluation stats
@@ -2704,9 +2707,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp, llama_greedy_path *
     if (inject_src) {
         inject_backend = inject_src->ev_layer_inp_written ? backend_from_dev(inject_src->layer_inp_dev_dev) : nullptr;
         if (inject_backend) {
-            // wait on the host: a device-side wait would stall our queue for the whole target batch,
-            // which trips the Metal command buffer timeout on long prompts
-            ggml_backend_event_synchronize(inject_src->ev_layer_inp_written.get());
+            if (inject_src->ev_layer_inp_write_pending) {
+                // Keep the host wait on outstanding writes. Queuing the
+                // whole target batch ahead can time out Metal on long prompts.
+                ggml_backend_event_synchronize(inject_src->ev_layer_inp_written.get());
+            }
         } else {
             inject_src->synchronize();
         }
@@ -2935,6 +2940,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp, llama_greedy_path *
 
     if (layer_inp_dev && ev_layer_inp_written) {
         ggml_backend_event_record(ev_layer_inp_written.get(), layer_inp_backend);
+        ev_layer_inp_write_pending = true;
     }
     if (write_h_nextn) {
         ggml_backend_event_record(ev_h_nextn_written.get(), h_nextn_backend);
