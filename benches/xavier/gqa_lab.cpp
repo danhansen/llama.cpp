@@ -135,20 +135,31 @@ void run(ggml_backend_t gpu,sample c,bool profile,int reps,const char *dir) {
         for (int j = past + i; j > past && int(keys.size()) < limit; j -= paths) keys.push_back(j);
         for (int j = past; j >= 0 && int(keys.size()) < limit; --j) keys.push_back(j);
         std::reverse(keys.begin(), keys.end());
+        // Convert one contiguous head at a time. Keep both dot products
+        // and the per-channel value sums in the original reduction order.
+        float decoded[dim];
         std::vector<double> prob(keys.size());
         for (size_t r = 0; r < keys.size(); ++r) {
             const int j = keys[r];
-            double dot=0;
-            for(int u=0;u<dim;++u) dot+=double(x[(i*heads+h)*dim+u])*ggml_fp16_to_fp32(a[(physical(j)*kv_heads+g)*dim+u]);
+            ggml_fp16_to_fp32_row(a.data() + (physical(j)*kv_heads + g)*dim, decoded, dim);
+            double dot = 0;
+            for (int u = 0; u < dim; ++u) {
+                dot += double(x[(i*heads+h)*dim+u])*decoded[u];
+            }
             prob[r] = dot*scale + bias(i,j);
         }
         const double mx=*std::max_element(prob.begin(),prob.end());
         double sum=0;
         for(double &p:prob) sum+=(p=std::exp(p-mx));
-        for(int u=0;u<dim;++u){
-            double ref=0;
-            for (size_t r = 0; r < keys.size(); ++r) ref += prob[r]*ggml_fp16_to_fp32(b[(physical(keys[r])*kv_heads+g)*dim+u]);
-            ref/=sum;
+        double accum[dim] = {};
+        for (size_t r = 0; r < keys.size(); ++r) {
+            ggml_fp16_to_fp32_row(b.data() + (physical(keys[r])*kv_heads + g)*dim, decoded, dim);
+            for (int u = 0; u < dim; ++u) {
+                accum[u] += prob[r]*decoded[u];
+            }
+        }
+        for (int u = 0; u < dim; ++u) {
+            const double ref = accum[u]/sum;
             const double d=result[(i*heads+h)*dim+u]-ref;
             worst=std::max(worst,std::abs(d));
             err+=d*d;
