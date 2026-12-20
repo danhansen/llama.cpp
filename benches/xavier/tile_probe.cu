@@ -7,6 +7,7 @@
 #include "layout_ref.cuh"
 #include "verify_q4.cuh"
 #include "tile_q4.cuh"
+#include "pair_q4.cuh"
 
 namespace {
 // K and V can have only a few 16-row output tiles. Distribute the
@@ -521,12 +522,95 @@ struct shape {
                 m*(16*126+3*13));
     }
 };
+
+struct pair_trial {
+    int warps, residency, mode;
+    void (*launch)(const shape &, const shape &);
+};
+
+template<int W, int R, int P>
+constexpr pair_trial make_pair_trial() {
+    return { W, R, P, [](const shape & up, const shape & gate) {
+        const int grid = gate.m/(16*(P == 2 ? W/2 : W));
+        sm72_pair_q4<W,R,P><<<grid,dim3(32,W)>>>(up.table, gate.table, gate.act, gate.y, gate.nb, gate.m, gate.n);
+    }};
+}
+
+// The two tables own separate allocations. The staging and output buffers
+// are reused, so keep each original IMMA result on the host before loading
+// the next matrix. Prefixes of these independent columns cover the tails.
+void pair_sweep(measurement & runner, gguf_context * meta, std::ifstream & model, int layer, bool reverse) {
+    shape up(runner, meta, model, layer, "ffn_up", reverse);
+    up.prepare<15,1,0>("up", false);
+    shape gate(runner, meta, model, layer, "ffn_gate", reverse);
+    gate.prepare<15,1,0>("gate", false);
+    check(up.m == gate.m && up.nb == gate.nb && up.m%128 == 0, "paired dimensions");
+    const int m = up.m, nb = up.nb;
+    const auto oracle = gate.expected;
+    const auto * input = static_cast<const float4 *>(runner.b);
+    for (int n : {16, 4, 7, 13, 15}) {
+        gate.n = n;
+        const size_t size = m*n*sizeof(float);
+        CUDA_SAFE(cudaMemcpy(gate.y, up.expected.data(), size, cudaMemcpyHostToDevice));
+        CUDA_SAFE(cudaMemcpy(gate.ref, oracle.data(), size, cudaMemcpyHostToDevice));
+        pair_reference<<<(m*n+255)/256,256>>>(gate.y, gate.ref, m*n);
+        gate.expected.resize(m*n);
+        gate.observed.resize(m*n);
+        CUDA_SAFE(cudaMemcpy(gate.expected.data(), gate.y, size, cudaMemcpyDeviceToHost));
+        check(std::all_of(gate.expected.begin(), gate.expected.end(), [](float x){return std::isfinite(x);}),
+              "pair reference");
+        auto pack = [&] {
+            sm72_dense_pack<32><<<dim3(nb,4),dim3(32,4)>>>(input, gate.act, nb, n);
+        };
+        auto run = [&](const std::string & label, auto launch) {
+            CUDA_SAFE(cudaMemset(gate.y, 0xff, m*16*sizeof(float)));
+            if (n == 16) {
+                runner.measure(label+gate.suffix, m, up.k, n, 2*up.work, 2.0*m*nb*136, launch);
+            } else {
+                launch();
+            }
+            gate.validate(label);
+            if (n < 16) {
+                std::vector<unsigned> padding(m*(16-n));
+                CUDA_SAFE(cudaMemcpy(padding.data(), gate.y + m*n, padding.size()*sizeof(unsigned), cudaMemcpyDeviceToHost));
+                check(std::all_of(padding.begin(), padding.end(), [](unsigned x){return x==0xffffffffu;}), "tail");
+            }
+        };
+        auto baseline = [&] {
+            pack();
+            sm72_tile_q4<4,5,15,1,1,0,-1><<<m/64,dim3(32,4)>>>(gate.w, up.table, gate.act, gate.y, nb, m, n);
+            pack();
+            sm72_tile_q4<4,5,15,1,1,0,-1><<<m/64,dim3(32,4)>>>(gate.w, gate.table, gate.act, gate.ref, nb, m, n);
+            pair_reference<<<(m*n+255)/256,256>>>(gate.y, gate.ref, m*n);
+        };
+        run("before", baseline);
+        static constexpr pair_trial trials[] = {
+            make_pair_trial<2,6,0>(), make_pair_trial<4,3,0>(), make_pair_trial<4,4,0>(),
+            make_pair_trial<4,5,0>(), make_pair_trial<8,2,0>(),
+            make_pair_trial<2,6,1>(), make_pair_trial<4,3,1>(), make_pair_trial<4,4,1>(),
+            make_pair_trial<4,5,1>(), make_pair_trial<8,2,1>(),
+            make_pair_trial<2,6,2>(), make_pair_trial<4,3,2>(), make_pair_trial<4,4,2>(),
+            make_pair_trial<4,5,2>(), make_pair_trial<8,2,2>(),
+        };
+        constexpr int count = sizeof(trials)/sizeof(*trials);
+        for (int i = 0; i < count; ++i) {
+            const auto & t = trials[reverse ? count-1-i : i];
+            const std::string label = "pair_m"+std::to_string(t.mode)+"w"+std::to_string(t.warps)+
+                                      "r"+std::to_string(t.residency);
+            run(label, [&] { pack(); t.launch(up, gate); });
+        }
+        run("after", baseline);
+    }
+    check(gate.checked == 85, "pair sweep");
+    fprintf(stderr, "confirmed %s checked=%d\n",gate.suffix.c_str(),gate.checked);
+}
 } // namespace
 
 int main(int argc,char ** argv) try {
     const bool narrow = argc == 4 && std::string(argv[3]) == "--narrow";
-    check((argc == 3 || narrow) && (std::string(argv[1]) == "time" || std::string(argv[1]) == "profile"),
-            "time|profile MODEL [--narrow]");
+    const bool pairs = argc == 4 && std::string(argv[3]) == "--pairs";
+    check((argc == 3 || narrow || pairs) && (std::string(argv[1]) == "time" || std::string(argv[1]) == "profile"),
+            "time|profile MODEL [--narrow|--pairs]");
     const bool profile=std::string(argv[1])=="profile";
     auto * meta=gguf_init_from_file(argv[2],{true,nullptr});
     std::ifstream model(argv[2],std::ios::binary);
@@ -535,6 +619,10 @@ int main(int argc,char ** argv) try {
     if (profile) CUDA_SAFE(cudaProfilerStart());
     for (int r=0;r<2;++r) {
         const int layer=r?41:8;
+        if (pairs) {
+            pair_sweep(runner, meta, model, layer, r);
+            continue;
+        }
         if (narrow) {
             shape(runner,meta,model,layer,r ? "attn_v" : "attn_k",r).narrow(r);
             continue;
