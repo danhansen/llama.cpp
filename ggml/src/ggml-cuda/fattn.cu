@@ -1266,18 +1266,25 @@ template<int MaxKV, bool StageKV = false, bool Bounded = false>
 static __global__ void __launch_bounds__(128, 2) flash_attn_ext_f16_verify(
         const float2 * __restrict__ q, const half2 * __restrict__ k, const half2 * __restrict__ v,
         const half * __restrict__ mask, float2 * __restrict__ out, float2 * __restrict__ meta, uint3 nq, int kv,
-        int sq1, int sq2, int sk1, int sk2, int sv1, int sv2, int sm1, float scale, int parts, int groups) {
+        int sq1, int sq2, int sk1, int sk2, int sv1, int sv2, int sm1, float scale, int parts, int groups, bool split_major) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 720
     const int splits = Bounded ? parts : 2;
     const int heads = Bounded ? groups*16 : 32;
     const int tiles = Bounded ? (int(nq.z) + 3)/4 : 4;
-    const int tile = int(blockIdx.x)/splits;
+    // Put neighbouring queries on the same range of keys to share K/V
+    // cache lines. The metadata slot stays tile-major in either order.
+    const bool transpose = Bounded && split_major;
+    const int width = transpose ? tiles*groups : splits;
+    const int outer = int(blockIdx.x)/width;
+    const int inner = int(blockIdx.x)%width;
+    const int tile = transpose ? inner : outer;
+    const int split = transpose ? outer : inner;
+    const int slot = transpose ? tile*splits + split : int(blockIdx.x);
     const int jt = tile % tiles;
     const int group = tile / tiles;
     const int head = 16*group;
     const int lane = threadIdx.x;
     const int warp = threadIdx.y;
-    const int split = int(blockIdx.x) % splits;
     if constexpr (Bounded) {
         // Each partial sees a local, 256-aligned view. Split at whole
         // words so the mask table never exceeds MaxKV/256 entries.
@@ -1318,12 +1325,12 @@ static __global__ void __launch_bounds__(128, 2) flash_attn_ext_f16_verify(
         flash_attn_ext_f16_process_tile<128, 128, 4, 16, 4, false, false, false, false, true, false, half2, half2, StageKV>(
             q + head*sq2, k + group*sk2, v + group*sv2, mask, nullptr, nullptr, out + head*64, meta,
             scale, 1.f, 0.f, nq, heads, 16, kv, sq1, sq2, sk1, sv1, sm1, fattn_bias_indexed{}, jt, 0,
-            start, stop, kv/64, live, nonzero);
+            start, stop, kv/64, live, nonzero, slot);
     } else {
         flash_attn_ext_f16_process_tile<128, 128, 4, 16, 4, false, false, false, false, false, true, half2, half2, StageKV>(
             q + head*sq2, k + group*sk2, v + group*sv2, mask, nullptr, nullptr, out + head*64, meta,
             scale, 1.f, 0.f, nq, heads, 16, kv, sq1, sq2, sk1, sv1, sm1, fattn_bias_indexed{}, jt, 0,
-            start, stop, kv/64, live, nonzero);
+            start, stop, kv/64, live, nonzero, slot);
     }
 #endif
 }
@@ -1342,6 +1349,7 @@ static bool sm72_fattn_partials(ggml_backend_cuda_context & ctx, ggml_tensor * d
         return false;
     }
 
+    static const bool split_major = ggml_cuda_env_flag("GGML_CUDA_SM72_SPLIT_MAJOR");
     const int rows = q->ne[1];
     const int groups = k->ne[2];
     const int kv = k->ne[1];
@@ -1372,7 +1380,7 @@ static bool sm72_fattn_partials(ggml_backend_cuda_context & ctx, ggml_tensor * d
             static_cast<const half *>(mask->data) + first*(mask->nb[1]/sizeof(half)),
             out, meta.ptr, init_fastdiv_values(count), kv,
             q->nb[1]/sizeof(float2), q->nb[2]/sizeof(float2), k->nb[1]/sizeof(half2), k->nb[2]/sizeof(half2),
-            v->nb[1]/sizeof(half2), v->nb[2]/sizeof(half2), mask->nb[1]/sizeof(half), scale, splits, groups);
+            v->nb[1]/sizeof(half2), v->nb[2]/sizeof(half2), mask->nb[1]/sizeof(half), scale, splits, groups, split_major);
         CUDA_CHECK(cudaGetLastError());
         flash_attn_stream_k_fixup_uniform<128, 4, 16><<<dim3(outputs, 4, 16), 128, 0, ctx.stream()>>>(
             reinterpret_cast<float *>(out), meta.ptr, count, 16*groups, groups, blocks, 16, splits,
@@ -1748,7 +1756,7 @@ static bool sm72_gqa128(ggml_backend_cuda_context & ctx,ggml_tensor * dst) {
             static_cast<const half2 *>(v->data), static_cast<const half *>(mask->data),
             static_cast<float2 *>(dst->data), meta.ptr, init_fastdiv_values(16), k->ne[1],
             q->nb[1]/sizeof(float2), q->nb[2]/sizeof(float2), k->nb[1]/sizeof(half2), k->nb[2]/sizeof(half2),
-            v->nb[1]/sizeof(half2), v->nb[2]/sizeof(half2), mask->nb[1]/sizeof(half), scale, 2, 2);
+            v->nb[1]/sizeof(half2), v->nb[2]/sizeof(half2), mask->nb[1]/sizeof(half), scale, 2, 2, false);
         CUDA_CHECK(cudaGetLastError());
         flash_attn_stream_k_fixup_uniform<128, 4, 16><<<dim3(8, 4, 16), 128, 0, ctx.stream()>>>(
             static_cast<float *>(dst->data), meta.ptr, 16, 32, 2, 16, 16, 2,

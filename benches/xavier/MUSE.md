@@ -736,6 +736,8 @@ Use `GGML_CUDA_SM72_VERIFY_STAGE_KV=1` for the corresponding 16-query verifier e
 
 With `GGML_CUDA_SM72_GQA=4`, try `GGML_CUDA_SM72_PARTIAL_KV=8192` to limit the number of keys in each FP16 value reduction. The limit must be a multiple of 256 from 1,024 through 16,384. It applies only when there are more keys than the limit. The output of each partition carries its own maximum and denominator into the FP32 stream-K reduction. Query tiles share a reusable workspace of at most 96 MiB. Unsupported dimensions or workspace requirements fall back to the existing dispatch. Zero leaves this experiment disabled.
 
+Add `GGML_CUDA_SM72_SPLIT_MAJOR=1` in a separate process to group neighbouring query tiles by key partition. This changes the scheduling order in the bounded path. Metadata and partial results keep the original tile and split indices, so the FP32 reduction order is unchanged. Compare complete output matrices at the same partition limit before timing the model.
+
 Run the uniform test with and without the limit. The test includes large values, signed channels and short visible windows at high capacity. A passing constant-value test does not bound the error on arbitrary attention distributions. Always compare the random, masked and end-to-end tests too.
 
 ```bash
