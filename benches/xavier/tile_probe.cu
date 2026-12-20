@@ -538,7 +538,19 @@ void pair_sweep(measurement & runner, gguf_context * meta, std::ifstream & model
     const int m = up.m, nb = up.nb;
     const auto oracle = gate.expected;
     const auto * input = static_cast<const float4 *>(runner.b);
-    for (int n : {16, 4, 7, 13, 15}) {
+    static constexpr pair_trial trials[] = {
+        make_pair_trial<2,6,0>(), make_pair_trial<2,8,0>(), make_pair_trial<2,10,0>(),
+        make_pair_trial<4,3,0>(), make_pair_trial<4,4,0>(),
+        make_pair_trial<4,5,0>(), make_pair_trial<8,2,0>(),
+        make_pair_trial<2,6,1>(), make_pair_trial<2,8,1>(), make_pair_trial<2,10,1>(),
+        make_pair_trial<4,3,1>(), make_pair_trial<4,4,1>(),
+        make_pair_trial<4,5,1>(), make_pair_trial<8,2,1>(),
+        make_pair_trial<2,6,2>(), make_pair_trial<4,3,2>(), make_pair_trial<4,4,2>(),
+        make_pair_trial<4,5,2>(), make_pair_trial<8,2,2>(),
+    };
+    constexpr int count = sizeof(trials)/sizeof(*trials);
+    constexpr int widths[] = {16, 4, 7, 13, 15};
+    for (int n : widths) {
         gate.n = n;
         const size_t size = m*n*sizeof(float);
         CUDA_SAFE(cudaMemcpy(gate.y, up.expected.data(), size, cudaMemcpyHostToDevice));
@@ -568,15 +580,6 @@ void pair_sweep(measurement & runner, gguf_context * meta, std::ifstream & model
             pair_reference<<<(m*n+255)/256,256>>>(gate.y, gate.ref, m*n);
         };
         run("before", baseline);
-        static constexpr pair_trial trials[] = {
-            make_pair_trial<2,6,0>(), make_pair_trial<4,3,0>(), make_pair_trial<4,4,0>(),
-            make_pair_trial<4,5,0>(), make_pair_trial<8,2,0>(),
-            make_pair_trial<2,6,1>(), make_pair_trial<4,3,1>(), make_pair_trial<4,4,1>(),
-            make_pair_trial<4,5,1>(), make_pair_trial<8,2,1>(),
-            make_pair_trial<2,6,2>(), make_pair_trial<4,3,2>(), make_pair_trial<4,4,2>(),
-            make_pair_trial<4,5,2>(), make_pair_trial<8,2,2>(),
-        };
-        constexpr int count = sizeof(trials)/sizeof(*trials);
         for (int i = 0; i < count; ++i) {
             const auto & t = trials[reverse ? count-1-i : i];
             const std::string label = "pair_m"+std::to_string(t.mode)+"w"+std::to_string(t.warps)+
@@ -585,7 +588,8 @@ void pair_sweep(measurement & runner, gguf_context * meta, std::ifstream & model
         }
         run("after", baseline);
     }
-    check(gate.checked == 85, "pair sweep");
+    constexpr int expected = (count + 2)*(sizeof(widths)/sizeof(*widths));
+    check(gate.checked == expected, "pair sweep");
     fprintf(stderr, "confirmed %s checked=%d\n",gate.suffix.c_str(),gate.checked);
 }
 } // namespace
