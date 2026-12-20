@@ -67,6 +67,29 @@ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl);
 //
 llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first = false);
 
+// The callback chooses one token without accepting it. Keep mismatch,
+// trailing EOG and bonus-token behavior identical for every selector.
+template<typename Select>
+inline llama_tokens common_sampler_accept_draft(
+        common_sampler * smpl, const llama_vocab * vocab, const std::vector<int> & idxs,
+        const llama_tokens & draft, Select select) {
+    GGML_ASSERT(idxs.size() == draft.size() + 1 && "idxs.size() must be draft.size() + 1");
+    llama_tokens result;
+    result.reserve(idxs.size());
+    for (size_t i = 0; i < idxs.size(); ++i) {
+        const llama_token id = select(idxs[i]);
+        common_sampler_accept(smpl, id, true);
+        result.push_back(id);
+        // On replay the last draft token may come from the target and can
+        // be EOG. Keep the bonus row in that case, as in ordinary sampling.
+        if (i == draft.size() || id != draft[i] ||
+                (i + 1 < draft.size() && llama_vocab_is_eog(vocab, id))) {
+            break;
+        }
+    }
+    return result;
+}
+
 // generalized version of common_sampler_sample
 //
 // will cross-reference the sampled tokens with a batch of draft tokens and accept those that match

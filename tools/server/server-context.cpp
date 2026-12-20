@@ -5361,6 +5361,12 @@ private:
                     accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
                 } else if (use_rejection) {
                     accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_q);
+                } else if (verifier.greedy_mode) {
+                    // A single path (including a short tail) can use the
+                    // same guarded selector as a branching verification.
+                    const auto * vocab = llama_model_get_vocab(llama_get_model(slot.ctx_tgt));
+                    accepted = common_sampler_accept_draft(slot.smpl.get(), vocab, spec_i_batch, slot.spec_draft,
+                            [&](int idx) { return verifier.select_target(slot.ctx_tgt, slot.smpl.get(), idx); });
                 } else {
                     accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
                 }

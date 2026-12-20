@@ -112,6 +112,23 @@ static void test_sampler_state() {
     const auto * empty = common_sampler_get_candidates(greedy.get(), true);
     GGML_ASSERT(empty->data == nullptr && empty->size == 0 && empty->selected == -1 && empty->sorted);
 
+    // Compare prefix acceptance, mismatch and bonus rows with a unique maximum.
+    for (const auto & draft : {llama_tokens{}, llama_tokens{4, 4}, llama_tokens{3, 4}, llama_tokens{4, 3}}) {
+        const std::vector<int> idxs(draft.size()+1, 0);
+        common_sampler_ptr fast(common_sampler_init(model.get(), p));
+        common_sampler_ptr plain(common_sampler_init(model.get(), p));
+        size_t calls = 0;
+        const auto result = common_sampler_accept_draft(fast.get(), llama_model_get_vocab(model.get()), idxs, draft,
+                [&](int idx) {
+                    ++calls;
+                    return common_sampler_try_unique_greedy(fast.get(), ctx.get(), idx);
+                });
+        const size_t expected = std::find(draft.begin(), draft.end(), 3) - draft.begin() + 1;
+        GGML_ASSERT(calls == expected && result == llama_tokens(expected, 4));
+        GGML_ASSERT(result == common_sampler_sample_and_accept_n(plain.get(), ctx.get(), idxs, draft));
+        GGML_ASSERT(common_sampler_last(fast.get()) == 4);
+    }
+
     logits[8] = logits[4];
     GGML_ASSERT(common_sampler_try_unique_greedy(greedy.get(), ctx.get(), 0) == LLAMA_TOKEN_NULL);
     GGML_ASSERT(common_sampler_last(greedy.get()) == chosen);

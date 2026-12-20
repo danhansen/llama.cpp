@@ -183,6 +183,29 @@ struct server_dflash_tree {
         plan = {};
     }
 
+    llama_token select_target(llama_context * target, common_sampler * sampler, int idx) {
+        llama_token id = LLAMA_TOKEN_NULL;
+        if (greedy_mode) {
+            llama_synchronize(target);
+            const auto then = ggml_time_us();
+            id = common_sampler_try_unique_greedy(sampler, target, idx);
+            greedy_us += ggml_time_us() - then;
+            if (id == LLAMA_TOKEN_NULL) {
+                ++greedy_misses;
+            } else {
+                ++greedy_hits;
+            }
+        }
+        if (id == LLAMA_TOKEN_NULL || greedy_mode == 2) {
+            const auto reference = common_sampler_sample(sampler, target, idx);
+            if (id != LLAMA_TOKEN_NULL && id != reference) {
+                throw std::runtime_error("DFlash2 greedy choice differs from sampler");
+            }
+            id = reference;
+        }
+        return id;
+    }
+
     llama_tokens accept(llama_context * target, llama_context * draft, common_sampler * sampler,
                         std::vector<int> & indices) {
         const auto * dict = llama_model_get_vocab(llama_get_model(target));
@@ -193,25 +216,7 @@ struct server_dflash_tree {
             if (plan.rows[row].rank > 0) ++alternates;
             path.push_back(row);
             const int idx = indices.at(row);
-            llama_token id = LLAMA_TOKEN_NULL;
-            if (greedy_mode) {
-                llama_synchronize(target);
-                const auto then = ggml_time_us();
-                id = common_sampler_try_unique_greedy(sampler, target, idx);
-                greedy_us += ggml_time_us() - then;
-                if (id == LLAMA_TOKEN_NULL) {
-                    ++greedy_misses;
-                } else {
-                    ++greedy_hits;
-                }
-            }
-            if (id == LLAMA_TOKEN_NULL || greedy_mode == 2) {
-                const auto reference = common_sampler_sample(sampler, target, idx);
-                if (id != LLAMA_TOKEN_NULL && id != reference) {
-                    throw std::runtime_error("DFlash2 greedy choice differs from sampler");
-                }
-                id = reference;
-            }
+            const llama_token id = select_target(target, sampler, idx);
             common_sampler_accept(sampler, id, true);
             result.push_back(id);
             if (llama_vocab_is_eog(dict, id)) break;
