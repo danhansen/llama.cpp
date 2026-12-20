@@ -2480,16 +2480,13 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
 static bool llama_queue_greedy_path(llama_greedy_path & path, ggml_backend_t backend,
         const ggml_tensor * scores, const llama_ubatch & ubatch, ggml_tensor * features,
         int64_t n_vocab, void * host_pairs) {
-    if (path.rows < 1 || path.rows > path.limit || path.rows != int(ubatch.n_tokens) ||
-            !ubatch.data || ubatch.data->batch_idxs.size() != ubatch.n_tokens ||
+    if (ubatch.is_mixed() || ubatch.embd || ubatch.embd_row || ubatch.embd_state ||
+            !ubatch.data || !ubatch.data->embd_state_row.empty() ||
+            ubatch.data->batch_idxs.size() != ubatch.n_tokens ||
             scores->ne[0] != n_vocab || n_vocab < 2 || scores->ne[1] != path.rows ||
-            (path.gather && !features)) {
+            (path.gather && !features) ||
+            !path.matches(ubatch.n_tokens, ubatch.token, ubatch.data->batch_idxs.data())) {
         return false;
-    }
-    for (int i = 0; i < path.rows; ++i) {
-        if (ubatch.data->batch_idxs[i] != i) {
-            return false;
-        }
     }
     auto dev = ggml_backend_get_device(backend);
     auto reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;

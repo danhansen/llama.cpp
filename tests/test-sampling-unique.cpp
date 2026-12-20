@@ -218,6 +218,24 @@ static void test_path() {
     path.token[1] = 3;
     path.token[2] = 4;
     path.token[3] = 5;
+    const llama_token input[] = { 33, 3, 4, 5 };
+    const int32_t ordered[] = { 0, 1, 2, 3 };
+    const int32_t reordered[] = { 0, 2, 1, 3 };
+    GGML_ASSERT(path.matches(4, input, ordered));
+    GGML_ASSERT(!path.matches(3, input, ordered));
+    GGML_ASSERT(!path.matches(4, input, reordered));
+    GGML_ASSERT(!path.matches(4, nullptr, ordered));
+    path.token[2] = 7;
+    GGML_ASSERT(!path.matches(4, input, ordered));
+    path.parent[2] = -1;
+    GGML_ASSERT(path.matches(4, input, ordered));
+    path.token[2] = 4;
+    for (int p : { -2, 2, 3 }) {
+        path.parent[2] = p;
+        GGML_ASSERT(!path.matches(4, input, ordered));
+    }
+    path.parent[2] = 0;
+    path.check = true;
     for (auto & step : path.accepted) {
         step = { -1, -1 };
     }
@@ -228,6 +246,13 @@ static void test_path() {
     path.accepted[2] = { 3, 63 };
     GGML_ASSERT(path.valid(64));
     GGML_ASSERT(!path.valid(63));
+    path.token[1] = 4;
+    GGML_ASSERT(!path.valid(64)); // skipped the first matching child
+    path.token[1] = 3;
+    auto truncated = path;
+    truncated.count = 2;
+    truncated.accepted[2] = { -1, -1 };
+    GGML_ASSERT(!truncated.valid(64));
     path.parent[3] = -1;
     GGML_ASSERT(!path.valid(64));
     path.count = 2;

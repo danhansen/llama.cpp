@@ -24,12 +24,28 @@ struct llama_greedy_path {
     int32_t count = 0;
     step accepted[limit] = {};
 
+    // A plan is valid for one ordered batch only. Disabled edges can
+    // carry sentinel IDs, but every enabled child must be its input token.
+    bool matches(uint32_t n, const llama_token * input, const int32_t * indices) const {
+        if (rows < 1 || rows > limit || uint32_t(rows) != n || !input || !indices) {
+            return false;
+        }
+        for (int i = 0; i < rows; ++i) {
+            if (indices[i] != i || parent[i] < -1 || parent[i] >= i ||
+                    (parent[i] >= 0 && token[i] != input[i])) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     // Check structural integrity at the transfer boundary. A disabled edge
     // terminates before the matching token can become the next input row.
     bool valid(int32_t vocab) const {
         if (rows <= 0 || rows > limit || count < 0 || count > rows) {
             return false;
         }
+        int expected = 0;
         for (int i = 0; i < rows; ++i) {
             const auto & current = accepted[i];
             if (i >= count) {
@@ -45,9 +61,21 @@ struct llama_greedy_path {
                         token[current.row] != accepted[i-1].id) {
                     return false;
                 }
+                if (check) {
+                    // Only comparison mode walks the tree on the host.
+                    // Require the first matching child and a complete path.
+                    if (current.row != expected) {
+                        return false;
+                    }
+                    for (++expected; expected < rows; ++expected) {
+                        if (parent[expected] == current.row && token[expected] == current.id) {
+                            break;
+                        }
+                    }
+                }
             }
         }
-        return true;
+        return !check || count == 0 || expected == rows;
     }
 };
 
