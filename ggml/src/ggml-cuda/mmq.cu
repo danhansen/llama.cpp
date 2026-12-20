@@ -1,5 +1,6 @@
 #include "common-arch.cuh"
 #include "common-context.cuh"
+#include "common-env.cuh"
 #include "mmq-config.cuh"
 #include "quantize.cuh"
 #include "mmid.cuh"
@@ -548,12 +549,12 @@ bool sm72_try_routed_chain(ggml_backend_cuda_context &ctx, const ggml_tensor *up
     const bool offset_down=d->type==GGML_TYPE_Q5_K || d->type==GGML_TYPE_Q4_K;
     if ((!affine && w->type!=GGML_TYPE_Q6_K) || (!offset_down && d->type!=GGML_TYPE_Q6_K) ||
             gate->src[0]->type!=w->type) return false;
-    static const int mask=std::getenv("GGML_CUDA_SM72_MMA")?std::atoi(std::getenv("GGML_CUDA_SM72_MMA")):0;
-    static const int im=std::getenv("GGML_CUDA_SM72_INT8")?std::atoi(std::getenv("GGML_CUDA_SM72_INT8")):7;
-    static const int width=std::getenv("GGML_CUDA_SM72_WIDTH")?std::atoi(std::getenv("GGML_CUDA_SM72_WIDTH")):0;
+    static const int mask = ggml_cuda_env_int("GGML_CUDA_SM72_MMA", 0);
+    static const int im = ggml_cuda_env_int("GGML_CUDA_SM72_INT8", 7);
+    static const int width = ggml_cuda_env_int("GGML_CUDA_SM72_WIDTH", 0);
     const int want=4|(affine?1:2);
     const int J=width?width:n>256?32:16;
-    static const bool chain=!std::getenv("GGML_CUDA_SM72_CHAIN") || std::atoi(std::getenv("GGML_CUDA_SM72_CHAIN"))!=0;
+    static const bool chain = ggml_cuda_env_int("GGML_CUDA_SM72_CHAIN", 1) != 0;
     if (!chain || (mask&im&want)!=want || (J!=16 && J!=32) || n<32 || n>2048 ||
             (uintptr_t(x->data)&15u) ||
             ((uintptr_t(w->data)|uintptr_t(d->data)|uintptr_t(gate->src[0]->data))&15u)) return false;
@@ -845,9 +846,9 @@ void ggml_cuda_mul_mat_q(
     const bool expert_72 = cc == 720 && ne12 >= 32 && ne12 <= 2048 &&
         (!fusion || (gate && ne11 == 1 && fusion->glu_op == GGML_GLU_OP_SWIGLU)) &&
         sm72_moe_shape::matches(src0,src1,ids,dst) && (uintptr_t(src1->data) & 15U) == 0;
-    static const int mma72 = std::getenv("GGML_CUDA_SM72_MMA") ? std::atoi(std::getenv("GGML_CUDA_SM72_MMA")) : 0;
-    static const int width72 = std::getenv("GGML_CUDA_SM72_WIDTH") ? std::atoi(std::getenv("GGML_CUDA_SM72_WIDTH")) : 0;
-    static const int masks = std::getenv("GGML_CUDA_SM72_INT8") ? std::atoi(std::getenv("GGML_CUDA_SM72_INT8")) : 7;
+    static const int mma72 = ggml_cuda_env_int("GGML_CUDA_SM72_MMA", 0);
+    static const int width72 = ggml_cuda_env_int("GGML_CUDA_SM72_WIDTH", 0);
+    static const int masks = ggml_cuda_env_int("GGML_CUDA_SM72_INT8", 7);
     const int bit=ne11!=1 ? 4 : src0->type==GGML_TYPE_Q6_K ? 2 : 1;
     const int J = width72 ? width72 : ne12 > 256 ? 32 : 16;
     const bool int8_path=J>=16 && !(uintptr_t(src0_d)&15u) && (!gate || !(uintptr_t(gate->data)&15u)) && (masks&bit);

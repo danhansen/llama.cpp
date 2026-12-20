@@ -1,5 +1,6 @@
 #include "common-arch.cuh"
 #include "common-context.cuh"
+#include "common-env.cuh"
 #include "common-launch.cuh"
 #include "common-reduce.cuh"
 #include "common-fastdiv.cuh"
@@ -1536,7 +1537,7 @@ static void launch(args a,int batch,cudaStream_t stream){
 
 static bool sm72_mha96(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 #if defined(__CUDA_ARCH_LIST__)
-    static const int width = std::getenv("GGML_CUDA_SM72_MHA96") ? std::atoi(std::getenv("GGML_CUDA_SM72_MHA96")) : 0;
+    static const int width = ggml_cuda_env_int("GGML_CUDA_SM72_MHA96", 0);
     if ((width != 32 && width != 64) || ggml_cuda_info().devices[ctx.device].cc != 720 ||
             ggml_cuda_highest_compiled_arch(720) != 720) return false;
     const auto * q = dst->src[0], * k = dst->src[1], * v = dst->src[2], * mask = dst->src[3];
@@ -1552,7 +1553,7 @@ static bool sm72_mha96(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         for (int i = 1; i < 4; ++i) if (t->nb[i]%16) return false;
     }
 #if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-    static const int use_fp32 = std::getenv("GGML_CUDA_SM72_MHA96_ACC") ? std::atoi(std::getenv("GGML_CUDA_SM72_MHA96_ACC")) : 0;
+    static const int use_fp32 = ggml_cuda_env_int("GGML_CUDA_SM72_MHA96_ACC", 0);
     const bool edge = mask || q->ne[1] % 64 != 0;
     const bool mask_ok = !mask || (mask->nb[0] == sizeof(half) && mask->nb[1] >= sizeof(half)*size_t(mask->ne[0]) &&
                           !((uintptr_t(mask->data) | mask->nb[1]) & 1));
@@ -1617,8 +1618,8 @@ static void sm72_gqa_launch(ggml_backend_cuda_context & ctx,ggml_tensor * dst) {
 
 static bool sm72_gqa128(ggml_backend_cuda_context & ctx,ggml_tensor * dst) {
 #if defined(__CUDA_ARCH_LIST__)
-    static const int tile=std::getenv("GGML_CUDA_SM72_GQA") ? std::atoi(std::getenv("GGML_CUDA_SM72_GQA")) : 0;
-    static const int limit=std::getenv("GGML_CUDA_SM72_GQA_MIN") ? std::atoi(std::getenv("GGML_CUDA_SM72_GQA_MIN")) : 4;
+    static const int tile = ggml_cuda_env_int("GGML_CUDA_SM72_GQA", 0);
+    static const int limit = ggml_cuda_env_int("GGML_CUDA_SM72_GQA_MIN", 4);
     const ggml_tensor * q=dst->src[0], * k=dst->src[1], * v=dst->src[2], * mask=dst->src[3];
     if (!tile || ggml_cuda_info().devices[ctx.device].cc!=720 || ggml_cuda_highest_compiled_arch(720)!=720 ||
         q->ne[1]<limit || q->ne[0]!=128 || k->ne[0]!=128 || v->ne[0]!=128 ||
@@ -1632,9 +1633,8 @@ static bool sm72_gqa128(ggml_backend_cuda_context & ctx,ggml_tensor * dst) {
     for (const auto * t : {q,k,v,mask}) {
         if (t->nb[0]!=ggml_type_size(t->type) || ((uintptr_t(t->data)|t->nb[1]|t->nb[2]|t->nb[3])&15)) return false;
     }
-    static const bool window = std::getenv("GGML_CUDA_SM72_WINDOW") && std::atoi(std::getenv("GGML_CUDA_SM72_WINDOW")) != 0;
-    static const bool verify_window = std::getenv("GGML_CUDA_SM72_VERIFY_WINDOW") &&
-            std::atoi(std::getenv("GGML_CUDA_SM72_VERIFY_WINDOW")) != 0;
+    static const bool window = ggml_cuda_env_flag("GGML_CUDA_SM72_WINDOW");
+    static const bool verify_window = ggml_cuda_env_flag("GGML_CUDA_SM72_VERIFY_WINDOW");
     if (tile == 4 && verify_window && q->ne[1] == 16 && k->ne[2] == 2 &&
         ggml_cuda_info().devices[ctx.device].nsm == 8 &&
         k->ne[1] > 0 && k->ne[1] <= 65536 && k->ne[1] % 256 == 0 &&
@@ -1697,7 +1697,7 @@ static bool sm72_gqa128(ggml_backend_cuda_context & ctx,ggml_tensor * dst) {
 static bool sm72_attention_mma(ggml_backend_cuda_context &ctx, ggml_tensor *dst) {
 #if defined(__CUDACC__) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HIP)
     const ggml_tensor *q=dst->src[0], *k=dst->src[1], *v=dst->src[2], *mask=dst->src[3], *rows=dst->src[5];
-    static const int bits=std::getenv("GGML_CUDA_SM72_FLASH") ? std::atoi(std::getenv("GGML_CUDA_SM72_FLASH")) : 3;
+    static const int bits = ggml_cuda_env_int("GGML_CUDA_SM72_FLASH", 3);
     if (!(bits & (rows?2:1)) || ggml_cuda_info().devices[ctx.device].cc!=720 ||
             q->ne[1]<4 || q->ne[0]!=256 || q->ne[2]!=16 || k->ne[0]!=256 || v->ne[0]!=256 ||
             k->ne[2]!=2 || v->ne[2]!=2 || k->ne[3]!=1 || v->ne[3]!=1 || q->type!=GGML_TYPE_F32 ||

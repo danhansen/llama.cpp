@@ -1,5 +1,6 @@
 #include "common-arch.cuh"
 #include "common-context.cuh"
+#include "common-env.cuh"
 #include "common-reduce.cuh"
 #include "mm.cuh"
 #include "sm72-dense.cuh"
@@ -108,7 +109,7 @@ static bool sm72_dense32(const ggml_tensor *w,const ggml_tensor *x,const ggml_te
         ggml_is_contiguous(w) && ggml_is_contiguous(x) && ggml_is_contiguous(y) &&
         x->ne[1] >= 32 && x->ne[1] <= 2048 && w->ne[0] % 256 == 0 && w->ne[1] % 64 == 0 &&
         !ggml_get_src_scale(y,0) && !ggml_get_src_scale(y,1)) {
-        static const int policy = getenv("GGML_CUDA_SM72_Q4_ACC") ? atoi(getenv("GGML_CUDA_SM72_Q4_ACC")) : 0;
+        static const int policy = ggml_cuda_env_int("GGML_CUDA_SM72_Q4_ACC", 0);
         return (policy & (w->ne[1] >= w->ne[0] ? 1 : 2)) != 0;
     }
     if (cc!=720 || w->type!=GGML_TYPE_Q8_0 || x->type!=GGML_TYPE_F32 || y->type!=GGML_TYPE_F32 ||
@@ -116,7 +117,7 @@ static bool sm72_dense32(const ggml_tensor *w,const ggml_tensor *x,const ggml_te
             !ggml_is_matrix(y) || w->ne[0]!=x->ne[0] || w->ne[1]!=y->ne[0] || y->ne[1]!=x->ne[1] ||
             w->ne[0]%128 || w->ne[1]%128 || w->ne[1]>12288 || w->ne[0]>8192 ||
             ggml_get_src_scale(y,0) || !ggml_is_contiguous(w)) return false;
-    static const int mode=getenv("GGML_CUDA_SM72_DENSE")?atoi(getenv("GGML_CUDA_SM72_DENSE")):7;
+    static const int mode = ggml_cuda_env_int("GGML_CUDA_SM72_DENSE", 7);
     const int bit=w->ne[0]==2048 && w->ne[1]==12288 ? 1 : w->ne[0]>=2048 && w->ne[1]>=2048 ? 2 : 4;
     return (mode&bit)!=0;
 #else
@@ -445,8 +446,7 @@ bool sm72_vision_split(ggml_backend_cuda_context & ctx, ggml_tensor * up, ggml_t
     auto wout = *d;
     wout.ne[0] = keep;
     ggml_cuda_pool_alloc<char> scratch(ctx.pool());
-    const char * direct = std::getenv("GGML_CUDA_SM72_VISION_STRIDE");
-    if (!direct || std::atoi(direct) != 1) {
+    if (ggml_cuda_env_int("GGML_CUDA_SM72_VISION_STRIDE", 0) != 1) {
         const size_t stride = ggml_row_size(d->type,keep);
         scratch.alloc(stride*width);
         CUDA_CHECK(cudaMemcpy2DAsync(scratch.get(), stride, d->data, d->nb[1], stride, width, cudaMemcpyDeviceToDevice, ctx.stream()));
@@ -460,7 +460,7 @@ bool sm72_vision_split(ggml_backend_cuda_context & ctx, ggml_tensor * up, ggml_t
 }
 
 bool sm72_vision_ffn(ggml_backend_cuda_context & ctx, ggml_tensor * add, ggml_tensor * act, ggml_tensor * dst) {
-    static const int mode=getenv("GGML_CUDA_SM72_VISION_HALF") ? atoi(getenv("GGML_CUDA_SM72_VISION_HALF")) : 0;
+    static const int mode = ggml_cuda_env_int("GGML_CUDA_SM72_VISION_HALF", 0);
     if ((mode!=1 && mode!=2) || ggml_cuda_info().devices[ctx.device].cc!=720 ||
         getenv("GGML_CUDA_CUBLAS_COMPUTE_TYPE") || ggml_prec_get_acc(dst)!=GGML_PREC_BF16 ||
         act->src[0]!=add || dst->src[1]!=act || ggml_get_unary_op(act)!=GGML_UNARY_OP_GELU_ERF ||
@@ -517,7 +517,7 @@ static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
     // On SM72 cuBLAS would expand both operands to FP32. For models known
     // to have half-representable operands, allow a tensor-core multiply
     // with full FP32 accumulation and a direct FP32 destination instead.
-    static const int vision_half = getenv("GGML_CUDA_SM72_VISION_HALF") ? atoi(getenv("GGML_CUDA_SM72_VISION_HALF")) : 0;
+    static const int vision_half = ggml_cuda_env_int("GGML_CUDA_SM72_VISION_HALF", 0);
     if ((vision_half == 1 || vision_half == 2) && cc == 720 && prec == GGML_PREC_BF16 && !getenv("GGML_CUDA_CUBLAS_COMPUTE_TYPE") &&
             (src0->type == GGML_TYPE_Q4_1 || src0->type == GGML_TYPE_Q8_0 ||
              (src0->type == GGML_TYPE_BF16 && vision_half == 1)) &&
@@ -931,7 +931,7 @@ static __global__ void sm72_bf_split(const float2 * src, half2 * half_in, int pa
 
 static bool sm72_try_bf(ggml_backend_cuda_context & ctx, const ggml_tensor * w,
                          const ggml_tensor * x, ggml_tensor * y, int cc) {
-    static const int mode = getenv("GGML_CUDA_SM72_BF") ? atoi(getenv("GGML_CUDA_SM72_BF")) : 0;
+    static const int mode = ggml_cuda_env_int("GGML_CUDA_SM72_BF", 0);
     if (mode < 1 || mode > 3 || !sm72_imma_compiled(cc) || w->type!=GGML_TYPE_BF16 ||
             x->type!=GGML_TYPE_F32 || y->type!=GGML_TYPE_F32 ||
             ggml_prec_get_acc(y)!=GGML_PREC_UNDEFINED ||
@@ -1180,14 +1180,14 @@ static bool sm72_verify_mat(const ggml_tensor * w, const sm72_dense_inputs * x, 
 #endif
 
 static int sm72_dense_group() {
-    static const int group = getenv("GGML_CUDA_SM72_DA8") ? atoi(getenv("GGML_CUDA_SM72_DA8")) : 0;
+    static const int group = ggml_cuda_env_int("GGML_CUDA_SM72_DA8", 0);
     return group;
 }
 
 static bool sm72_dense_supported(const ggml_tensor * w, const ggml_tensor * x, const ggml_tensor * y, int cc) {
     const int group = sm72_dense_group();
-    static const int lo = getenv("GGML_CUDA_SM72_DA8_MIN") ? atoi(getenv("GGML_CUDA_SM72_DA8_MIN")) : 4;
-    static const int hi = getenv("GGML_CUDA_SM72_DA8_MAX") ? atoi(getenv("GGML_CUDA_SM72_DA8_MAX")) : 16;
+    static const int lo = ggml_cuda_env_int("GGML_CUDA_SM72_DA8_MIN", 4);
+    static const int hi = ggml_cuda_env_int("GGML_CUDA_SM72_DA8_MAX", 16);
     if ((group!=32 && group!=256) || !sm72_imma_compiled(cc) || w->type!=GGML_TYPE_Q4_K ||
         x->type!=GGML_TYPE_F32 || y->type!=GGML_TYPE_F32 ||
         !ggml_is_matrix(w) || !ggml_is_matrix(x) || !ggml_is_matrix(y) ||
@@ -1202,13 +1202,12 @@ static bool sm72_dense_supported(const ggml_tensor * w, const ggml_tensor * x, c
 static bool sm72_lt_supports(const ggml_tensor * w, const ggml_tensor * x, const ggml_tensor * y, int cc, int policy);
 
 bool sm72_resident_supported(const ggml_tensor * y, int cc) {
-    static const int cut = getenv("GGML_CUDA_SM72_LT8_MIN") ? atoi(getenv("GGML_CUDA_SM72_LT8_MIN")) : 128;
-    static const int policy = getenv("GGML_CUDA_SM72_LT8") ? atoi(getenv("GGML_CUDA_SM72_LT8")) : 0;
+    static const int cut = ggml_cuda_env_int("GGML_CUDA_SM72_LT8_MIN", 128);
+    static const int policy = ggml_cuda_env_int("GGML_CUDA_SM72_LT8", 0);
     const auto * w = y->src[0], * x = y->src[1];
     if (sm72_dense_group()!=32 || !x || w->ne[1]%64 || y->ne[1]!=x->ne[1] ||
         ggml_cuda_op_mul_mat_use_fwht(y)) return false;
-    static const int vector = getenv("GGML_CUDA_SM72_RESIDENT_VECTOR") ?
-            atoi(getenv("GGML_CUDA_SM72_RESIDENT_VECTOR")) : 0;
+    static const int vector = ggml_cuda_env_int("GGML_CUDA_SM72_RESIDENT_VECTOR", 0);
     if (vector && x->ne[1]>=1 && x->ne[1]<=3 && !sm72_dense_supported(w,x,y,cc)) {
         return w->type==GGML_TYPE_Q4_K && x->type==GGML_TYPE_F32 && y->type==GGML_TYPE_F32 &&
                ggml_is_matrix(w) && ggml_is_matrix(x) && ggml_is_matrix(y) &&
@@ -1219,7 +1218,7 @@ bool sm72_resident_supported(const ggml_tensor * y, int cc) {
                !ggml_cuda_should_use_mmq_few(w,x,nullptr,y,cc) && ggml_cuda_should_use_mmvq(w->type,cc,x->ne[1]);
     }
     if (sm72_dense_supported(w, x, y, cc)) {
-        static const int wide = getenv("GGML_CUDA_SM72_DA8_WIDE") ? atoi(getenv("GGML_CUDA_SM72_DA8_WIDE")) : 0;
+        static const int wide = ggml_cuda_env_int("GGML_CUDA_SM72_DA8_WIDE", 0);
         return x->ne[1] >= 4 && x->ne[1] < cut && (x->ne[1] <= 16 || (wide==256 && x->ne[1] <= 128));
     }
     // Only the two-word COL32 path consumes the reversible layout directly.
@@ -1236,7 +1235,7 @@ static bool sm72_try_dense_imma(ggml_backend_cuda_context & ctx, const ggml_tens
     auto stream = ctx.stream();
     // Allow prefill to use a coarser activation scale independently of
     // the 1-16 row path used for decode and speculative verification.
-    static const int wide = getenv("GGML_CUDA_SM72_DA8_WIDE") ? atoi(getenv("GGML_CUDA_SM72_DA8_WIDE")) : 0;
+    static const int wide = ggml_cuda_env_int("GGML_CUDA_SM72_DA8_WIDE", 0);
     auto run = [&](auto mode) {
         constexpr int G = decltype(mode)::value;
         auto launch = [&](auto count, auto occupancy) {
@@ -1792,9 +1791,9 @@ static __global__ void __launch_bounds__(1024) sm72_rms_pack(
 
 static bool sm72_rms_valid(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_tensor * mul,
                            const ggml_tensor * dst, const ggml_tensor * scratch) {
-    static const bool enabled = getenv("GGML_CUDA_SM72_RMS") && atoi(getenv("GGML_CUDA_SM72_RMS"));
-    static const int policy = getenv("GGML_CUDA_SM72_LT8") ? atoi(getenv("GGML_CUDA_SM72_LT8")) : 0;
-    static const int cut = getenv("GGML_CUDA_SM72_LT8_MIN") ? atoi(getenv("GGML_CUDA_SM72_LT8_MIN")) : 128;
+    static const bool enabled = ggml_cuda_env_flag("GGML_CUDA_SM72_RMS");
+    static const int policy = ggml_cuda_env_int("GGML_CUDA_SM72_LT8", 0);
+    static const int cut = ggml_cuda_env_int("GGML_CUDA_SM72_LT8_MIN", 128);
     if (!enabled || (policy != 1 && policy != 2) || !sm72_imma_compiled(ggml_cuda_info().devices[ctx.device].cc) ||
         x->ne[1] < 17 || x->ne[1] < cut || x->ne[1] > 2048 || x->ne[0] <= 4096 || x->ne[0] > 8192 || x->ne[0]%256 ||
         x->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
@@ -1812,7 +1811,7 @@ static bool sm72_rms_valid(ggml_backend_cuda_context & ctx, const ggml_tensor * 
 
 bool sm72_rms_sequence(ggml_backend_cuda_context & ctx, ggml_tensor * post, ggml_tensor * weighted,
                        ggml_tensor * sum, ggml_tensor * pre, ggml_tensor * dst) {
-    static const int rms = getenv("GGML_CUDA_SM72_RMS") ? atoi(getenv("GGML_CUDA_SM72_RMS")) : 0;
+    static const int rms = ggml_cuda_env_int("GGML_CUDA_SM72_RMS", 0);
     if (rms != 2 || ctx.curr_stream_no != 0 || pre->src[0] != sum || weighted->src[0] != post ||
         sum->src[0] != weighted || dst->src[0] != pre || sum->ne[1] < 17) {
         return false;
@@ -1935,8 +1934,8 @@ extern "C" void sm72_projection_register(sm72_split_cb cb) {
 template<bool Alternate,int Words>
 static bool sm72_lt_run(ggml_backend_cuda_context & ctx,const ggml_tensor * w,const ggml_tensor * x,ggml_tensor * y, const ggml_tensor * gate=nullptr) {
     const int k=w->ne[0],stride=w->ne[1],valid=x->ne[1],n=((valid+31)/32)*32;
-    static const int mask = getenv("GGML_CUDA_SM72_LT8_OUTLIERS") ? atoi(getenv("GGML_CUDA_SM72_LT8_OUTLIERS")) : 0;
-    static const int sigma = getenv("GGML_CUDA_SM72_LT8_SIGMA") ? atoi(getenv("GGML_CUDA_SM72_LT8_SIGMA")) : 0;
+    static const int mask = ggml_cuda_env_int("GGML_CUDA_SM72_LT8_OUTLIERS", 0);
+    static const int sigma = ggml_cuda_env_int("GGML_CUDA_SM72_LT8_SIGMA", 0);
     const int bucket = k > 8192 ? 1 : k <= 4096 ? 2 : 4;
     const bool carry = (mask & bucket) && !Alternate && !gate && !(uintptr_t(y->data) & 15) &&
                        k >= 2048 && k <= 20480;
@@ -1988,7 +1987,7 @@ static bool sm72_lt_run(ggml_backend_cuda_context & ctx,const ggml_tensor * w,co
         // On long rectangular projections, changing CTA order can reuse
         // more of the weight panel while it is still in cache. Keep the
         // selected algorithm unless the alternate order is supported.
-        static const bool reorder = getenv("GGML_CUDA_SM72_SWIZZLE") && atoi(getenv("GGML_CUDA_SM72_SWIZZLE"));
+        static const bool reorder = ggml_cuda_env_flag("GGML_CUDA_SM72_SWIZZLE");
         if (!Alternate && reorder && n >= 768 && m >= 4096 && k >= 4096 && (m >= 2*k || k >= 2*m)) {
             auto test = choice.algo;
             const uint32_t swizzle = 1;
@@ -2095,8 +2094,8 @@ static bool sm72_lt_run(ggml_backend_cuda_context & ctx,const ggml_tensor * w,co
 }
 
 static bool sm72_lt_supports(const ggml_tensor * w, const ggml_tensor * x, const ggml_tensor * y, int cc, int policy) {
-    static const int mask=getenv("GGML_CUDA_SM72_LT8_USE") ? atoi(getenv("GGML_CUDA_SM72_LT8_USE")) : 7;
-    static const int cut=getenv("GGML_CUDA_SM72_LT8_MIN") ? atoi(getenv("GGML_CUDA_SM72_LT8_MIN")) : 128;
+    static const int mask = ggml_cuda_env_int("GGML_CUDA_SM72_LT8_USE", 7);
+    static const int cut = ggml_cuda_env_int("GGML_CUDA_SM72_LT8_MIN", 128);
     if (!policy || !sm72_imma_compiled(cc) || w->type!=GGML_TYPE_Q4_K || x->type!=GGML_TYPE_F32 || y->type!=GGML_TYPE_F32 ||
         !ggml_is_matrix(w) || !ggml_is_matrix(x) || !ggml_is_matrix(y) ||
         !ggml_is_contiguous(w) || !ggml_is_contiguous(x) || !ggml_is_contiguous(y) ||
@@ -2110,7 +2109,7 @@ static bool sm72_lt_supports(const ggml_tensor * w, const ggml_tensor * x, const
 
 static bool sm72_try_lt(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * x,
                          ggml_tensor * y,int cc, const ggml_tensor * gate=nullptr, ggml_tensor * glu=nullptr) {
-    static const int policy=getenv("GGML_CUDA_SM72_LT8") ? atoi(getenv("GGML_CUDA_SM72_LT8")) : 0;
+    static const int policy = ggml_cuda_env_int("GGML_CUDA_SM72_LT8", 0);
     if (!sm72_lt_supports(w, x, y, cc, policy)) return false;
     if (gate && policy!=1 && policy!=2) return false;
     auto * dst=glu ? glu : y;
@@ -2124,7 +2123,7 @@ static bool sm72_try_lt(ggml_backend_cuda_context & ctx, const ggml_tensor * w, 
 }
 
 bool sm72_lt_pair(ggml_backend_cuda_context & ctx,ggml_tensor * up,const ggml_tensor * gate,ggml_tensor * glu) {
-    static const bool use=getenv("GGML_CUDA_SM72_LT8_GLU") && atoi(getenv("GGML_CUDA_SM72_LT8_GLU"))!=0;
+    static const bool use = ggml_cuda_env_flag("GGML_CUDA_SM72_LT8_GLU");
     if (!use || up->op!=GGML_OP_MUL_MAT || gate->op!=GGML_OP_MUL_MAT ||
         glu->type!=GGML_TYPE_F32 || gate->type!=GGML_TYPE_F32 || !ggml_is_contiguous(glu) ||
         ggml_get_glu_op(glu)!=GGML_GLU_OP_SWIGLU || ggml_get_op_params_i32(glu,1) ||

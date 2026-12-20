@@ -5,6 +5,7 @@
 #include "ggml-cuda/allreduce.cuh"
 #include "ggml-cuda/common-arch.cuh"
 #include "ggml-cuda/common-context.cuh"
+#include "common-env.cuh"
 #include "sm72-dense.cuh"
 #include "ggml-cuda/common-launch.cuh"
 #include "ggml-cuda/graph.cuh"
@@ -146,20 +147,6 @@ int ggml_cuda_get_device() {
     int id;
     CUDA_CHECK(cudaGetDevice(&id));
     return id;
-}
-
-static bool ggml_cuda_env_flag(const char * name) {
-    const char * env = getenv(name);
-    return env != nullptr && std::atoi(env) != 0;
-}
-
-static int ggml_cuda_env_int(const char * name, int default_value) {
-    const char * env = getenv(name);
-    return env != nullptr ? std::atoi(env) : default_value;
-}
-
-static bool ggml_cuda_env_set(const char * name) {
-    return getenv(name) != nullptr;
 }
 
 static bool ggml_cuda_unified_memory_enabled() {
@@ -1062,8 +1049,7 @@ static std::atomic<uint64_t> sm72_weight_generation{0};
 static std::recursive_mutex sm72_resident_lock;
 
 static size_t sm72_resident_bytes() {
-    static const int mib = std::getenv("GGML_CUDA_SM72_RESIDENT_MIB") ?
-            std::atoi(std::getenv("GGML_CUDA_SM72_RESIDENT_MIB")) : 0;
+    static const int mib = ggml_cuda_env_int("GGML_CUDA_SM72_RESIDENT_MIB", 0);
     return mib >= 1 && mib <= 512 ? size_t(mib) << 20 : 0;
 }
 
@@ -1313,8 +1299,7 @@ static __global__ void sm72_restore_blocks(const uint4 * __restrict__ table,
 // all original headers and at least one 64-row tile. A restore needs
 // 144 bytes of workspace per block, more than the forward transform.
 static int sm72_chunk_rows(size_t cap, int blocks, int rows) {
-    static const bool enabled = std::getenv("GGML_CUDA_SM72_RESIDENT_CHUNKS") &&
-                              std::atoi(std::getenv("GGML_CUDA_SM72_RESIDENT_CHUNKS")) == 1;
+    static const bool enabled = ggml_cuda_env_int("GGML_CUDA_SM72_RESIDENT_CHUNKS", 0) == 1;
     static_assert(sizeof(block_q4_K) == 144 && sizeof(uint2) == 8, "Q4_K layout");
     if (!enabled || blocks < 1 || blocks > 256 || rows < 64 || rows > 524288 || rows % 64 != 0) {
         return 0;
@@ -1387,8 +1372,7 @@ void sm72_resident_state::restore(int device, bool disable, const std::unordered
 // Inspect the whole graph before capture, including all source aliases.
 static void sm72_resident_plan(ggml_backend_cuda_context * ctx, ggml_cgraph * graph) {
     constexpr size_t unit = size_t(1) << 20;
-    static const int mib = std::getenv("GGML_CUDA_SM72_VERIFY_MIB") ?
-            std::atoi(std::getenv("GGML_CUDA_SM72_VERIFY_MIB")) : 0;
+    static const int mib = ggml_cuda_env_int("GGML_CUDA_SM72_VERIFY_MIB", 0);
     const size_t cap = sm72_resident_bytes();
     struct requests {
         bool raw = false;
@@ -1449,8 +1433,7 @@ static void sm72_resident_plan(ggml_backend_cuda_context * ctx, ggml_cgraph * gr
             if (it == b->sm72_resident.entries.end()) {
                 // Wide prefill reuses a packed table but never forces its
                 // construction for a prefill-only session.
-                static const int vector = getenv("GGML_CUDA_SM72_RESIDENT_VECTOR") ?
-                        atoi(getenv("GGML_CUDA_SM72_RESIDENT_VECTOR")) : 0;
+                static const int vector = ggml_cuda_env_int("GGML_CUDA_SM72_RESIDENT_VECTOR", 0);
                 if (node->ne[1] <= 16 && (node->ne[1]>1 || vector==2) &&
                     !b->sm72_resident.rejected.count(w->data)) request.weights.push_back(w);
             } else if (it->second.blocks != w->ne[0]/256 || it->second.m != w->ne[1]) {
@@ -1600,10 +1583,8 @@ static __global__ void sm72_compact_pack(
 // it. A capture can reuse a published entry but cannot allocate or pack.
 const unsigned char * sm72_compact_lookup(
         const ggml_tensor * w, const ggml_tensor * gate, cudaStream_t stream) {
-    static const int mib = std::getenv("GGML_CUDA_SM72_COMPACT_MIB") ?
-            std::atoi(std::getenv("GGML_CUDA_SM72_COMPACT_MIB")) : 0;
-    static const int kinds = std::getenv("GGML_CUDA_SM72_COMPACT_KIND") ?
-            std::atoi(std::getenv("GGML_CUDA_SM72_COMPACT_KIND")) : 3;
+    static const int mib = ggml_cuda_env_int("GGML_CUDA_SM72_COMPACT_MIB", 0);
+    static const int kinds = ggml_cuda_env_int("GGML_CUDA_SM72_COMPACT_KIND", 3);
     const size_t unit = size_t(1) << 20;
     if (mib < 16 || mib > 10240 || !(kinds & (gate ? 1 : 2)) ||
         w->op != GGML_OP_NONE || w->view_src || !w->buffer || !ggml_backend_buffer_is_cuda(w->buffer) ||
@@ -1691,10 +1672,9 @@ const uint4 * sm72_verify_lookup(const ggml_tensor * w, cudaStream_t stream, boo
     if (sm72_resident_packed(w)) {
         packed = true;
         return static_cast<const uint4 *>(w->data);
-    }    static const int mib = std::getenv("GGML_CUDA_SM72_VERIFY_MIB") ?
-            std::atoi(std::getenv("GGML_CUDA_SM72_VERIFY_MIB")) : 0;
-    static const int kind = std::getenv("GGML_CUDA_SM72_VERIFY_KIND") ?
-            std::atoi(std::getenv("GGML_CUDA_SM72_VERIFY_KIND")) : 3;
+    }
+    static const int mib = ggml_cuda_env_int("GGML_CUDA_SM72_VERIFY_MIB", 0);
+    static const int kind = ggml_cuda_env_int("GGML_CUDA_SM72_VERIFY_KIND", 3);
     constexpr size_t unit = size_t(1) << 20;
     if (mib < 1 || mib > 10240 || kind < 1 || kind > 3 ||
         w->op != GGML_OP_NONE || w->view_src || !w->buffer || !ggml_backend_buffer_is_cuda(w->buffer) ||
@@ -1769,8 +1749,7 @@ const uint4 * sm72_verify_lookup(const ggml_tensor * w, cudaStream_t stream, boo
 }
 
 bool sm72_lt_saved(const ggml_tensor * w, cudaStream_t stream, float2 ** gains, unsigned ** codes) {
-    static const int mib = std::getenv("GGML_CUDA_SM72_IMMUTABLE_MIB") ?
-            std::atoi(std::getenv("GGML_CUDA_SM72_IMMUTABLE_MIB")) : 0;
+    static const int mib = ggml_cuda_env_int("GGML_CUDA_SM72_IMMUTABLE_MIB", 0);
     const size_t unit = size_t(1) << 20;
     if (mib < 64 || mib > 6144 || w->op != GGML_OP_NONE || w->view_src ||
         !w->buffer || !ggml_backend_buffer_is_cuda(w->buffer) ||

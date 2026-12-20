@@ -1,5 +1,6 @@
 #include "common-arch.cuh"
 #include "common-context.cuh"
+#include "common-env.cuh"
 #include "common-reduce.cuh"
 #include <cstdlib>
 #include "fusion.cuh"
@@ -415,7 +416,7 @@ static bool sm72_prompt_pair(const ggml_tensor * up, const ggml_tensor * gate,
             gate->op != GGML_OP_MUL_MAT_ID || ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU) return false;
     const auto *w = up->src[0];
     const auto *x = up->src[1];
-    static const int mask = std::getenv("GGML_CUDA_SM72_MMA") ? std::atoi(std::getenv("GGML_CUDA_SM72_MMA")) : 0;
+    static const int mask = ggml_cuda_env_int("GGML_CUDA_SM72_MMA", 0);
     if (((w->type == GGML_TYPE_Q5_K || w->type == GGML_TYPE_Q4_K) ? !(mask&1) :
             w->type != GGML_TYPE_Q6_K || !(mask&2)) || w->type!=gate->src[0]->type ||
             x->ne[1]!=1 || !sm72_moe_shape::matches(w,x,up->src[2],glu) ||
@@ -500,8 +501,8 @@ static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_t
     const int           cc   = ggml_cuda_info().devices[device].cc;
 
     if (sm72_prompt_pair(up,gate,glu,device)) {
-        static const int width = std::getenv("GGML_CUDA_SM72_WIDTH") ? std::atoi(std::getenv("GGML_CUDA_SM72_WIDTH")) : 0;
-        static const int masks = std::getenv("GGML_CUDA_SM72_INT8") ? std::atoi(std::getenv("GGML_CUDA_SM72_INT8")) : 7;
+        static const int width = ggml_cuda_env_int("GGML_CUDA_SM72_WIDTH", 0);
+        static const int masks = ggml_cuda_env_int("GGML_CUDA_SM72_INT8", 7);
         if (width != 0 && width != 8 && width != 16 && width != 32) return false;
         // Q4_K has no half-precision fallback in the SM72 fused kernel.
         if (x_up->type == GGML_TYPE_Q4_K && (width == 8 || !(masks & 1) ||
@@ -2255,7 +2256,7 @@ static __global__ void sm72_hc_residual(const float4 *x,const float4 *residual,
 // Called only after the original gated triple's shape, memory and use
 // checks. In particular the input is sigmoid(inject) with no extra bias.
 static int sm72_try_hc_residual(ggml_backend_cuda_context *ctx,ggml_cgraph *g,int i) {
-    static const int mode=getenv("GGML_CUDA_SM72_HC")?atoi(getenv("GGML_CUDA_SM72_HC")):3;
+    static const int mode = ggml_cuda_env_int("GGML_CUDA_SM72_HC", 3);
     if (!(mode&3) || ggml_cuda_info().devices[ctx->device].cc!=720) return 0;
     const auto *post=g->nodes[i+2];
     const auto *inject=g->nodes[i]->src[0], *x=post->src[0], *res=post->src[1];
@@ -2318,7 +2319,7 @@ static __global__ void sm72_gdn_final(const float4 *x,const float4 *w,const floa
                        (d*a.w)*gamma.w*(1.f/(1.f+expf(-g.w))));
 }
 static int sm72_try_gdn_final(ggml_backend_cuda_context *ctx,ggml_cgraph *g,int i) {
-    static const bool enabled=!getenv("GGML_CUDA_SM72_ZGATE")||atoi(getenv("GGML_CUDA_SM72_ZGATE"))!=0;
+    static const bool enabled = ggml_cuda_env_int("GGML_CUDA_SM72_ZGATE", 1) != 0;
     const auto *rms=g->nodes[i];
     if (!enabled || rms->ne[0]!=128 || rms->ne[1]!=32 || rms->ne[3]!=1 || i+3>=g->n_nodes ||
             g->nodes[i+1]->op!=GGML_OP_MUL || ggml_cuda_info().devices[ctx->device].cc!=720) return 0;
@@ -2399,8 +2400,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     if (sm72_try_product(*cuda_ctx, cgraph, i)) {
         return 2;
     }
-    static const bool sm72_image_gelu=getenv("GGML_CUDA_SM72_VISION_GELU") &&
-                                      atoi(getenv("GGML_CUDA_SM72_VISION_GELU"))==1;
+    static const bool sm72_image_gelu = ggml_cuda_env_int("GGML_CUDA_SM72_VISION_GELU", 0) == 1;
     if (sm72_image_gelu && i+3 < cgraph->n_nodes && cgraph->nodes[i]->op == GGML_OP_MUL_MAT &&
             cgraph->nodes[i+1]->op == GGML_OP_ADD && cgraph->nodes[i+2]->op == GGML_OP_UNARY &&
             cgraph->nodes[i+3]->op == GGML_OP_MUL_MAT &&
@@ -3295,12 +3295,11 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
 #if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
         // Reserve the auxiliary matrix only for rows supported by the
         // SM72 RMS packer. Keep capacity independent of the current batch.
-        static const bool packed = getenv("GGML_CUDA_SM72_RMS") && atoi(getenv("GGML_CUDA_SM72_RMS"));
+        static const bool packed = ggml_cuda_env_flag("GGML_CUDA_SM72_RMS");
         if (packed && producer->type == GGML_TYPE_F32 && producer->ne[0] > 4096 &&
             producer->ne[0] <= 8192 && producer->ne[0]%256 == 0 && ggml_is_matrix(producer)) {
             nbytes = std::max(nbytes, 2048*(size_t(producer->ne[0]) + sizeof(float)));
-            static const bool carry = getenv("GGML_CUDA_SM72_LT8_OUTLIERS") &&
-                    (atoi(getenv("GGML_CUDA_SM72_LT8_OUTLIERS")) & 4);
+            static const bool carry = (ggml_cuda_env_int("GGML_CUDA_SM72_LT8_OUTLIERS", 0) & 4) != 0;
             if (carry) {
                 nbytes = std::max(nbytes, sm72_tail_bytes(int(producer->ne[0]), 2048));
             }

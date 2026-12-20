@@ -1,5 +1,6 @@
 #include "common-arch.cuh"
 #include "common-context.cuh"
+#include "common-env.cuh"
 #include "common-fastdiv.cuh"
 #include "common-float.cuh"
 #include "common-math.cuh"
@@ -386,7 +387,7 @@ static void dequantize_row_q4_K_cuda(const void * vx, dst_t * y, const int64_t k
     const int nb = k / QK_K;
 #if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     if constexpr (std::is_same_v<dst_t,half>) {
-        static const int width = getenv("GGML_CUDA_SM72_DQ4") ? atoi(getenv("GGML_CUDA_SM72_DQ4")) : 0;
+        static const int width = ggml_cuda_env_int("GGML_CUDA_SM72_DQ4", 0);
         if (width && nb > 0 && (uintptr_t(vx) | uintptr_t(y)) % 16 == 0 &&
             ggml_cuda_info().devices[ggml_cuda_get_device()].cc == 720) {
             auto * src = static_cast<const block_q4_K *>(vx);

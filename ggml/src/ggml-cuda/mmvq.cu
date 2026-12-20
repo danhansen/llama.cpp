@@ -1,5 +1,6 @@
 #include "common-arch.cuh"
 #include "common-context.cuh"
+#include "common-env.cuh"
 #include "common-launch.cuh"
 #include "common-reduce.cuh"
 #include "common-fastdiv.cuh"
@@ -1384,7 +1385,7 @@ static __global__ void sm72_q8_dense(const block_q8_0 * __restrict__ w,
 }
 
 static bool sm72_four() {
-    static const bool enabled=!getenv("GGML_CUDA_SM72_FOUR") || atoi(getenv("GGML_CUDA_SM72_FOUR"))!=0;
+    static const bool enabled = ggml_cuda_env_int("GGML_CUDA_SM72_FOUR", 1) != 0;
     return enabled;
 }
 
@@ -2129,7 +2130,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
                 nchannels_x == 256 && nchannels_dst == 8 && nchannels_y == 1 &&
                 fusion.gate && fusion.glu_op == GGML_GLU_OP_SWIGLU && !fusion.shared_up &&
                 !fusion.x_bias && !fusion.gate_bias && !fusion.x_scale && !fusion.gate_scale) {
-            static const bool enabled = std::getenv("GGML_CUDA_SM72_GATE") != nullptr;
+            static const bool enabled = ggml_cuda_env_set("GGML_CUDA_SM72_GATE");
             if (type == GGML_TYPE_Q5_K || enabled) {
                 sm72_gate_up<type><<<dim3(nrows_x / 4, nchannels_dst), dim3(32, 4), 0, stream>>>(
                     vx, fusion.gate, (const block_q8_1 *) vy, ids, (float *) dst,
@@ -2681,7 +2682,7 @@ static bool sm72_resident_vector(ggml_backend_cuda_context & ctx, const ggml_ten
     auto * dst=static_cast<float *>(y->data);
     const int m=int(w->ne[1]), blocks=int(w->ne[0]/256);
     if (f) {
-        static const bool glu=getenv("GGML_CUDA_SM72_GLU4") && atoi(getenv("GGML_CUDA_SM72_GLU4"));
+        static const bool glu = ggml_cuda_env_flag("GGML_CUDA_SM72_GLU4");
         if (!glu || !packed_gate || f->glu_op!=GGML_GLU_OP_SWIGLU || f->x_bias || f->gate_bias ||
                 f->x_scale || f->gate_scale || f->shared_up || f->shared_gate || f->shared_dst) return false;
         sm72_resident_q4<true><<<m/16,dim3(32,4),0,ctx.stream()>>>(
@@ -2758,7 +2759,7 @@ static bool sm72_try_compact(ggml_backend_cuda_context & ctx, const ggml_tensor 
 static bool sm72_try_stream(
         ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * x,
         ggml_tensor * y, const ggml_cuda_mm_fusion_args_host * f, const void * q) {
-    static const int enable = getenv("GGML_CUDA_SM72_STREAM") ? atoi(getenv("GGML_CUDA_SM72_STREAM")) : 0;
+    static const int enable = ggml_cuda_env_int("GGML_CUDA_SM72_STREAM", 0);
     if (!enable || f || w->type != GGML_TYPE_Q4_K || x->type != GGML_TYPE_F32 || y->type != GGML_TYPE_F32 ||
         !ggml_is_vector(x) || !ggml_is_vector(y) || !ggml_is_matrix(w) ||
         !ggml_is_contiguous(w) || !ggml_is_contiguous(x) || !ggml_is_contiguous(y) ||
@@ -2778,7 +2779,7 @@ static bool sm72_try_stream(
 static bool sm72_try_glu_q4(
         ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * x,
         ggml_tensor * y, const ggml_cuda_mm_fusion_args_host * f, const void * q) {
-    static const int enable = getenv("GGML_CUDA_SM72_GLU4") ? atoi(getenv("GGML_CUDA_SM72_GLU4")) : 0;
+    static const int enable = ggml_cuda_env_int("GGML_CUDA_SM72_GLU4", 0);
     if (!enable || !f || !f->gate || f->glu_op != GGML_GLU_OP_SWIGLU ||
         f->x_bias || f->gate_bias || f->x_scale || f->gate_scale || f->shared_up ||
         f->shared_gate || f->shared_dst || w->type != GGML_TYPE_Q4_K ||
@@ -2974,7 +2975,7 @@ void ggml_cuda_mul_mat_vec_q(
 #endif
     if (!ids && sm72_try_glu_q4(ctx, src0, src1, dst, fusion, src1_q8_1_d)) return;
     if (!ids && sm72_try_stream(ctx, src0, src1, dst, fusion, src1_q8_1_d)) return;
-    static const int mode72=getenv("GGML_CUDA_SM72_SLOTS")?atoi(getenv("GGML_CUDA_SM72_SLOTS")):3;
+    static const int mode72 = ggml_cuda_env_int("GGML_CUDA_SM72_SLOTS", 3);
     if ((mode72&1) && (src0->type==GGML_TYPE_Q5_K || src0->type==GGML_TYPE_Q4_K) && ids && dst->type==GGML_TYPE_F32 &&
             ne02==256 && ne03==1 && ne13==1 && ne3==1 && ne1==8 && ne2>=2 && (ne2<=3 || (ne2<=6 && sm72_four())) &&
             ne10==ne00 && ne0==ne01 && ne12==ne2 && s11*32==ne00 &&
