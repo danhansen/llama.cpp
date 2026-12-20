@@ -112,8 +112,17 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
 
     LLAMA_LOG_INFO("%s: creating     SWA KV cache, size = %u cells\n", __func__, size_swa);
 
+    // A rolling layer bounds its own storage. Allow it to retain FP16
+    // even when the full history is packed. Never narrow FP32/BF16
+    // callers. Apply this rule to both sides of a shared allocation.
+    const char * local = std::getenv("LLAMA_SWA_CACHE_F16");
+    const bool keep_f16 = local && std::strcmp(local, "1") == 0;
+    const auto local_type = [keep_f16](ggml_type type) {
+        return keep_f16 && ggml_is_quantized(type) ? GGML_TYPE_F16 : type;
+    };
+
     kv_swa = std::make_unique<llama_kv_cache>(
-            model, no_alloc, hparams, type_k, type_v,
+            model, no_alloc, hparams, local_type(type_k), local_type(type_v),
             v_trans, offload, unified, size_swa, n_seq_max,
             hparams.n_swa, hparams.swa_type, mem_other_swa, filter_swa, reuse, share);
 }

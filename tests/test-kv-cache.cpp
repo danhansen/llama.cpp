@@ -1,4 +1,6 @@
 #include "llama-kv-cache.h"
+#include "llama-kv-cache-iswa.h"
+#include <cstdlib>
 #include "llama-model.h"
 #include "llama-text-hint.h"
 #include "models/qwen4exp-ple.h"
@@ -101,6 +103,32 @@ static void test_shared_window() {
     }
 }
 
+// Exercise the public cache constructors with an interleaved pattern.
+static void test_rolling_storage() {
+    std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+    init_model(*model, 4);
+    auto & hp = model->hparams;
+    hp.n_embd_head_k_full = hp.n_embd_head_k_swa = 128;
+    hp.n_embd_head_v_full = hp.n_embd_head_v_swa = 128;
+    hp.n_swa = 128;
+    hp.swa_type = LLAMA_SWA_TYPE_STANDARD;
+    hp.set_swa_pattern(4);
+    const char * env = std::getenv("LLAMA_SWA_CACHE_F16");
+    const bool mixed = env && std::string(env) == "1";
+    for (ggml_type type : { GGML_TYPE_Q4_1, GGML_TYPE_Q8_0, GGML_TYPE_F16, GGML_TYPE_F32 }) {
+        llama_kv_cache_iswa kv(*model, false, type, type, false, false, false, true,
+                1024, 1, 128, nullptr, nullptr, nullptr, nullptr);
+        const auto global = kv.get_base();
+        const auto local = kv.get_swa();
+        const ggml_type expected = mixed && ggml_is_quantized(type) ? GGML_TYPE_F16 : type;
+        GGML_ASSERT(global->type_k() == type && global->type_v() == type);
+        GGML_ASSERT(local->type_k() == expected && local->type_v() == expected);
+        GGML_ASSERT(global->get_size() == 1024 && local->get_size() == 256);
+        GGML_ASSERT(global->get_layer_ids() == std::vector<uint32_t>({3}));
+        GGML_ASSERT(local->get_layer_ids() == std::vector<uint32_t>({0, 1, 2}));
+    }
+}
+
 int main() {
     for (int bit = 0; bit < 64; ++bit) {
         GGML_ASSERT(ctz64(uint64_t{1} << bit) == bit);
@@ -177,6 +205,7 @@ int main() {
 
     llama_backend_init();
     test_shared_window();
+    test_rolling_storage();
 
     {
         // Two heads per n-gram, with 64-bit multipliers that wrap on multiplication.
