@@ -190,7 +190,7 @@ int main() {
         }
     }
 
-    // seq_rm removes [p0, p1) of one sequence, a negative bound is open
+    // Sequence removal and same-stream copies use [p0, p1). A negative bound is open.
     {
         std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
         init_model(*model, 1);
@@ -252,11 +252,40 @@ int main() {
         GGML_ASSERT(kv.seq_rm(0, 5, -1));
         GGML_ASSERT(kv.seq_pos_max(0) == 4 && kv.seq_pos_max(1) == 6);
 
-        // every cell of a repeated position is removed
-        add(0, 5, 1);
-        add(0, 5, 1);
-        GGML_ASSERT(kv.seq_rm(0, 5, 6));
-        GGML_ASSERT(kv.seq_pos_max(0) == 4);
+        // Copy the prefix and then only its extension. Include every cell
+        // at a repeated position, even if the new cells wrap to lower indices.
+        GGML_ASSERT(kv.seq_rm(1, -1, -1));
+        const auto & cells = kv.get_cells(0);
+        kv.seq_cp(0, 1, -1, 5);
+        GGML_ASSERT(cells.seq_n_cells(1) == 3);
+        const auto first = add(0, 5, 1);
+        const auto other = add(0, 5, 1);
+        const auto last  = add(0, 6, 1);
+        kv.seq_cp(0, 1, 5, 5);
+        GGML_ASSERT(cells.seq_n_cells(1) == 3);
+        kv.seq_cp(0, 1, 5, 6);
+        GGML_ASSERT(cells.seq_n_cells(1) == 5);
+        GGML_ASSERT(cells.seq_has(first, 1) && cells.seq_has(other, 1) && !cells.seq_has(last, 1));
+
+        // Repeating a copy over an existing prefix must be idempotent.
+        kv.seq_cp(0, 1, -1, -1);
+        kv.seq_cp(1, 1, -1, -1);
+        GGML_ASSERT(cells.seq_pos_get(1) == cells.seq_pos_get(0));
+        GGML_ASSERT(cells.seq_has(last, 1));
+        GGML_ASSERT(kv.seq_rm(0, 5, -1));
+        GGML_ASSERT(kv.seq_pos_max(0) == 4 && kv.seq_pos_max(1) == 6);
+        GGML_ASSERT(!cells.seq_has(first, 0) && !cells.seq_has(other, 0));
+        GGML_ASSERT(cells.seq_has(first, 1) && cells.seq_has(other, 1));
+        GGML_ASSERT(kv.seq_rm(1, 5, 6));
+        GGML_ASSERT(cells.seq_n_cells(1) == 4 && cells.seq_has(last, 1));
+
+        // Fill a hole before the last position, then copy from an empty source.
+        const auto middle = add(0, 5, 1);
+        kv.seq_cp(0, 1, 5, 6);
+        GGML_ASSERT(cells.seq_n_cells(1) == 5 && cells.seq_has(middle, 1) && cells.seq_has(last, 1));
+        GGML_ASSERT(kv.seq_rm(0, -1, -1));
+        kv.seq_cp(0, 1, -1, -1);
+        GGML_ASSERT(cells.seq_n_cells(1) == 5 && kv.seq_pos_max(1) == 6);
     }
 
     // SWA cells shared by several sequences (e.g. after seq_cp in a unified cache) must be reused once they

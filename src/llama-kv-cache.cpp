@@ -521,12 +521,12 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
             p1 = std::numeric_limits<llama_pos>::max();
         }
 
-        for (uint32_t i = 0; i < cells.size(); ++i) {
-            if (!cells.pos_in(i, p0, p1)) {
-                continue;
-            }
-
-            if (cells.seq_has(i, seq_id_src)) {
+        // The source and destination have separate position indices. A
+        // draft branch usually needs only the last few committed cells.
+        const auto & positions = cells.seq_pos_get(seq_id_src);
+        for (auto it = positions.lower_bound({ p0, 0 }); it != positions.end() && it->first < p1; ++it) {
+            const uint32_t i = it->second;
+            if (!cells.seq_has(i, seq_id_dst)) {
                 cells.seq_add(i, seq_id_dst);
             }
         }
