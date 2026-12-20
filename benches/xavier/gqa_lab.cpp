@@ -82,6 +82,27 @@ void put_cache(ggml_backend_t gpu, ggml_tensor * t, std::vector<ggml_fp16_t> & v
 enum class inputs { random, unit, large, alternating };
 struct sample { int n,kv,window; int pattern = 0; inputs mode = inputs::random; };
 
+// With K zero the mask alone determines the probabilities. All queries in
+// one row and KV head group therefore have the same value-weighted output.
+// The small suite uses random Q and V and multiple visible keys per row.
+void check_zero_keys(const std::vector<float> & initial, const std::vector<float> & replay, int rows) {
+    static_assert(heads % kv_heads == 0);
+    constexpr int group_size = (heads/kv_heads)*dim;
+    for (int group = 0; group < rows*kv_heads; ++group) {
+        const int start = group*group_size;
+        bool changed = false;
+        bool nonzero = false;
+        for (int j = 0; j < group_size; ++j) {
+            const float value = replay[start + j];
+            check(std::isfinite(value) && std::abs(value - replay[start + j%dim]) < 1e-5f,
+                    "Zero keys produced different outputs within a KV group");
+            changed |= value != initial[start + j];
+            nonzero |= value != 0.f;
+        }
+        check(changed && nonzero, "Replay did not see zero keys with the original values");
+    }
+}
+
 bool run(ggml_backend_t gpu,sample c,bool profile,int reps,const char *dir, bool refresh) {
     const bool uniform = c.mode != inputs::random;
     const float magnitude = c.mode == inputs::large ? 8.f : 1.f;
@@ -255,22 +276,26 @@ bool run(ggml_backend_t gpu,sample c,bool profile,int reps,const char *dir, bool
     std::fflush(stdout);
     const bool matched = rel < .025 && worst < .04;
     if (refresh) {
-        // Replay the same graph at the same addresses after changing V.
-        // Both storage types decode an all-zero bit pattern to zero.
-        // Restore the original bytes to check for stale temporary views.
-        std::vector<uint8_t> saved(ggml_nbytes(v));
-        ggml_backend_tensor_get(v, saved.data(), 0, saved.size());
+        // Both cache formats decode an all-zero bit pattern to zero.
+        // Mutate one tensor at a time without changing any graph address.
         std::vector<float> changed(result.size());
-        ggml_backend_tensor_memset(v, 0, 0, saved.size());
-        execute();
-        ggml_backend_tensor_get(out, changed.data(), 0, ggml_nbytes(out));
+        auto replay_zero = [&](ggml_tensor * t) {
+            std::vector<uint8_t> saved(ggml_nbytes(t));
+            ggml_backend_tensor_get(t, saved.data(), 0, saved.size());
+            ggml_backend_tensor_memset(t, 0, 0, saved.size());
+            execute();
+            ggml_backend_tensor_get(out, changed.data(), 0, ggml_nbytes(out));
+            ggml_backend_tensor_set(t, saved.data(), 0, saved.size());
+        };
+        replay_zero(k);
+        check_zero_keys(result, changed, n);
+        replay_zero(v);
         check(std::all_of(changed.begin(), changed.end(), [](float u) { return u == 0.f; }),
                 "Replay did not see zero values");
-        ggml_backend_tensor_set(v, saved.data(), 0, saved.size());
         execute();
         ggml_backend_tensor_get(out, changed.data(), 0, ggml_nbytes(out));
         check(std::memcmp(changed.data(), result.data(), ggml_nbytes(out)) == 0,
-                "Replay did not see restored values");
+                "Replay did not see restored keys and values");
     }
     ggml_backend_buffer_free(buf);
     ggml_free(ctx);
