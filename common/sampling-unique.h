@@ -29,38 +29,47 @@ inline bool eligible(const common_params_sampling & p) {
     return p.samplers == supported;
 }
 
-// A rectangular reduction over raw logits is vectorizable without fast
-// floating-point math. Float order is encoded by reversing negatives
-// and flipping the sign bit on nonnegatives. Normalize both signed zeros.
-// A tie must be resolved by the actual sampler's partial sort.
-inline uint32_t rank_key(uint32_t bits) {
-    if ((bits << 1) == 0) {
-        bits = 0;
-    }
-    return bits ^ (0x80000000u | (0u - (bits >> 31)));
-}
-
-inline llama_token unique_max(const float * logits, int32_t n) {
+// Rank finite scores in blocks, then look for duplicate winners only in
+// the winning block. The first pass orders nonnegative scores exactly and
+// places every negative score below them. With only negative scores, use
+// the reverse bit ordering in a second pass. Neither pass needs fast math.
+template<bool Negative>
+inline llama_token block_max(const float * logits, int32_t n) {
     static_assert(sizeof(float) == sizeof(uint32_t) && std::numeric_limits<float>::is_iec559);
-    uint32_t peak = 0;
-    uint32_t magnitude = 0;
-    for (int32_t i = 0; i < n; ++i) {
-        uint32_t bits;
-        memcpy(&bits, logits+i, sizeof(bits));
-        peak = std::max(peak, rank_key(bits));
-        magnitude = std::max(magnitude, bits & 0x7fffffffu);
+    constexpr int32_t block = 1024;
+    uint32_t peak = 0, magnitude = 0;
+    int32_t winner = -1;
+    for (int32_t lo = 0; lo < n; ) {
+        const int32_t hi = lo + std::min(n - lo, block);
+        uint32_t local = 0, max_abs = 0;
+        for (int32_t i = lo; i < hi; ++i) {
+            uint32_t bits;
+            memcpy(&bits, logits+i, sizeof(bits));
+            local = std::max(local, Negative ? ~bits : bits ^ 0x80000000u);
+            max_abs = std::max(max_abs, bits & 0x7fffffffu);
+        }
+        magnitude = std::max(magnitude, max_abs);
+        if (local >= peak) {
+            winner = local == peak ? -1 : lo;
+            peak = local;
+        }
+        lo = hi;
     }
     if (magnitude >= 0x7f800000u) {
         return LLAMA_TOKEN_NULL;
     }
-    // Compare the original bits to avoid repeating the key transformation.
-    const uint32_t best = peak ^ (peak >> 31 ? 0x80000000u : 0xffffffffu);
-    if ((best & 0x7f800000u) == 0) {
-        return LLAMA_TOKEN_NULL; // honor the sampler's denormal and signed-zero handling
+    if constexpr (!Negative) {
+        if (peak < 0x80000000u) {
+            return block_max<true>(logits, n);
+        }
     }
-    uint32_t count = 0;
-    uint32_t chosen = 0;
-    for (int32_t i = 0; i < n; ++i) {
+    const uint32_t best = Negative ? ~peak : peak ^ 0x80000000u;
+    if (winner < 0 || (best & 0x7f800000u) == 0) {
+        return LLAMA_TOKEN_NULL; // cross-block tie, signed zero or denormal
+    }
+    uint32_t count = 0, chosen = 0;
+    const int32_t end = winner + std::min(n - winner, block);
+    for (int32_t i = winner; i < end; ++i) {
         uint32_t bits;
         memcpy(&bits, logits+i, sizeof(bits));
         const bool hit = bits == best;
@@ -68,6 +77,10 @@ inline llama_token unique_max(const float * logits, int32_t n) {
         chosen |= hit ? uint32_t(i) : 0;
     }
     return count == 1 ? llama_token(chosen) : LLAMA_TOKEN_NULL;
+}
+
+inline llama_token unique_max(const float * logits, int32_t n) {
+    return block_max<false>(logits, n);
 }
 
 } // namespace common_greedy

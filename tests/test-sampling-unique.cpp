@@ -43,6 +43,26 @@ static void test_unique_choice() {
         const float b[] = { 1.0f, x, 2.0f };
         GGML_ASSERT(unique_max(b, 3) == LLAMA_TOKEN_NULL);
     }
+    for (int n : {1023, 1024, 1025, 2049, 4097}) {
+        for (float best : { -1.f, 1.f }) {
+            std::vector<float> values(n, -3.f);
+            values[0] = best;
+            values[1] = best;
+            GGML_ASSERT(unique_max(values.data(), n) == LLAMA_TOKEN_NULL);
+            values[1] = -3.f;
+            values[n-2] = best;
+            GGML_ASSERT(unique_max(values.data(), n) == LLAMA_TOKEN_NULL);
+            values[n-1] = best + 0.5f;
+            GGML_ASSERT(unique_max(values.data(), n) == n-1);
+            values[0] = -INFINITY;
+            GGML_ASSERT(unique_max(values.data(), n) == LLAMA_TOKEN_NULL);
+        }
+    }
+    GGML_ASSERT(unique_max(nullptr, 0) == LLAMA_TOKEN_NULL);
+    for (float tiny : { std::numeric_limits<float>::denorm_min(), -std::numeric_limits<float>::denorm_min() }) {
+        const float d[] = { tiny, -1.f };
+        GGML_ASSERT(unique_max(d, 2) == LLAMA_TOKEN_NULL);
+    }
     const float zeros[] = { -0.0f, 0.0f, -1.0f };
     GGML_ASSERT(unique_max(zeros, 3) == LLAMA_TOKEN_NULL);
 }
