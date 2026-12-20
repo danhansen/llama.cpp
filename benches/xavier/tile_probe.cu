@@ -35,6 +35,39 @@ static __global__ void init_vector(float * data,int count,int k) {
     data[i]=i/k==0 ? 0.f : i/k==1 ? -1.f : i/k==2 ? 1.f : x;
 }
 
+// Check the whole 16-column tile outside the measurement interval. Active
+// columns must agree bitwise. The inactive tail must retain its poison.
+static void check_projection(const std::string & label, const char * stage, const float * device,
+                             const std::vector<float> & expected, std::vector<float> & observed,
+                             int m, int n, bool zero = false) {
+    const size_t active = size_t(m)*n;
+    const size_t count = size_t(m)*16;
+    check(n > 0 && n <= 16 && expected.size() >= active, "projection extent");
+    observed.resize(count);
+    CUDA_SAFE(cudaMemcpy(observed.data(), device, count*sizeof(float), cudaMemcpyDeviceToHost));
+    if (!zero && n == 16 && !std::memcmp(observed.data(), expected.data(), count*sizeof(float))) {
+        return;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        unsigned want = 0xffffffffu, got;
+        static_assert(sizeof(got) == sizeof(float));
+        std::memcpy(&got, &observed[i], sizeof(got));
+        if (i < active) {
+            if (zero) {
+                if (observed[i] == 0.0f) continue; // either sign of zero
+                want = 0;
+            } else {
+                std::memcpy(&want, &expected[i], sizeof(want));
+            }
+        }
+        if (got != want) {
+            fprintf(stderr, "fail %s n=%d zero=%d i=%zu stage=%s expected=%08x actual=%08x\n",
+                    label.c_str(), n, int(zero), i, stage, want, got);
+            throw std::runtime_error("projection mismatch");
+        }
+    }
+}
+
 struct shape {
     measurement & r;
     int m,k,n,nb;
@@ -90,7 +123,6 @@ struct shape {
         sm72_dense_pack<32><<<dim3(nb,4),dim3(32,4)>>>(static_cast<const float4 *>(r.b),act,nb,n);
         original(ref);
         expected.resize(m*n);
-        observed.resize(m*n);
         CUDA_SAFE(cudaMemcpy(expected.data(),ref,m*n*4,cudaMemcpyDeviceToHost));
         check(std::all_of(expected.begin(),expected.end(),[](float v){return std::isfinite(v);}),"reference");
         check(std::count(expected.begin(),expected.end(),0.f)<m*n/2,"degenerate inputs");
@@ -98,20 +130,16 @@ struct shape {
     void original(float * out) {
         sm72_dense_imma<32,1,5><<<m/64,dim3(32,4)>>>(w,act,out,nb,m,n);
     }
+    void poison() {
+        CUDA_SAFE(cudaMemset(y, 0xff, size_t(m)*16*sizeof(float)));
+    }
     void validate(const std::string & label) {
         CUDA_SAFE(cudaGetLastError());
-        CUDA_SAFE(cudaMemcpy(observed.data(),y,m*n*4,cudaMemcpyDeviceToHost));
-        if (std::memcmp(observed.data(),expected.data(),m*n*4)) {
-            for(int i=0;i<m*n;++i) if(std::memcmp(&observed[i],&expected[i],4)){
-                fprintf(stderr,"fail %s%s n=%d idx=%d expected=%.9g actual=%.9g\n",label.c_str(),suffix.c_str(),
-                        n,i,expected[i],observed[i]);
-                break;
-            }
-            throw std::runtime_error("changed arithmetic");
-        }
+        check_projection(label+suffix, "output", y, expected, observed, m, n);
         ++checked;
     }
     void control(const std::string & label) {
+        poison();
         r.measure(label+suffix,m,k,n,work,weight,[&]{original(y);});
         validate(label);
     }
@@ -136,7 +164,7 @@ struct shape {
             sm72_tile_q4<W,R,Bits,Convert,Stripe,Order,Preload>
                     <<<m/(16*W),dim3(32,W)>>>(w,table,act,y,nb,m,n);
         };
-        CUDA_SAFE(cudaMemset(y,0xff,m*n*4));
+        poison();
         if (timed) r.measure(std::string(label)+suffix,m,k,n,work,read,launch);
         else launch();
         validate(label);
@@ -151,7 +179,7 @@ struct shape {
                     table, act, y, nb, m, n);
         };
         check(nb > 0 && nb <= 32 && m%16 == 0, "split dimensions");
-        CUDA_SAFE(cudaMemset(y, 0xff, m*n*sizeof(float)));
+        poison();
         if (timed) {
             r.measure(label+suffix, m, k, n, work, double(m)*nb*136, launch);
         } else {
@@ -517,7 +545,6 @@ void pair_sweep(measurement & runner, gguf_context * meta, std::ifstream & model
         CUDA_SAFE(cudaMemcpy(gate.ref, oracle.data(), size, cudaMemcpyHostToDevice));
         pair_reference<<<(m*n+255)/256,256>>>(gate.y, gate.ref, m*n);
         gate.expected.resize(m*n);
-        gate.observed.resize(m*n);
         CUDA_SAFE(cudaMemcpy(gate.expected.data(), gate.y, size, cudaMemcpyDeviceToHost));
         check(std::all_of(gate.expected.begin(), gate.expected.end(), [](float x){return std::isfinite(x);}),
               "pair reference");
@@ -525,18 +552,13 @@ void pair_sweep(measurement & runner, gguf_context * meta, std::ifstream & model
             sm72_dense_pack<32><<<dim3(nb,4),dim3(32,4)>>>(input, gate.act, nb, n);
         };
         auto run = [&](const std::string & label, auto launch) {
-            CUDA_SAFE(cudaMemset(gate.y, 0xff, m*16*sizeof(float)));
+            gate.poison();
             if (n == 16) {
                 runner.measure(label+gate.suffix, m, up.k, n, 2*up.work, 2.0*m*nb*136, launch);
             } else {
                 launch();
             }
             gate.validate(label);
-            if (n < 16) {
-                std::vector<unsigned> padding(m*(16-n));
-                CUDA_SAFE(cudaMemcpy(padding.data(), gate.y + m*n, padding.size()*sizeof(unsigned), cudaMemcpyDeviceToHost));
-                check(std::all_of(padding.begin(), padding.end(), [](unsigned x){return x==0xffffffffu;}), "tail");
-            }
         };
         auto baseline = [&] {
             pack();

@@ -130,10 +130,16 @@ static void grid_sweep(measurement & r, gguf_context * meta, std::ifstream & mod
     CUDA_SAFE(cudaMemcpy(v.intermediate, up.expected.data(), middle*sizeof(float), cudaMemcpyHostToDevice));
     CUDA_SAFE(cudaMemcpy(gate.ref, gate.expected.data(), middle*sizeof(float), cudaMemcpyHostToDevice));
     pair_reference<<<(middle+255)/256,256>>>(v.intermediate, gate.ref, middle);
+    // Packing can hide a changed activation. Retain the independent
+    // pre-quantization reference as well as the down projection.
+    std::vector<float> activated(middle);
+    CUDA_SAFE(cudaMemcpy(activated.data(), v.intermediate, middle*sizeof(float), cudaMemcpyDeviceToHost));
+    check(std::all_of(activated.begin(), activated.end(), [](float x) { return std::isfinite(x); }),
+          "nonfinite SwiGLU");
     sm72_dense_pack<32><<<dim3(down.nb,4),dim3(32,4)>>>(
         reinterpret_cast<const float4 *>(v.intermediate), down.act, down.nb, 16);
     down.original(v.output);
-    std::vector<float> oracle(final), observed(final);
+    std::vector<float> oracle(final), observed;
     CUDA_SAFE(cudaMemcpy(oracle.data(), v.output, final*sizeof(float), cudaMemcpyDeviceToHost));
     check(std::all_of(oracle.begin(), oracle.end(), [](float x) { return std::isfinite(x); }) &&
           std::count(oracle.begin(), oracle.end(), 0.0f) < final/2, "degenerate FFN");
@@ -182,17 +188,8 @@ static void grid_sweep(measurement & r, gguf_context * meta, std::ifstream & mod
                 CUDA_SAFE(cudaMemset(v.intermediate, 0xff, middle*sizeof(float)));
                 CUDA_SAFE(cudaMemset(v.first, 0xff, (up.nb+down.nb)*sizeof(sm72_dense_inputs)));
                 launch();
-                CUDA_SAFE(cudaMemcpy(observed.data(), v.output, final*sizeof(float), cudaMemcpyDeviceToHost));
-                for (size_t i = 0; i < final; ++i) {
-                    unsigned raw;
-                    std::memcpy(&raw, &observed[i], sizeof(raw));
-                    const bool valid = i >= size_t(n)*v.hidden ? raw == 0xffffffffu :
-                        zero ? observed[i] == 0.0f : !std::memcmp(&observed[i], &oracle[i], sizeof(raw));
-                    if (!valid) {
-                        fprintf(stderr, "fail %s n=%d zero=%d i=%zu\n", label.c_str(), n, int(zero), i);
-                        throw std::runtime_error("FFN mismatch");
-                    }
-                }
+                check_projection(label, "swiglu", v.intermediate, activated, observed, v.expanded, n, zero);
+                check_projection(label, "down", v.output, oracle, observed, v.hidden, n, zero);
                 ++checks;
             }
             if (n == 16) {
