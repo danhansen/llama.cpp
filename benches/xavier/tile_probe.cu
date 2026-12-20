@@ -593,9 +593,10 @@ void pair_sweep(measurement & runner, gguf_context * meta, std::ifstream & model
 int main(int argc,char ** argv) try {
     const bool narrow = argc == 4 && std::string(argv[3]) == "--narrow";
     const bool pairs = argc == 4 && std::string(argv[3]) == "--pairs";
-    const bool grid = argc == 4 && std::string(argv[3]) == "--grid";
+    const bool even = argc == 4 && std::string(argv[3]) == "--grid-even";
+    const bool grid = even || (argc == 4 && std::string(argv[3]) == "--grid");
     check((argc == 3 || narrow || pairs || grid) && (std::string(argv[1]) == "time" || std::string(argv[1]) == "profile"),
-            "time|profile MODEL [--narrow|--pairs|--grid]");
+            "time|profile MODEL [--narrow|--pairs|--grid|--grid-even]");
     const bool profile=std::string(argv[1])=="profile";
     auto * meta=gguf_init_from_file(argv[2],{true,nullptr});
     std::ifstream model(argv[2],std::ios::binary);
@@ -605,7 +606,7 @@ int main(int argc,char ** argv) try {
     for (int r=0;r<2;++r) {
         const int layer=r?41:8;
         if (grid) {
-            grid_sweep(runner, meta, model, layer, r);
+            grid_sweep(runner, meta, model, layer, r, even);
             continue;
         }
         if (pairs) {

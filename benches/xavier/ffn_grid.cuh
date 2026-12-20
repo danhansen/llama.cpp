@@ -107,7 +107,7 @@ static void ffn_graph(ffn_inputs & v, ffn_case method, const shape & down, cudaS
 
 // Capture once per schedule and width. Replay with zeros, then restore
 // the signed inputs. Poisoning every workspace detects stale graph reads.
-static void grid_sweep(measurement & r, gguf_context * meta, std::ifstream & model, int layer, bool reverse) {
+static void grid_sweep(measurement & r, gguf_context * meta, std::ifstream & model, int layer, bool reverse, bool even) {
     int supported = 0, sms = 0;
     CUDA_SAFE(cudaDeviceGetAttribute(&supported, cudaDevAttrCooperativeLaunch, 0));
     CUDA_SAFE(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0));
@@ -148,8 +148,9 @@ static void grid_sweep(measurement & r, gguf_context * meta, std::ifstream & mod
     CUDA_SAFE(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
     const ffn_case trials[] = {
         { nullptr, 1, 0 }, cooperative_ffn<2,6>(), cooperative_ffn<2,8>(),
-        cooperative_ffn<4,3>(), cooperative_ffn<4,4>(), cooperative_ffn<4,5>(),
-        cooperative_ffn<8,2>()
+        cooperative_ffn<4,3>(), cooperative_ffn<4,4>(),
+        even ? cooperative_ffn<1,13>() : cooperative_ffn<4,5>(),
+        even ? cooperative_ffn<13,1>() : cooperative_ffn<8,2>()
     };
     constexpr int count = sizeof(trials)/sizeof(*trials);
     int checks = 0;
@@ -164,6 +165,16 @@ static void grid_sweep(measurement & r, gguf_context * meta, std::ifstream & mod
                 CUDA_SAFE(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, trial.fn, 32*trial.warps, 0));
                 check(per_sm > 0, "cooperative residency");
                 grid = per_sm*sms;
+                if (even) {
+                    // Each warp handles one 16-channel tile or one 256-value
+                    // quantization block for a single row of a 16-row pack.
+                    // Never round up beyond the simultaneous residency bound.
+                    while (grid > 0 && ((v.hidden/16) % (grid*trial.warps) ||
+                                       (v.expanded/16) % (grid*trial.warps))) {
+                        --grid;
+                    }
+                    check(grid > 0, "cannot evenly divide FFN tile counts");
+                }
                 label = "grid_w"+std::to_string(trial.warps)+"r"+std::to_string(trial.residency);
                 if (n == 16) {
                     fprintf(stderr, "resident %s sms=%d grid=%d registers=%d local=%zu\n",

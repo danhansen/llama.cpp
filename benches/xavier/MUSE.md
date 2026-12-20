@@ -786,6 +786,8 @@ To reproduce the independent reference, pipe `git show ae995e9:ggml/src/ggml-cud
 
 The probe requires CUDA cooperative launch and limits its grid using the runtime occupancy of each compiled specialization. It checks a signed input, a zero input and the restored signed input with fresh scratch sentinels at 16, 4 and 13 columns. The two sweeps use reversed order and different layers. Only 16 columns are timed. This experiment uses synthetic activations and excludes model routing, cache updates, sampling and CPU work.
 
+Use `--grid-even` in both commands to restrict each grid to the largest resident block count that evenly divides the work at all four stages. The two additional launch bounds try 13 warps per SM in one block or in 13 separate blocks. For the 6656 × 19968 matrices on an eight-SM GPU, 104 active warps divide both 416 and 1248. A smaller grid can also leave some SMs with less work. Check the measured block count and register use for each build.
+
 ### Projection switches
 
 For narrow projections, `GGML_CUDA_SM72_VERIFY_SPLIT_K=1` distributes the 256-weight blocks among 13 warps and retires their contributions in order. It applies to packed group-32 projections with at most 256 outputs, 13–32 blocks and 4–16 input rows. Each CTA uses 1 KiB of shared memory per block. Verify the `sm72_split_q4` grid has one CTA per 16 outputs.
