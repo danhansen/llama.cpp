@@ -26,13 +26,11 @@ static __device__ __forceinline__ float sm72_dense_amax(float4 f) {
 }
 #endif
 
-template<int Group>
-static __global__ void sm72_dense_pack(
-        const float4 * __restrict__ x, sm72_dense_inputs * __restrict__ tmp, int blocks, int n) {
+template<int Group, bool GroupSums>
+static __device__ __forceinline__ void sm72_pack_warp(
+        const float4 * x, sm72_dense_inputs * tmp, int blocks, int n, int kb, int t) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 720
-    const int lane = threadIdx.x, t = blockIdx.y*4 + threadIdx.y;
-    const int col = t%16;
-    const int kb = blockIdx.x;
+    const int lane = threadIdx.x, col = t%16;
     auto & out = tmp[(t/16)*blocks+kb];
     const int base = (t*blocks+kb)*64+lane;
     const float4 zero = make_float4(0.f,0.f,0.f,0.f);
@@ -74,14 +72,22 @@ static __global__ void sm72_dense_pack(
     if (lane%8 == 0) {
         reinterpret_cast<float *>(out.scale[g])[z] = dl;
         reinterpret_cast<float *>(out.scale[g+4])[z] = dh;
-        reinterpret_cast<float *>(out.sum[g])[z] = dl*sl;
-        reinterpret_cast<float *>(out.sum[g+4])[z] = dh*sh;
+        if constexpr (GroupSums) {
+            reinterpret_cast<float *>(out.sum[g])[z] = dl*sl;
+            reinterpret_cast<float *>(out.sum[g+4])[z] = dh*sh;
+        }
     }
     float s = dl*sl + dh*sh;
     s += __shfl_xor_sync(0xffffffffu,s,8);
     s += __shfl_xor_sync(0xffffffffu,s,16);
     if (lane == 0) reinterpret_cast<float *>(out.sum_block)[z] = s;
 #endif
+}
+
+template<int Group>
+static __global__ void sm72_dense_pack(
+        const float4 * __restrict__ x, sm72_dense_inputs * __restrict__ tmp, int blocks, int n) {
+    sm72_pack_warp<Group, true>(x, tmp, blocks, n, blockIdx.x, blockIdx.y*4 + threadIdx.y);
 }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 720

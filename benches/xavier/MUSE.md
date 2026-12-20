@@ -778,6 +778,14 @@ The forward-ported Xavier driver used here faulted when enabling CUPTI hardware 
 
 ### Checking verification projection rates
 
+### Persistent verification experiment
+
+Run `tile_probe time MODEL --grid` and then `tile_probe profile MODEL --grid` under Nsight Systems with CUDA graph node tracing. This checks a full dense feed-forward block (two input projections, SwiGLU, activation packing and the down projection) on real Q4_K weights. The control replays four kernels in a CUDA graph. The compact control omits per-group sums only for verified full tables. The single-kernel trials keep a fixed set of blocks resident, alternating packing and matrix work through three grid synchronizations.
+
+The probe requires CUDA cooperative launch and limits its grid using the runtime occupancy of each compiled specialization. It checks a signed input, a zero input and the restored signed input with fresh scratch sentinels at 16, 4 and 13 columns. The two sweeps use reversed order and different layers. Only 16 columns are timed. This experiment uses synthetic activations and excludes model routing, cache updates, sampling and CPU work.
+
+### Projection switches
+
 For narrow projections, `GGML_CUDA_SM72_VERIFY_SPLIT_K=1` distributes the 256-weight blocks among 13 warps and retires their contributions in order. It applies to packed group-32 projections with at most 256 outputs, 13–32 blocks and 4–16 input rows. Each CTA uses 1 KiB of shared memory per block. Verify the `sm72_split_q4` grid has one CTA per 16 outputs.
 
 Use a fresh process for each setting. `GGML_CUDA_SM72_VERIFY_SWIGLU=1` opts into sharing a group-32 activation pack between two resident Q4_K feed-forward projections at 4 to 16 rows. The second projection applies SiLU and multiplies by the first result. Graph eligibility, weight layout and the activation policy still have to match. The toggle is independent of the cuBLASLt prefill setting. Add `GGML_CUDA_SM72_VERIFY_PAIR=1` to keep both projections in registers and write only the final product. A qualifying pair then has one `sm72_dense_pack` and one `sm72_pair_q4` launch. In both modes the global KV cache can independently use FP16 or Q4_1.

@@ -3,6 +3,44 @@ from pathlib import Path
 import argparse
 
 
+def split_pack(src):
+    """Expose one warp of the historical reference packer for grid tests."""
+    old = """template<int Group>
+static __global__ void sm72_dense_pack(
+        const float4 * __restrict__ x, sm72_dense_inputs * __restrict__ tmp, int blocks, int n) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 720
+    const int lane = threadIdx.x, t = blockIdx.y*4 + threadIdx.y;
+    const int col = t%16;
+    const int kb = blockIdx.x;"""
+    assert src.count(old) == 1
+    src = src.replace(old, """template<int Group, bool GroupSums>
+static __device__ __forceinline__ void sm72_pack_warp(
+        const float4 * x, sm72_dense_inputs * tmp, int blocks, int n, int kb, int t) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 720
+    const int lane = threadIdx.x, col = t%16;""")
+    old = """        reinterpret_cast<float *>(out.sum[g])[z] = dl*sl;
+        reinterpret_cast<float *>(out.sum[g+4])[z] = dh*sh;"""
+    assert src.count(old) == 1
+    src = src.replace(old, """        if constexpr (GroupSums) {
+            reinterpret_cast<float *>(out.sum[g])[z] = dl*sl;
+            reinterpret_cast<float *>(out.sum[g+4])[z] = dh*sh;
+        }""")
+    old = """    if (lane == 0) reinterpret_cast<float *>(out.sum_block)[z] = s;
+#endif
+}"""
+    assert src.count(old) == 1
+    src = src.replace(old, """    if (lane == 0) reinterpret_cast<float *>(out.sum_block)[z] = s;
+#endif
+}
+
+template<int Group>
+static __global__ void sm72_dense_pack(
+        const float4 * __restrict__ x, sm72_dense_inputs * __restrict__ tmp, int blocks, int n) {
+    sm72_pack_warp<Group, true>(x, tmp, blocks, n, blockIdx.x, blockIdx.y*4 + threadIdx.y);
+}""")
+    return src
+
+
 def extract(src):
     start = src.index("// Sixteen columns in SM72 WMMA order.")
     skip = src.index("// Do not dispatch an empty specialization", start)
@@ -68,6 +106,6 @@ if __name__=="__main__":
     ap.add_argument("source",type=Path)
     ap.add_argument("output",type=Path)
     args=ap.parse_args()
-    result=extract(args.source.read_text())
+    result=split_pack(extract(args.source.read_text()))
     with args.output.open("x") as out:
         out.write(result.rstrip()+"\n")
