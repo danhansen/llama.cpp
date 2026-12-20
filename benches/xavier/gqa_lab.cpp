@@ -82,7 +82,7 @@ void put_cache(ggml_backend_t gpu, ggml_tensor * t, std::vector<ggml_fp16_t> & v
 enum class inputs { random, unit, large, alternating };
 struct sample { int n,kv,window; int pattern = 0; inputs mode = inputs::random; };
 
-bool run(ggml_backend_t gpu,sample c,bool profile,int reps,const char *dir) {
+bool run(ggml_backend_t gpu,sample c,bool profile,int reps,const char *dir, bool refresh) {
     const bool uniform = c.mode != inputs::random;
     const float magnitude = c.mode == inputs::large ? 8.f : 1.f;
     const int n=c.n,kv=c.kv,window=c.window;
@@ -254,6 +254,24 @@ bool run(ggml_backend_t gpu,sample c,bool profile,int reps,const char *dir) {
                 (unsigned long long)digest,rel,worst,dt.front(),us,dt.back(),4.*pairs*heads*dim/(us*1e6));
     std::fflush(stdout);
     const bool matched = rel < .025 && worst < .04;
+    if (refresh) {
+        // Replay the same graph at the same addresses after changing V.
+        // Both storage types decode an all-zero bit pattern to zero.
+        // Restore the original bytes to check for stale temporary views.
+        std::vector<uint8_t> saved(ggml_nbytes(v));
+        ggml_backend_tensor_get(v, saved.data(), 0, saved.size());
+        std::vector<float> changed(result.size());
+        ggml_backend_tensor_memset(v, 0, 0, saved.size());
+        execute();
+        ggml_backend_tensor_get(out, changed.data(), 0, ggml_nbytes(out));
+        check(std::all_of(changed.begin(), changed.end(), [](float u) { return u == 0.f; }),
+                "Replay did not see zero values");
+        ggml_backend_tensor_set(v, saved.data(), 0, saved.size());
+        execute();
+        ggml_backend_tensor_get(out, changed.data(), 0, ggml_nbytes(out));
+        check(std::memcmp(changed.data(), result.data(), ggml_nbytes(out)) == 0,
+                "Replay did not see restored values");
+    }
     ggml_backend_buffer_free(buf);
     ggml_free(ctx);
     if (!uniform) check(matched,"Mismatch with CPU attention");
@@ -262,13 +280,13 @@ bool run(ggml_backend_t gpu,sample c,bool profile,int reps,const char *dir) {
 }
 
 int main(int argc,char ** argv) try {
-    check(argc==4 || argc==5,"gqa_lab time|profile REPEATS full|screen|masks|verify|depths|rates|uniform [OUTPUT_DIR]");
+    check(argc==4 || argc==5,"gqa_lab time|profile REPEATS full|screen|masks|verify|depths|rates|small|uniform [OUTPUT_DIR]");
     const auto cmd=std::string(argv[1]);
     const bool profile=cmd=="profile";
     const int reps=std::stoi(argv[2]);
     const std::string test=argv[3];
     const bool uniform = test == "uniform";
-    check((test=="full"||test=="screen"||test=="masks"||test=="verify"||test=="depths"||test=="rates"||uniform) && (profile || cmd=="time") && reps>=1 && reps<=31,"bad arguments");
+    check((test=="full"||test=="screen"||test=="masks"||test=="verify"||test=="depths"||test=="rates"||test=="small"||uniform) && (profile || cmd=="time") && reps>=1 && reps<=31,"bad arguments");
     auto gpu=ggml_backend_cuda_init(0);
     check(gpu,"CUDA");
     std::puts("case,n,kv,past,window,hash,relative_l2,worst,min_us,median_us,max_us,causal_tops");
@@ -311,6 +329,15 @@ int main(int argc,char ** argv) try {
         cases.push_back({16, 409600, 2048, 1});
         cases.push_back({16, 409856, 2048, 5}); // four branches across a circular wrap
     }
+    if (test == "small") {
+        // Direct decode, short tails and the usual verification tree.
+        cases.clear();
+        for (int keys : {4096, 8192, 8448, 33024, 131328}) {
+            for (int queries : {1, 2, 4, 8, 15, 16}) {
+                cases.push_back({queries, keys, 0, queries > 4 ? 4 : 0});
+            }
+        }
+    }
     if (test == "rates") {
         // Compare a full prompt batch and a small verification tree at the
         // next padded KV size. Keep two wrapped, short-history controls.
@@ -340,7 +367,7 @@ int main(int argc,char ** argv) try {
     bool matched = true;
     for (auto s:cases) {
         // A failed uniform row must not hide deeper cases or the window controls.
-        if (!run(gpu,s,profile,reps,argc==5?argv[4]:nullptr)) matched = false;
+        if (!run(gpu,s,profile,reps,argc==5?argv[4]:nullptr,test=="small")) matched = false;
     }
     if(profile) check(cudaProfilerStop()==cudaSuccess,"end capture");
     ggml_backend_free(gpu);

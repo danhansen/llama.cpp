@@ -754,6 +754,8 @@ For one text-only DFlash2 tree request, `LLAMA_SWA_SHARED_PREFIX=1` allows a uni
 
 Set `XAVIER_GQA_LAB_Q4_1=1` in the lab to prepare K and V with CUDA row stores. The lab checks group scale, minimum and code placement, then uses the decoded cache as input to the CPU reference. Compare full matrices from modes 1 and 2 in separate directories. This tests kernel accuracy for a fixed cache. A comparison to an unquantized model is still needed to measure the effect on generation.
 
+Use the `small` suite for 1, 2, 4, 8, 15 and 16 queries around the first split and up to 128K history. After the timed range the lab zeros the value cache, runs the same graph and checks for zero output. Restoring the cache must reproduce the previous output bit for bit. Use the trace to confirm CUDA graph execution and to distinguish last-token paths from full verification steps.
+
 Run the uniform test with and without the limit. The test includes large values, signed channels and short visible windows at high capacity. A passing constant-value test does not bound the error on arbitrary attention distributions. Always compare the random, masked and end-to-end tests too.
 
 ```bash
