@@ -3178,14 +3178,6 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
 }
 
 // [TAG_CONVERT_SCRATCH]
-// the producer of src1: src1 itself or the source of a view/reshape of all of it
-static const ggml_tensor * ggml_cuda_convert_producer(const ggml_tensor * src1) {
-    if ((src1->op == GGML_OP_VIEW || src1->op == GGML_OP_RESHAPE) && src1->view_src != nullptr && src1->view_offs == 0) {
-        return src1->view_src;
-    }
-    return src1;
-}
-
 const void * ggml_cuda_convert_lookup(const ggml_backend_cuda_context & ctx, const ggml_tensor * src1, const ggml_type type) {
     if (ctx.curr_stream_no != 0 || !ggml_is_contiguous(src1)) {
         return nullptr;

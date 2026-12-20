@@ -2010,9 +2010,9 @@ static bool sm72_lt_run(ggml_backend_cuda_context & ctx,const ggml_tensor * w,co
         // when the producer wrote the requested number of packed rows.
         const auto * ordinary = Alternate ? nullptr : static_cast<const unsigned *>(
                 ggml_cuda_convert_lookup(ctx, x, GGML_TYPE_I8));
-        // Write the second view lazily. The lookup enforces producer
-        // identity, stream 0 and this graph computation's row count.
-        auto * scratch = carry && ordinary ? ggml_cuda_convert_scratch(x) : nullptr;
+        // Cache corrected rows on the same validated producer as the
+        // ordinary rows. A full reshape or view has no scratch of its own.
+        auto * scratch = carry && ordinary ? ggml_cuda_convert_scratch(ggml_cuda_convert_producer(x)) : nullptr;
         if (scratch && ggml_nbytes(scratch) < sm72_tail_bytes(k,n)) {
             scratch = nullptr;
         }

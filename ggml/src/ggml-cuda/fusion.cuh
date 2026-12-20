@@ -36,5 +36,14 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
 void ggml_cuda_convert_add_scratch(const ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph,
                                    ggml_backend_graph_optimize_params * params);
 
+// Candidate owner for a zero-offset view. The lookup below also checks
+// the data pointer, type, width, element count and current evaluation.
+static inline const ggml_tensor * ggml_cuda_convert_producer(const ggml_tensor * src1) {
+    if ((src1->op == GGML_OP_VIEW || src1->op == GGML_OP_RESHAPE) && src1->view_src != nullptr && src1->view_offs == 0) {
+        return src1->view_src;
+    }
+    return src1;
+}
+
 // [TAG_CONVERT_SCRATCH] the rows of src1 as type, written by its producer in this evaluation, or nullptr
 const void * ggml_cuda_convert_lookup(const ggml_backend_cuda_context & ctx, const ggml_tensor * src1, ggml_type type);
