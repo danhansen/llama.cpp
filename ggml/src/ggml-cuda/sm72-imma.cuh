@@ -1,16 +1,9 @@
 #pragma once
 
-#include "common-arch.cuh"
+#include "sm72-arch.cuh"
 
-// An SM70 cubin or PTX image can run on Xavier but it does not contain
-// the specialized SM72 tensor core kernels.
 static inline bool sm72_imma_compiled(int cc) {
-#if defined(__CUDA_ARCH_LIST__)
-    return cc == 720 && ggml_cuda_has_arch(720);
-#else
-    GGML_UNUSED(cc);
-    return false;
-#endif
+    return sm72_compiled(cc);
 }
 
 #if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)

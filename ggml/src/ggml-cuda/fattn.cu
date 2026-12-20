@@ -4,6 +4,7 @@
 #include "common-launch.cuh"
 #include "common-reduce.cuh"
 #include "common-fastdiv.cuh"
+#include "sm72-arch.cuh"
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 720 && defined(__CUDACC__)
 #define VOLTA_MMA_AVAILABLE
 #define SM72_LOCAL_VOLTA_MMA
@@ -1538,8 +1539,7 @@ static void launch(args a,int batch,cudaStream_t stream){
 static bool sm72_mha96(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 #if defined(__CUDA_ARCH_LIST__)
     static const int width = ggml_cuda_env_int("GGML_CUDA_SM72_MHA96", 0);
-    if ((width != 32 && width != 64) || ggml_cuda_info().devices[ctx.device].cc != 720 ||
-            ggml_cuda_highest_compiled_arch(720) != 720) return false;
+    if ((width != 32 && width != 64) || !sm72_compiled(ggml_cuda_info().devices[ctx.device].cc)) return false;
     const auto * q = dst->src[0], * k = dst->src[1], * v = dst->src[2], * mask = dst->src[3];
     if (q->ne[0] != 96 || !ggml_are_same_shape(q,k) || !ggml_are_same_shape(q,v) ||
             q->ne[1] < 64 || q->ne[1] > 16384 || q->ne[2] > 64 || q->ne[3] > 16 ||
@@ -1621,7 +1621,7 @@ static bool sm72_gqa128(ggml_backend_cuda_context & ctx,ggml_tensor * dst) {
     static const int tile = ggml_cuda_env_int("GGML_CUDA_SM72_GQA", 0);
     static const int limit = ggml_cuda_env_int("GGML_CUDA_SM72_GQA_MIN", 4);
     const ggml_tensor * q=dst->src[0], * k=dst->src[1], * v=dst->src[2], * mask=dst->src[3];
-    if (!tile || ggml_cuda_info().devices[ctx.device].cc!=720 || ggml_cuda_highest_compiled_arch(720)!=720 ||
+    if (!tile || !sm72_compiled(ggml_cuda_info().devices[ctx.device].cc) ||
         q->ne[1]<limit || q->ne[0]!=128 || k->ne[0]!=128 || v->ne[0]!=128 ||
         k->ne[2]!=v->ne[2] || k->ne[1]!=v->ne[1] || q->ne[2]!=16*k->ne[2] ||
         k->ne[3]!=1 || v->ne[3]!=1 || q->ne[3]!=1 || q->type!=GGML_TYPE_F32 ||
@@ -1691,14 +1691,13 @@ static bool sm72_gqa128(ggml_backend_cuda_context & ctx,ggml_tensor * dst) {
 }
 #endif
 
-// Qwen4 GQA prefill only. SM72 executes the Volta half-precision
-// instructions, but upstream selects the 7.0 implementation for V100
-// only. Keep this explicit instantiation local to this translation unit.
+// The SM70 specialization ignores indexed rows, and the locality kernel
+// has no SM70 body. Fall back to the tile kernels without an SM72 image.
 static bool sm72_attention_mma(ggml_backend_cuda_context &ctx, ggml_tensor *dst) {
 #if defined(__CUDACC__) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HIP)
     const ggml_tensor *q=dst->src[0], *k=dst->src[1], *v=dst->src[2], *mask=dst->src[3], *rows=dst->src[5];
     static const int bits = ggml_cuda_env_int("GGML_CUDA_SM72_FLASH", 3);
-    if (!(bits & (rows?2:1)) || ggml_cuda_info().devices[ctx.device].cc!=720 ||
+    if (!(bits & (rows?2:1)) || !sm72_compiled(ggml_cuda_info().devices[ctx.device].cc) ||
             q->ne[1]<4 || q->ne[0]!=256 || q->ne[2]!=16 || k->ne[0]!=256 || v->ne[0]!=256 ||
             k->ne[2]!=2 || v->ne[2]!=2 || k->ne[3]!=1 || v->ne[3]!=1 || q->type!=GGML_TYPE_F32 ||
             k->type!=GGML_TYPE_F16 || v->type!=GGML_TYPE_F16 || !mask || mask->type!=GGML_TYPE_F16 ||

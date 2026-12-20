@@ -6,6 +6,7 @@
 #include "ggml-cuda/common-arch.cuh"
 #include "ggml-cuda/common-context.cuh"
 #include "common-env.cuh"
+#include "sm72-arch.cuh"
 #include "sm72-dense.cuh"
 #include "sm72-rows.cuh"
 #include "ggml-cuda/common-launch.cuh"
@@ -4980,6 +4981,10 @@ static bool ggml_cuda_sm72_replay_v1(ggml_backend_dev_t dev) {
 
 static int32_t ggml_cuda_attn_rows(ggml_backend_dev_t dev, const ggml_backend_attn_rows_params * params) {
     const auto * ctx = static_cast<const ggml_backend_cuda_device_context *>(dev->context);
+    const int cc = ggml_cuda_info().devices[ctx->device].cc;
+    if (!sm72_compiled(cc)) {
+        return -1;
+    }
     static const sm72_attn_rows policy = [] {
         sm72_attn_rows p;
         p.prompt = p.threshold(ggml_cuda_env_int("GGML_CUDA_SM72_INDEX_PROMPT", p.prompt), p.prompt);
@@ -4987,7 +4992,7 @@ static int32_t ggml_cuda_attn_rows(ggml_backend_dev_t dev, const ggml_backend_at
         p.verify = p.threshold(ggml_cuda_env_int("GGML_CUDA_SM72_INDEX_VERIFY", p.verify), p.verify);
         return p;
     }();
-    return policy.choose(ggml_cuda_info().devices[ctx->device].cc, *params);
+    return policy.choose(cc, *params);
 }
 static_assert(std::is_same_v<decltype(&ggml_cuda_attn_rows), ggml_backend_dev_attn_rows_t>);
 #endif
