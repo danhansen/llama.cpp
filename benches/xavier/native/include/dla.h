@@ -42,6 +42,12 @@ dlaError_t dlaFree(dlaBuffer_t memory);
 // Serialize host access to each exec. Distinct execs can run concurrently.
 dlaError_t dlaExecCreate(dlaExec_t *out, dlaModule_t module, const dlaExecConfig *config,
                           dlaBuffer_t input, dlaBuffer_t output);
+// Create a different fixed layout on the same core and driver queue.
+// Create while idle. Only one sibling may own a launch. Check query or
+// synchronize on the previous owner before recording another sibling.
+// The new exec retains the queue independently of the original handle.
+dlaError_t dlaExecCreateOnQueue(dlaExec_t *out, dlaExec_t sibling, dlaModule_t module,
+                                const dlaExecConfig *config, dlaBuffer_t input, dlaBuffer_t output);
 dlaError_t dlaExecDestroy(dlaExec_t exec);
 dlaError_t dlaExecQuery(dlaExec_t exec);
 dlaError_t dlaExecSynchronize(dlaExec_t exec);

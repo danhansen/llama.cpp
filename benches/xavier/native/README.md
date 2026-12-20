@@ -78,6 +78,10 @@ Each tile has a fresh dependency image and a separate input and output slice. A 
 
 A failed submission can leave an unknown prefix accepted by the driver. Stop that process on a submission failure. The scheduler refuses to resubmit or release potentially active pins. Successful runs release them on `dlaExecDestroy`. If a join is still pending, synchronize and retry destruction.
 
+### Consuming an early group
+
+Use `dlaStreamWaitExecPrefix(consumer, exec, count)` for the first `count` tiles of a submitted launch. The count must increase, be positive and stay below the total tile count. Enqueue those consumers on the same stream before the next wait. This never retires the launch. A final `dlaStreamWaitExec` on that stream and a successful query or synchronization are still required. Each tile's writable dependency image is limited to 8 KiB.
+
 ### Changing programs on a queue
 
 Create one exec per physical core. Its original program occupies index zero. Add compatible modules before encoding. They can have different constants, including weights and lookup tables. They must use identical tensor shapes, ordered segment geometry, memory roles and dependency templates. Adding a module uploads its constants once. The queue, scratch and input and output allocations stay in place. Release the module with `dlaModuleUnload` after registration if it is no longer required.
@@ -103,6 +107,12 @@ compile 65536 4 1 B65536-S4-I1.dla identity
 compile 65536 4 2 B65536-S4-L2.dla
 out/check B65536-S4-L1.dla 1 5 2 B65536-S4-I1.dla B65536-S4-L2.dla
 ```
+
+### Different layouts on the same engine
+
+Call `dlaExecCreateOnQueue(&next, first, module, &cfg, input, output)` during idle setup for a different fixed layout or tile count. The core must match. Each execution has independent descriptors, scratch, dependency images and status storage. The queue remains live until the last execution is destroyed. Serialize setup on the host and use separate inputs and outputs when preparing work ahead.
+
+The first successful input record reserves the shared queue. Only that execution may extend its launch chain until `dlaExecQuery` or `dlaExecSynchronize` has retired it. An input record on a different execution returns `dlaErrorBusy` before any reset, signal or submission. Retire the previous owner and retry that record on the acquiring stream. The early prefix wait does not release the queue. Never retry a failed driver submission. The optional device test alternates single- and multi-tile executions, checks both ownership directions and uses the second execution after destroying the first.
 
 ### Preparing several modules
 

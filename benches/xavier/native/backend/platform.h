@@ -6,7 +6,7 @@ extern "C" {
 int xdla_alloc(void **memory, void **device, size_t bytes);
 void xdla_free(void *memory);
 int xdla_prepare(void **exec, dlaModule_t mod, const dlaExecConfig *cfg,
-                 void *input, void *output, dlaResetView *reset);
+                 void *input, void *output, dlaResetView *reset, void *sibling);
 void xdla_release(void *exec);
 int xdla_add(void *exec, dlaModule_t module, uint32_t *index);
 int xdla_select(void *exec, cudaStream_t stream, const uint32_t *indices, uint32_t count, int wait);

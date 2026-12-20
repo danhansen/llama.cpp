@@ -85,13 +85,16 @@ impl Schedule {
         // The device uses an unsigned greater-or-equal comparison. Never
         // wrap the ticket into a value satisfied by an old fence.
         let next = self.ticket.checked_add(1).ok_or(Error::State)?;
-        // The adapter rejects an unsupported or invalid stream before it
-        // queues anything. A CUDA failure can follow a queued reset kernel.
+        // Stream validation and queue contention fail before any device
+        // work. A CUDA failure can follow a queued reset kernel.
         // Do not release the control buffer or reuse this ticket then.
         let previous = self.phase;
         self.phase = Phase::Failed;
         if let Err(error) = submit(next) {
-            if matches!(error, Error::InvalidValue | Error::Unsupported) {
+            if matches!(
+                error,
+                Error::InvalidValue | Error::Unsupported | Error::Busy
+            ) {
                 self.phase = previous;
             }
             return Err(error);
@@ -177,6 +180,21 @@ mod tests {
         tiles: 9,
         group_size: 4,
     };
+    #[test]
+    fn busy_queue_preserves_armed_stream_and_ticket() {
+        let mut s = Schedule::new(CONFIG).unwrap();
+        s.acquire(7, |_| Ok(())).unwrap();
+        assert_eq!(s.record(7, |_| Err(Error::Busy)), Err(Error::Busy));
+        assert_eq!(s.record(8, |_| panic!()), Err(Error::Busy));
+        s.record(7, |ticket| {
+            assert_eq!(ticket, 1);
+            Ok(())
+        })
+        .unwrap();
+        s.submit(false, |_, _| Ok(())).unwrap();
+        s.join(7, |_| Ok(())).unwrap();
+        s.retire(|| Ok(())).unwrap();
+    }
     #[test]
     fn ordered_prefix_is_not_a_join() {
         let mut s = Schedule::new(CONFIG).unwrap();

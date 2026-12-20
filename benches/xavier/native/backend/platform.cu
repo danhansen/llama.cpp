@@ -3,6 +3,8 @@
 #include "registered.h"
 #include "dla_reset.cuh"
 #include <array>
+#include <atomic>
+#include <memory>
 #ifdef DLA_NVTX
 #include <nvtx3/nvToolsExt.h>
 #endif
@@ -71,6 +73,13 @@ struct Variant : Unique {
     std::vector<std::vector<nvdla_mem_handle>> table;
 };
 
+struct Run;
+struct EngineQueue : Unique {
+    Queue device;
+    std::atomic<Run *> active{nullptr};
+    explicit EngineQueue(unsigned core) : device(core) {}
+};
+
 struct Run : Unique {
     static constexpr uint32_t stripe = 128;
     static constexpr uint32_t pristine = 16384;
@@ -83,7 +92,8 @@ struct Run : Unique {
     // The reset image ends at the start of the status ring. Give each
     // writable copy the same extent. Reset only the actual vector count.
     static constexpr uint32_t stride = 8192;
-    Queue queue;
+    std::shared_ptr<EngineQueue> engine;
+    Queue &queue;
     Memory control;
     Pin sync, x, y;
     Event joined;
@@ -100,8 +110,9 @@ struct Run : Unique {
         return status_base + status_stride * slot;
     }
 
-    Run(dlaModule_t mod, const dlaExecConfig &cfg, Memory &input, Memory &output)
-        : queue(cfg.core), control(base + stride * cfg.tiles), sync(queue,control.io),
+    Run(dlaModule_t mod, const dlaExecConfig &cfg, Memory &input, Memory &output, Run *peer)
+        : engine(peer ? peer->engine : std::make_shared<EngineQueue>(cfg.core)),
+          queue(engine->device), control(base + stride * cfg.tiles), sync(queue,control.io),
           x(queue,input.io), y(queue,output.io), tiles(cfg.tiles), tile(tiles), tasks(tiles) {
         static_assert(MAX_NVDLA_TASKS_PER_SUBMIT >= 16);
         static_assert(pristine + stride <= status_base);
@@ -207,6 +218,12 @@ struct Run : Unique {
 
     int record(cudaStream_t s, uint32_t epoch, unsigned flags) {
         if (int rc = stream_status(s)) return rc;
+        // A peer may have a completely different tensor layout and tile
+        // count. Only the current execution can extend its stream chain.
+        // After a device error retain ownership, just like its live pins.
+        Run *idle = nullptr;
+        if (!engine->active.compare_exchange_strong(idle, this) && idle != this)
+            return dlaErrorBusy;
         if (flags == dlaDefault) {
             restore<<<(dlaResetCount(view)+127)/128,128,0,s>>>(view);
             check_cuda(cudaGetLastError(),"restore dependencies");
@@ -277,6 +294,8 @@ struct Run : Unique {
             const uint32_t status = control.io.observe(off+12) >> 16;
             require(timestamp && status == 0, "missing or unsuccessful task notification");
         }
+        Run *self = this;
+        require(engine->active.compare_exchange_strong(self, nullptr), "lost queue ownership");
         return dlaSuccess;
     }
 };
@@ -296,9 +315,12 @@ extern "C" int xdla_alloc(void **out, void **device, size_t bytes) {
 }
 extern "C" void xdla_free(void *m) { delete static_cast<Memory *>(m); }
 extern "C" int xdla_prepare(void **out, dlaModule_t mod, const dlaExecConfig *cfg, void *in,
-                            void *output, dlaResetView *view) {
+                            void *output, dlaResetView *view, void *sibling) {
     return protect([&] {
-        auto q = std::make_unique<Run>(mod,*cfg,*static_cast<Memory *>(in),*static_cast<Memory *>(output));
+        auto *peer = static_cast<Run *>(sibling);
+        if (peer && peer->queue.engine != cfg->core) return dlaErrorInvalidValue;
+        if (peer && peer->engine->active.load()) return dlaErrorBusy;
+        auto q = std::make_unique<Run>(mod,*cfg,*static_cast<Memory *>(in),*static_cast<Memory *>(output),peer);
         *view = q->view;
         *out = q.release();
         return dlaSuccess;

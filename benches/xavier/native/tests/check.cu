@@ -46,7 +46,7 @@ int main(int argc,char **argv) try {
     require(reset.tiles==tiles && reset.bytes>0 && dlaResetCount(reset)<=words,"reset extent");
     require(dlaExecSubmit(e)==dlaErrorState,"submit before record");
     require(dlaLaunchAsync(e,nullptr)==dlaErrorInvalidValue,"null stream");
-    unsigned launches=0;
+    unsigned launches=0,extra_jobs=0;
     for (unsigned k=0;k<12;k++,++launches) {
         const bool split=k%3!=0;
         const bool fused=k%3==2;
@@ -137,15 +137,60 @@ int main(int argc,char **argv) try {
         verify<<<words/256,256,0,consumer>>>(static_cast<const uint4*>(yp),nullptr,words,207,m.swap^1u,bad);
         check(cudaGetLastError());
         check(cudaStreamSynchronize(consumer));
+        // Alternate two layouts on the original physical queue. Keep
+        // their tensor storage independent and queue the second input
+        // before the previous layout is retired.
+        Module other(argv[6]);
+        dlaExecConfig single{core,1,1},wrong{core^1u,1,1};
+        dlaExec_t peer{};
+        dlaBuffer_t a{},b{};
+        check(dlaMalloc(&a,65536));
+        check(dlaMalloc(&b,65536));
+        void *ap{},*bp{};
+        check(dlaBufferGetDevicePointer(&ap,a));
+        check(dlaBufferGetDevicePointer(&bp,b));
+        require(dlaExecCreateOnQueue(&peer,nullptr,other.handle,&single,a,b)==dlaErrorInvalidValue && !peer,"null peer");
+        require(dlaExecCreateOnQueue(&peer,e,other.handle,&wrong,a,b)==dlaErrorInvalidValue && !peer,"wrong core");
+        check(dlaExecCreateOnQueue(&peer,e,other.handle,&single,a,b));
+        check(dlaFree(a));
+        check(dlaFree(b));
+        for(unsigned j=0;j<8;++j){
+            check(dlaStreamAcquireExec(producer,e,0));
+            fill<<<words/256,256,0,producer>>>(static_cast<uint4*>(xp),nullptr,words,300+j,
+                                              dlaResetView{},dlaResetView{});
+            check(cudaGetLastError());
+            check(dlaLaunchAsync(e,producer));
+            ++launches;
+            fill<<<16,256,0,consumer>>>(static_cast<uint4*>(ap),nullptr,4096,400+j,
+                                         dlaResetView{},dlaResetView{});
+            check(cudaGetLastError());
+            require(dlaLaunchAsync(peer,consumer)==dlaErrorBusy,"live layout");
+            verify<<<words/256,256,0,producer>>>(static_cast<const uint4*>(yp),nullptr,words,300+j,m.swap,bad);
+            check(cudaGetLastError());
+            check(cudaStreamSynchronize(producer));
+            check(dlaExecQuery(e));
+            if(j==7){
+                check(dlaExecDestroy(e));
+                e=nullptr;
+            }
+            check(dlaLaunchAsync(peer,consumer));
+            if(e)require(dlaExecRecordInput(e,producer,dlaDefault)==dlaErrorBusy,"active peer");
+            verify<<<16,256,0,consumer>>>(static_cast<const uint4*>(bp),nullptr,4096,400+j,other.swap,bad);
+            check(cudaGetLastError());
+            check(cudaStreamSynchronize(consumer));
+            check(dlaExecSynchronize(peer));
+            ++extra_jobs;
+        }
+        check(dlaExecDestroy(peer));
     }
     unsigned failures=0;
     check(cudaMemcpy(&failures,bad,sizeof(failures),cudaMemcpyDeviceToHost));
-    check(dlaExecDestroy(e));
+    if(e)check(dlaExecDestroy(e));
     check(cudaFree(bad));
     check(cudaStreamDestroy(consumer));
     check(cudaStreamDestroy(producer));
     require(!failures,"mismatched output vectors "+std::to_string(failures));
-    std::printf("PASS core=%u tiles=%u group=%u jobs=%u bytes=%zu\n",core,tiles,group,launches*tiles,launches*n);
+    std::printf("PASS core=%u tiles=%u group=%u jobs=%u bytes=%zu\n",core,tiles,group,launches*tiles+extra_jobs,launches*n+extra_jobs*size_t(65536));
     return 0;
 } catch (const std::exception &e) {
     std::fprintf(stderr,"check: %s\n",e.what());

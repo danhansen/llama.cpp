@@ -34,6 +34,7 @@ unsafe extern "C" {
         input: Raw,
         output: Raw,
         reset: *mut Reset,
+        sibling: Raw,
     ) -> c_int;
     fn xdla_release(exec: Raw);
     fn xdla_add(exec: Raw, module: *const c_void, index: *mut u32) -> c_int;
@@ -186,6 +187,31 @@ unsafe extern "C" fn dlaExecCreate(
     input: *const Buffer,
     output: *const Buffer,
 ) -> c_int {
+    // SAFETY: forward the caller's module and buffer lifetime guarantees.
+    unsafe { create_exec(None, out, module, config, input, output) }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn dlaExecCreateOnQueue(
+    out: *mut *mut Exec,
+    sibling: *mut Exec,
+    module: *const Handle,
+    config: *const Config,
+    input: *const Buffer,
+    output: *const Buffer,
+) -> c_int {
+    // SAFETY: the peer is a borrowed exec and never retained by Rust.
+    unsafe { create_exec(Some(sibling), out, module, config, input, output) }
+}
+
+unsafe fn create_exec(
+    sibling: Option<*mut Exec>,
+    out: *mut *mut Exec,
+    module: *const Handle,
+    config: *const Config,
+    input: *const Buffer,
+    output: *const Buffer,
+) -> c_int {
     status(|| {
         if out.is_null() {
             return Err(Error::InvalidValue);
@@ -207,6 +233,14 @@ unsafe extern "C" fn dlaExecCreate(
             return Err(Error::InvalidValue);
         }
         let layout = Layout::from(&m.module)?;
+        let queue_of = if let Some(peer) = sibling {
+            // SAFETY: the caller serializes access to the sibling during creation.
+            let other = unsafe { exec(peer)? };
+            other.retire(false)?;
+            other.queue
+        } else {
+            ptr::null_mut()
+        };
         let mut reset = Reset::default();
         let mut queue = ptr::null_mut();
         // SAFETY: platform copies all module metadata synchronously. Retain
@@ -219,6 +253,7 @@ unsafe extern "C" fn dlaExecCreate(
                 x.handle,
                 y.handle,
                 &mut reset,
+                queue_of,
             )
         })?;
         let exec = Exec {
