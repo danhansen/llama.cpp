@@ -3,6 +3,7 @@
 #include "common-reduce.cuh"
 #include "mm.cuh"
 #include "sm72-dense.cuh"
+#include "sm72-imma.cuh"
 #include "convert.cuh"
 #include "fp8.cuh"
 #include "unary.cuh"
@@ -607,7 +608,6 @@ static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
 }
 
 #if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-#include <mma.h>
 
 // Sixteen columns in SM72 WMMA order. For each 32-wide K group a lane
 // receives the 4 bytes for the lower and upper token, twice, in one LDG.128.
@@ -630,21 +630,6 @@ static bool sm72_imma_compiled(int cc) {
 #endif
 }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 720
-static __device__ __forceinline__ unsigned sm72_dense_codes(float4 v, float inv) {
-    const int x = __float2int_rn(v.x*inv), y = __float2int_rn(v.y*inv);
-    const int z = __float2int_rn(v.z*inv), w = __float2int_rn(v.w*inv);
-    unsigned r;
-    asm("cvt.pack.sat.s8.s32.b32 %0, %1, %2, 0;" : "=r"(r) : "r"(w), "r"(z));
-    asm("cvt.pack.sat.s8.s32.b32 %0, %1, %2, %0;" : "+r"(r) : "r"(y), "r"(x));
-    return r;
-}
-
-static __device__ __forceinline__ float sm72_dense_amax(float4 f) {
-    return fmaxf(fmaxf(fabsf(f.x),fabsf(f.y)),fmaxf(fabsf(f.z),fabsf(f.w)));
-}
-#endif
-
 template<int Group>
 static __global__ void sm72_dense_pack(
         const float4 * __restrict__ x, sm72_dense_inputs * __restrict__ tmp, int blocks, int n) {
@@ -657,7 +642,7 @@ static __global__ void sm72_dense_pack(
     const float4 zero = make_float4(0.f,0.f,0.f,0.f);
     const float4 a = t < n ? x[base] : zero;
     const float4 b = t < n ? x[base+32] : zero;
-    float l = sm72_dense_amax(a), h = sm72_dense_amax(b);
+    float l = sm72_amax4(a), h = sm72_amax4(b);
     if constexpr (Group == 256) {
         l = fmaxf(l,h);
 #pragma unroll
@@ -670,8 +655,8 @@ static __global__ void sm72_dense_pack(
             h = fmaxf(h,__shfl_xor_sync(0xffffffffu,h,i));
         }
     }
-    const unsigned low = sm72_dense_codes(a,l ? __fdiv_rn(127.f,l) : 0.f);
-    const unsigned high = sm72_dense_codes(b,h ? __fdiv_rn(127.f,h) : 0.f);
+    const unsigned low = sm72_pack4_rn(a,l ? __fdiv_rn(127.f,l) : 0.f);
+    const unsigned high = sm72_pack4_rn(b,h ? __fdiv_rn(127.f,h) : 0.f);
     // Pair adjacent four-byte words inside each 32-value group. The
     // identical reordering on both sides leaves the integer dot product
     // unchanged and lets each lane read two weight words at a time.
@@ -704,19 +689,6 @@ static __global__ void sm72_dense_pack(
 }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 720
-using sm72_dense_acc = nvcuda::wmma::fragment<nvcuda::wmma::accumulator,16,16,16,int>;
-
-static __device__ __forceinline__ void sm72_dense_mma(
-        sm72_dense_acc & c, unsigned w0, unsigned w1, unsigned x0, unsigned x1) {
-    using namespace nvcuda::wmma;
-    fragment<matrix_a,16,16,16,signed char,row_major> a;
-    fragment<matrix_b,16,16,16,signed char,col_major> b;
-    static_assert(a.num_elements==8 && b.num_elements==8 && sm72_dense_acc::num_elements==8);
-    memcpy(a.x,&w0,4); memcpy(a.x+4,&w1,4);
-    memcpy(b.x,&x0,4); memcpy(b.x+4,&x1,4);
-    mma_sync(c,a,b,c);
-}
-
 static __device__ __forceinline__ float sm72_dense_lane(float4 f, int j) {
     return j==0 ? f.x : j==1 ? f.y : j==2 ? f.z : f.w;
 }
@@ -739,10 +711,10 @@ static __device__ __forceinline__ float2 sm72_dense_dm(uint4 h, int g) {
 }
 
 template<int Shift>
-static __device__ __forceinline__ void sm72_dense_32(sm72_dense_acc & acc, uint4 w, uint4 x) {
+static __device__ __forceinline__ void sm72_dense_32(sm72_acc8 & acc, uint4 w, uint4 x) {
     constexpr unsigned mask = 0x0f0f0f0fu;
-    sm72_dense_mma(acc,(w.x>>Shift)&mask,(w.z>>Shift)&mask,x.x,x.z);
-    sm72_dense_mma(acc,(w.y>>Shift)&mask,(w.w>>Shift)&mask,x.y,x.w);
+    sm72_imma_k16(acc,(w.x>>Shift)&mask,(w.z>>Shift)&mask,x.x,x.z);
+    sm72_imma_k16(acc,(w.y>>Shift)&mask,(w.w>>Shift)&mask,x.y,x.w);
 }
 
 static __device__ __forceinline__ uint4 sm72_dense_words(const unsigned * a, const unsigned * b, int pair) {
@@ -775,7 +747,7 @@ static __global__ void __launch_bounds__(128,Resident) sm72_dense_imma(
             // With one activation gain per 256 values, keep the dot
             // products in integer registers until the block is complete.
             float partial[Tiles][8] = {};
-            sm72_dense_acc acc[Tiles];
+            sm72_acc8 acc[Tiles];
 #pragma unroll
             for (int t=0; t<Tiles; ++t) {
                 nvcuda::wmma::fill_fragment(acc[t],0);
@@ -830,7 +802,7 @@ static __global__ void __launch_bounds__(128,Resident) sm72_dense_imma(
                     const auto & inp=x[t*blocks+j];
                     const float4 dx=inp.scale[d][p], sum=inp.sum[d][p];
                     const uint4 codes=inp.x[d][lane];
-                    sm72_dense_acc acc;
+                    sm72_acc8 acc;
                     nvcuda::wmma::fill_fragment(acc,0);
                     if (d&1) sm72_dense_32<4>(acc,raw,codes);
                     else     sm72_dense_32<0>(acc,raw,codes);
@@ -1013,7 +985,7 @@ static __device__ __forceinline__ float sm72_v_float(int v) {
 template<int Shift,int Convert>
 static __device__ __forceinline__ void sm72_v_group(
         const uint4 raw, const uint4 codes, const float4 scale, float * partial) {
-    sm72_dense_acc acc;
+    sm72_acc8 acc;
     nvcuda::wmma::fill_fragment(acc,Convert==1 ? sm72_v_bias : 0);
     sm72_dense_32<Shift>(acc,raw,codes);
 #pragma unroll
@@ -1140,7 +1112,7 @@ static __global__ void __launch_bounds__(128, Residency) sm72_resident_batch(
 #pragma unroll 1
     for (int j = 0; j < blocks; ++j) {
         const uint4 * codes = table + (tile*blocks+j)*sm72_t_size<15>::words;
-        sm72_dense_acc acc[Tiles];
+        sm72_acc8 acc[Tiles];
 #pragma unroll
         for (int t = 0; t < Tiles; ++t) {
             nvcuda::wmma::fill_fragment(acc[t], 0);
@@ -1451,7 +1423,7 @@ static __global__ void sm72_lt_inputs(const float4 * __restrict__ src, unsigned 
     const float4 *x=src+min(valid-1,row)*(k/4);
     float cap=0.f;
     if (row<valid) {
-        for (int j=t;j<k/4;j+=256) cap=fmaxf(cap,sm72_dense_amax(x[j]));
+        for (int j=t;j<k/4;j+=256) cap=fmaxf(cap,sm72_amax4(x[j]));
     }
 #pragma unroll
     for (int j=16;j>0;j>>=1) cap=fmaxf(cap,__shfl_xor_sync(0xffffffffu,cap,j));
@@ -1469,7 +1441,7 @@ static __global__ void sm72_lt_inputs(const float4 * __restrict__ src, unsigned 
         } else {
             pos=(j/8*n+(row&~7))*8+((row%2)*8+j%8)*4+(row%8/2);
         }
-        out[pos]=row<valid ? sm72_dense_codes(x[j],inv) : 0u;
+        out[pos]=row<valid ? sm72_pack4_rn(x[j],inv) : 0u;
     }
 #endif
 }
@@ -1491,7 +1463,7 @@ static __global__ void __launch_bounds__(Threads) sm72_lt_cache(
     for (int i=0;i<Iterations;++i) {
         const int j=i*Threads+t;
         v[i]=row<valid && j<k/4 ? src[row*(k/4)+j] : make_float4(0,0,0,0);
-        cap=fmaxf(cap,sm72_dense_amax(v[i]));
+        cap=fmaxf(cap,sm72_amax4(v[i]));
     }
 #pragma unroll
     for (int j=16;j>0;j>>=1) cap=fmaxf(cap,__shfl_xor_sync(0xffffffffu,cap,j));
@@ -1507,7 +1479,7 @@ static __global__ void __launch_bounds__(Threads) sm72_lt_cache(
         const int j=i*Threads+t;
         if (j<k/4) {
             const int pos=(j/8*n+(row&~7))*8+((row%2)*8+j%8)*4+(row%8/2);
-            out[pos]=sm72_dense_codes(v[i],inv);
+            out[pos]=sm72_pack4_rn(v[i],inv);
         }
     }
 #endif
@@ -1533,7 +1505,7 @@ static __global__ void __launch_bounds__(Threads) sm72_lt_quad(
             const int token=row+2*r;
             const float4 p=token<valid && j<k/4 ? src[token*(k/4)+j] : make_float4(0,0,0,0);
             v[i][r]=p;
-            cap[r]=fmaxf(cap[r],sm72_dense_amax(p));
+            cap[r]=fmaxf(cap[r],sm72_amax4(p));
         }
     }
 #pragma unroll
@@ -1557,8 +1529,8 @@ static __global__ void __launch_bounds__(Threads) sm72_lt_quad(
         const int j=i*Threads+t;
         if (j<k/4) {
             const int pos=(j/8*n+(row&~7))*2+(row%2)*8+j%8;
-            out[pos]=make_uint4(sm72_dense_codes(v[i][0],inv[0]),sm72_dense_codes(v[i][1],inv[1]),
-                                sm72_dense_codes(v[i][2],inv[2]),sm72_dense_codes(v[i][3],inv[3]));
+            out[pos]=make_uint4(sm72_pack4_rn(v[i][0],inv[0]),sm72_pack4_rn(v[i][1],inv[1]),
+                                sm72_pack4_rn(v[i][2],inv[2]),sm72_pack4_rn(v[i][3],inv[3]));
         }
     }
 #endif
@@ -1584,7 +1556,7 @@ static __global__ void __launch_bounds__(Threads) sm72_residual_pack(
         const int j = t + i*Threads;
         const float4 x = r < valid && j < k/4 ? src[r*(k/4)+j] : make_float4(0,0,0,0);
         values[i] = x;
-        top = fmaxf(top, sm72_dense_amax(x));
+        top = fmaxf(top, sm72_amax4(x));
         ss += x.x*x.x + x.y*x.y + x.z*x.z + x.w*x.w;
     }
     top = block_reduce<block_reduce_method::MAX, Threads>(top, peaks);
@@ -1643,7 +1615,7 @@ static __global__ void __launch_bounds__(Threads) sm72_residual_pack(
                 x = make_float4(v[0],v[1],v[2],v[3]);
             }
             const int offset = (j/8*n + (r&~7))*8 + ((r%2)*8+j%8)*4 + r%8/2;
-            out[offset] = sm72_dense_codes(x, inv);
+            out[offset] = sm72_pack4_rn(x, inv);
         }
     }
 #endif
@@ -1801,7 +1773,7 @@ static __global__ void __launch_bounds__(1024) sm72_rms_pack(
             const float4 u = make_float4(scale*f.x*a.x, scale*f.y*a.y, scale*f.z*a.z, scale*f.w*a.w);
             y[offset+i] = u;
             v[j] = u;
-            top = fmaxf(top, sm72_dense_amax(u));
+            top = fmaxf(top, sm72_amax4(u));
         }
     }
     top = block_reduce<block_reduce_method::MAX, 1024>(top, maxima);
@@ -1812,7 +1784,7 @@ static __global__ void __launch_bounds__(1024) sm72_rms_pack(
         const int i = tid + j*1024;
         if (i < k/4) {
             const int pos = (i/8*n+(r&~7))*8+((r%2)*8+i%8)*4+(r%8/2);
-            codes[pos] = r < valid ? sm72_dense_codes(v[j], inv) : 0u;
+            codes[pos] = r < valid ? sm72_pack4_rn(v[j], inv) : 0u;
         }
     }
 #endif

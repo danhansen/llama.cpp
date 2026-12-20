@@ -4,6 +4,7 @@
 #include "quantize.cuh"
 #include "mmid.cuh"
 #include "sm72-moe.cuh"
+#include "sm72-imma.cuh"
 #include "unary.cuh"
 #include <cstdlib>
 
@@ -168,22 +169,6 @@ static __global__ void __launch_bounds__(128, 3) sm72_merged_mma(
 #endif
 
 #if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-#include <mma.h>
-// Native signed INT8 IMMA on Xavier. The lane mapping is specific to
-// SM72 and is checked by check_imma.cu on this pinned CUDA 12.6 build.
-static __device__ __forceinline__ unsigned sm72_pack4_rn(float4 a, float inv) {
-    const int x=__float2int_rn(a.x*inv), y=__float2int_rn(a.y*inv);
-    const int z=__float2int_rn(a.z*inv), w=__float2int_rn(a.w*inv);
-    unsigned p;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 720
-    asm("cvt.pack.sat.s8.s32.b32 %0, %1, %2, 0;" : "=r"(p) : "r"(w),"r"(z));
-    asm("cvt.pack.sat.s8.s32.b32 %0, %1, %2, %0;" : "+r"(p) : "r"(y),"r"(x));
-#else
-    p=(x&255u) | (y&255u)<<8 | (z&255u)<<16 | (w&255u)<<24;
-#endif
-    return p;
-}
-
 // One group of 8 lanes quantizes one 32-value block. Coalesce two
 // successive 16-wide fragments into one uint2 load per lane. Q5 needs
 // both d and d*sum(q), Q6 only d. Scales remain F32.
@@ -196,7 +181,7 @@ static __global__ void sm72_imma_token(
     if (col>=n) return;
     const int source=src_map?src_map[col]:col;
     const float4 v=x[source*(k/4)+i];
-    float a=fmaxf(fmaxf(fabsf(v.x),fabsf(v.y)),fmaxf(fabsf(v.z),fabsf(v.w)));
+    float a=sm72_amax4(v);
 #pragma unroll
     for(int l=4;l>=1;l/=2)a=fmaxf(a,__shfl_xor_sync(0xffffffffu,a,l,8));
     const unsigned b=sm72_pack4_rn(v,a==0.f?0.f:__fdiv_rn(127.f,a));
@@ -286,7 +271,7 @@ static __global__ void sm72_imma_quantize(
     const int col=pair+high*8+16*(blockIdx.y%parts);
     const int source=src_map[min(spec.col_low+col,spec.col_high-1)];
     const float4 v=x[source*(k/4)+blockIdx.x*8+lane%8];
-    float a=fmaxf(fmaxf(fabsf(v.x),fabsf(v.y)),fmaxf(fabsf(v.z),fabsf(v.w)));
+    float a=sm72_amax4(v);
 #pragma unroll
     for(int l=4;l>=1;l/=2)a=fmaxf(a,__shfl_xor_sync(0xffffffffu,a,l,8));
     const unsigned b=sm72_pack4_rn(v,a==0.f?0.f:__fdiv_rn(127.f,a));
@@ -363,20 +348,6 @@ static __device__ __forceinline__ sm72_meta sm72_unpack_meta(const W &b) {
     return {u.y,d,u.z,m,__half2float(__ushort_as_half(u.x&0xffffu)),
                         __half2float(__ushort_as_half(u.x>>16))};
 }
-
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 720
-using sm72_acc8 = nvcuda::wmma::fragment<nvcuda::wmma::accumulator,16,16,16,int>;
-static __device__ __forceinline__ void sm72_imma_k16(sm72_acc8 &acc,
-        unsigned a0,unsigned a1,unsigned b0,unsigned b1) {
-    using namespace nvcuda::wmma;
-    fragment<matrix_a,16,16,16,signed char,row_major> a;
-    fragment<matrix_b,16,16,16,signed char,col_major> b;
-    static_assert(a.num_elements==8 && b.num_elements==8 && sm72_acc8::num_elements==8);
-    memcpy(a.x,&a0,4); memcpy(a.x+4,&a1,4);
-    memcpy(b.x,&b0,4); memcpy(b.x+4,&b1,4);
-    mma_sync(acc,a,b,acc);
-}
-#endif
 
 template<typename W,int J,bool Pair,bool QuantOut=false,bool NextOffset=false>
 static __global__ void __launch_bounds__(128,3) sm72_imma_moe(
