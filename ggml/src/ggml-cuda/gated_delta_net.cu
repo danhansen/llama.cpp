@@ -585,13 +585,13 @@ gated_delta_net_cuda(const T *     q,
             return;
         }
         if constexpr (history) {
-            sm72_replay_store(state+col*S_v, s_shard, lane_in_col);
-            return;
-        }
+            sm72_replay_store(state + col*S_v, s_shard, lane_in_col);
+        } else {
 #pragma unroll
-        for (int r = 0; r < rows_per_lane; r++) {
-            const int i          = r * lanes_per_col + lane_in_col;
-            state[col * S_v + i] = s_shard[r];
+            for (int r = 0; r < rows_per_lane; r++) {
+                const int i          = r * lanes_per_col + lane_in_col;
+                state[col * S_v + i] = s_shard[r];
+            }
         }
     }
 }
