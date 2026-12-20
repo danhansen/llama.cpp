@@ -734,7 +734,9 @@ To try staging keys and values together in the four-query prefill kernel, set `G
 
 Use `GGML_CUDA_SM72_VERIFY_STAGE_KV=1` for the corresponding 16-query verifier experiment. The two staging switches are independent.
 
-With `GGML_CUDA_SM72_GQA=4`, try `GGML_CUDA_SM72_PARTIAL_KV=8192` to limit the number of keys in each FP16 value reduction. The limit must be a multiple of 256 from 1,024 through 16,384. It applies only when there are more keys than the limit. The output of each partition carries its own maximum and denominator into the FP32 stream-K reduction. Query tiles share a reusable workspace of at most 96 MiB. Unsupported dimensions or workspace requirements fall back to the existing dispatch. Zero leaves this experiment disabled.
+With `GGML_CUDA_SM72_GQA=4`, try `GGML_CUDA_SM72_PARTIAL_KV=8192` to limit the number of keys in each FP16 value reduction. The limit must be a multiple of 256 from 1,024 through 16,384. It applies only when there are more keys than the limit. The output of each partition carries its own maximum and denominator into the FP32 stream-K reduction. Zero leaves this experiment disabled.
+
+One bounded attention operation requests up to 96 MiB of scratch from its CUDA stream's pool and reuses it across query batches. Unsupported shapes and splits that cannot fit one query tile for every KV head fall back to the existing dispatch. The 96 MiB cap applies to this request only. With CUDA virtual memory management (VMM), the pool maps additional pages as needed and retains them for reuse. The legacy allocator adds about 5% to new allocations and may cache several sizes. Check the backend's VMM setting and measure retained memory after varying context and query lengths before sizing the KV cache.
 
 Add `GGML_CUDA_SM72_SPLIT_MAJOR=1` in a separate process to group neighbouring query tiles by key partition. This changes the scheduling order in the bounded path. Metadata and partial results keep the original tile and split indices, so the FP32 reduction order is unchanged. Compare complete output matrices at the same partition limit before timing the model.
 
