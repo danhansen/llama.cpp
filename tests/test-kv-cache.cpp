@@ -4,6 +4,7 @@
 #include "models/qwen4exp-ple.h"
 
 #include <algorithm>
+#include <limits>
 #include <numeric>
 #include <string>
 #include <vector>
@@ -227,6 +228,51 @@ int main() {
                 GGML_ASSERT(shared.get_v_scale(0) == source.get_v_scale(2));
                 GGML_ASSERT(shared.get_k_scale(1) == nullptr);
                 GGML_ASSERT(shared.get_v_scale(1) == nullptr);
+            }
+        }
+    }
+
+    // A shifted position plus the mask reuse margin can exceed INT32_MAX.
+    // Both the scalar fallback and the membership bits must expose each new key.
+    for (uint32_t capacity : { 64u, 4096u }) {
+        std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+        init_model(*model, 1);
+        llama_kv_cache kv(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                false, false, true, capacity, 1, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+
+        llama_seq_id   seq = 0;
+        llama_seq_id * ids[] = { &seq, &seq, &seq };
+        int32_t        counts[] = { 1, 1, 1 };
+        llama_pos      pos[] = { 0, 1, 2 };
+        llama_ubatch ubatch = {};
+        ubatch.n_tokens = ubatch.n_seq_tokens = 3;
+        ubatch.n_seqs   = ubatch.n_seqs_unq   = 1;
+        ubatch.n_pos      = 1;
+        ubatch.pos        = pos;
+        ubatch.n_seq_id   = counts;
+        ubatch.seq_id     = ids;
+        ubatch.seq_id_unq = &seq;
+
+        const auto slot = kv.find_slot(ubatch, false);
+        GGML_ASSERT(!slot.empty());
+        kv.apply_ubatch(slot, ubatch);
+        const llama_pos shift = std::numeric_limits<llama_pos>::max() - 3;
+        kv.seq_add(seq, -1, -1, shift);
+        for (auto & p : pos) {
+            p += shift;
+        }
+
+        ggml_context_ptr ctx(ggml_init({ 4096, nullptr, true }));
+        llm_attn_mask mask;
+        mask.n_kv = capacity;
+        mask.raw = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, capacity, ubatch.n_tokens);
+        ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), ggml_backend_cpu_buffer_type()));
+        GGML_ASSERT(buf);
+        kv.set_input_attn_mask(mask, &ubatch, true);
+        const auto * data = static_cast<const float *>(mask.raw->data);
+        for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+            for (uint32_t j = 0; j < ubatch.n_tokens; ++j) {
+                GGML_ASSERT(data[i*capacity + slot.idxs[0][j]] == (j <= i ? 0.f : -std::numeric_limits<float>::infinity()));
             }
         }
     }

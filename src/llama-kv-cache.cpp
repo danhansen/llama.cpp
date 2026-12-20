@@ -1805,7 +1805,7 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
                     prev = true;
                 } else {
                     idxs.clear();
-                    idxs.reserve(ubatch->n_tokens + n_swa + 32);
+                    idxs.reserve(std::min<int64_t>(n_kv, int64_t(ubatch->n_tokens) + n_swa + 32));
 
                     seq_srct[seq_id] = i;
                 }
@@ -1843,7 +1843,7 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
                 if (!alibi) {
                     if (!prev) {
                         // record all cells for which: p0 >= seq_pos_min[seq_id] - n_swa - 32
-                        if (p0 + (int32_t) (n_swa + 32) >= seq_pos_min[seq_id]) {
+                        if (int64_t(p0) + n_swa + 32 >= seq_pos_min[seq_id]) {
                             idxs.push_back(c);
                         }
                     }
