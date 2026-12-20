@@ -103,3 +103,30 @@ compile 65536 4 1 B65536-S4-I1.dla identity
 compile 65536 4 2 B65536-S4-L2.dla
 out/check B65536-S4-L1.dla 1 5 2 B65536-S4-I1.dla B65536-S4-L2.dla
 ```
+
+### Preparing several modules
+
+The optional [C++17 loader](include/dla_prefetch.hpp) opens trusted, immutable regular files and parses them using a bounded set of CPU workers. Each reader materializes and fingerprints the program before releasing its private input mapping. Supply an expected fingerprint for each file to check program identity. Files must stay unchanged during loading. A truncated mapped file can fault the process.
+
+```cpp
+#include "dla_prefetch.hpp"
+
+// Each entry holds a file name and an optional expected fingerprint.
+// Four readers prepare up to eight images in total, including ready ones.
+tegra_dla::ModuleQueue queue(std::move(files), 4, 8);
+for (uint32_t &index : indices) {
+    auto module = queue.take();
+    check(dlaExecAddModule(&index, exec, module.get()));
+}
+```
+
+Set the reader count to zero for synchronous loading. The queue has one consumer and returns modules in the original order. A worker error aborts the queue with an exception. Destruction joins every worker and frees unclaimed modules. Handles returned by `take()` can outlive the queue. Include the largest images, retained handles and device allocations in the memory budget. Account for the size of each outstanding file when setting the window.
+
+Keep device setup and registration on the owner of each exec. A pair of independent execs can install their private constants at the same time. Create the execs and establish shared input ownership before that parallel step. Join both owners before starting inference.
+
+The [host test](tests/prefetch.cpp) checks order, optional identity checks, invalid paths, early destruction and serial loading. Build the CPU library as above and supply two different locally generated fixtures.
+
+```bash
+c++ -std=c++17 -O2 -pthread -Iinclude tests/prefetch.cpp target/release/libtegra_dla.a -ldl -lm -o target/prefetch
+target/prefetch B65536-S4-L1.dla B65536-S4-L2.dla
+```
