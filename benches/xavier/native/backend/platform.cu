@@ -112,7 +112,7 @@ struct Run : Unique {
         return status_base + status_stride * slot;
     }
 
-    Run(dlaModule_t mod, const dlaExecConfig &cfg, Memory &input, Memory &output, Run *peer)
+    Run(dlaModule_t mod, const dlaExecConfig &cfg, Memory &input, Memory &output, Run *peer, uint32_t input_slots)
         : engine(peer ? peer->engine : std::make_shared<EngineQueue>(cfg.core)),
           queue(engine->device), control(base + stride * cfg.tiles), sync(queue,control.io),
           x(queue,input.io), y(queue,output.io), tiles(cfg.tiles), tile(tiles), tasks(tiles) {
@@ -149,9 +149,12 @@ struct Run : Unique {
                 address.handle = pins.back()->id();
                 descriptors.remember(i,s,address.handle);
             }
-            for (auto &t : tile) {
-                t.addresses.push_back(address);
-                address.offset += step;
+            // Reuse only the input segment. Scratch ordering, outputs,
+            // fences and mutable dependency images retain their old stride.
+            for (unsigned i=0; i<tiles; ++i) {
+                auto slot = address;
+                slot.offset += (s.flags == 5 ? i % input_slots : i) * step;
+                tile[i].addresses.push_back(slot);
             }
         }
         require(view.bytes != 0, "missing dependency image");
@@ -325,13 +328,14 @@ extern "C" int xdla_alloc(void **out, void **device, size_t bytes) {
     });
 }
 extern "C" void xdla_free(void *m) { delete static_cast<Memory *>(m); }
-extern "C" int xdla_prepare(void **out, dlaModule_t mod, const dlaExecConfig *cfg, void *in,
-                            void *output, dlaResetView *view, void *sibling) {
+extern "C" int xdla_prepare_slots(void **out, dlaModule_t mod, const dlaExecConfig *cfg, void *in,
+                                  void *output, dlaResetView *view, void *sibling, uint32_t input_slots) {
     return protect([&] {
+        if (!input_slots || cfg->tiles % input_slots) return dlaErrorInvalidValue;
         auto *peer = static_cast<Run *>(sibling);
         if (peer && peer->queue.engine != cfg->core) return dlaErrorInvalidValue;
         if (peer && peer->engine->active.load()) return dlaErrorBusy;
-        auto q = std::make_unique<Run>(mod,*cfg,*static_cast<Memory *>(in),*static_cast<Memory *>(output),peer);
+        auto q = std::make_unique<Run>(mod,*cfg,*static_cast<Memory *>(in),*static_cast<Memory *>(output),peer,input_slots);
         *view = q->view;
         *out = q.release();
         return dlaSuccess;

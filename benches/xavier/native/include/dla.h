@@ -48,6 +48,13 @@ dlaError_t dlaExecCreate(dlaExec_t *out, dlaModule_t module, const dlaExecConfig
 // The new exec retains the queue independently of the original handle.
 dlaError_t dlaExecCreateOnQueue(dlaExec_t *out, dlaExec_t sibling, dlaModule_t module,
                                 const dlaExecConfig *config, dlaBuffer_t input, dlaBuffer_t output);
+// Bind tile i to input slot (i % inputSlots). The positive slot count
+// must divide config.tiles. All output, dependency and status slots stay
+// distinct. A null sibling creates a queue, otherwise use an idle sibling.
+// Keep every input immutable until the final wait, including prefix users.
+dlaError_t dlaExecCreateWithInputReuse(dlaExec_t *out, dlaExec_t sibling, dlaModule_t module,
+                                       const dlaExecConfig *config, dlaBuffer_t input,
+                                       dlaBuffer_t output, uint32_t inputSlots);
 dlaError_t dlaExecDestroy(dlaExec_t exec);
 dlaError_t dlaExecQuery(dlaExec_t exec);
 dlaError_t dlaExecSynchronize(dlaExec_t exec);

@@ -129,6 +129,22 @@ Call `dlaExecCreateOnQueue(&next, first, module, &cfg, input, output)` during id
 
 The first successful input record reserves the shared queue. Only that execution may extend its launch chain until `dlaExecQuery` or `dlaExecSynchronize` has retired it. An input record on a different execution returns `dlaErrorBusy` before any reset, signal or submission. Retire the previous owner and retry that record on the acquiring stream. The early prefix wait does not release the queue. Never retry a failed driver submission. The optional device test alternates single- and multi-tile executions, checks both ownership directions and uses the second execution after destroying the first.
 
+### Sharing one activation across multiple projections
+
+Use `dlaExecCreateWithInputReuse` when several projections consume the same input on one engine. For example, six tiles can read two CHW32 tensors in the order 0, 1, 0, 1, 0, 1. This lets the CUDA producer write just two inputs.
+
+```cpp
+const dlaExecConfig cfg{core, 6, 6};
+dlaExec_t projection{};
+check(dlaExecCreateWithInputReuse(&projection, sibling, module, &cfg, input, output, 2));
+```
+
+The last argument is the number of distinct contiguous input slots. It must be positive and divide the tile count. The input buffer must fit that many complete tensors. The output buffer must fit **all six** tensors in this example. Tile `i` reads slot `i % inputSlots` and writes output slot `i`. The layout is fixed when the execution is created. Pass a null sibling to create a queue or an idle execution on the same core to share its queue.
+
+Each tile retains independent dependency and status records. Reset every tile even if only a few inputs are being written. When using `dlaResetInProducer`, launch enough CUDA threads to cover `dlaResetCount(view)`. A prefix wait makes only the corresponding outputs available. Keep the inputs immutable through the **final** wait. The per-tile module indices follow execution order as usual.
+
+Rebuild the Rust archive and platform object together. The original constructors keep their one-input-per-tile behavior. Run `out/reuse FIRST.dla SECOND.dla CORE` with the same two compatible test fixtures used for `out/check`. The two modules must have different transformations. The test checks the prefix and full outputs after rotating the module selections and inputs.
+
 ### Preparing several modules
 
 The optional [C++17 loader](include/dla_prefetch.hpp) opens trusted, immutable regular files and parses them using a bounded set of CPU workers. Each reader materializes and fingerprints the program before releasing its private input mapping. Supply an expected fingerprint for each file to check program identity. Files must stay unchanged during loading. A truncated mapped file can fault the process.

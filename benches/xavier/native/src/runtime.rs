@@ -27,7 +27,7 @@ struct Reset {
 unsafe extern "C" {
     fn xdla_alloc(out: *mut Raw, gpu: *mut Raw, bytes: usize) -> c_int;
     fn xdla_free(memory: Raw);
-    fn xdla_prepare(
+    fn xdla_prepare_slots(
         out: *mut Raw,
         module: *const c_void,
         cfg: *const Config,
@@ -35,6 +35,7 @@ unsafe extern "C" {
         output: Raw,
         reset: *mut Reset,
         sibling: Raw,
+        input_slots: u32,
     ) -> c_int;
     fn xdla_release(exec: Raw);
     fn xdla_add(exec: Raw, module: *const c_void, index: *mut u32) -> c_int;
@@ -188,7 +189,7 @@ unsafe extern "C" fn dlaExecCreate(
     output: *const Buffer,
 ) -> c_int {
     // SAFETY: forward the caller's module and buffer lifetime guarantees.
-    unsafe { create_exec(None, out, module, config, input, output) }
+    unsafe { create_exec(None, out, module, config, input, output, None) }
 }
 
 #[unsafe(no_mangle)]
@@ -201,7 +202,23 @@ unsafe extern "C" fn dlaExecCreateOnQueue(
     output: *const Buffer,
 ) -> c_int {
     // SAFETY: the peer is a borrowed exec and never retained by Rust.
-    unsafe { create_exec(Some(sibling), out, module, config, input, output) }
+    unsafe { create_exec(Some(sibling), out, module, config, input, output, None) }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn dlaExecCreateWithInputReuse(
+    out: *mut *mut Exec,
+    sibling: *mut Exec,
+    module: *const Handle,
+    config: *const Config,
+    input: *const Buffer,
+    output: *const Buffer,
+    input_slots: u32,
+) -> c_int {
+    let peer = (!sibling.is_null()).then_some(sibling);
+    // SAFETY: as for the other constructors, the caller owns valid buffers,
+    // serializes access to any peer, and supplies fresh output storage.
+    unsafe { create_exec(peer, out, module, config, input, output, Some(input_slots)) }
 }
 
 unsafe fn create_exec(
@@ -211,6 +228,7 @@ unsafe fn create_exec(
     config: *const Config,
     input: *const Buffer,
     output: *const Buffer,
+    slots: Option<u32>,
 ) -> c_int {
     status(|| {
         if out.is_null() {
@@ -225,10 +243,15 @@ unsafe fn create_exec(
         let x = &unsafe { input.as_ref() }.ok_or(Error::InvalidValue)?.0;
         let y = &unsafe { output.as_ref() }.ok_or(Error::InvalidValue)?.0;
         let schedule = Schedule::new(*cfg)?;
-        let n = cfg.tiles as usize;
+        let input_slots = slots.unwrap_or(cfg.tiles);
         if Arc::ptr_eq(x, y)
-            || n * m.module.input.bytes as usize > x.size
-            || n * m.module.output.bytes as usize > y.size
+            || !schedule.fits_slots(
+                input_slots,
+                m.module.input.bytes,
+                m.module.output.bytes,
+                x.size,
+                y.size,
+            )
         {
             return Err(Error::InvalidValue);
         }
@@ -246,7 +269,7 @@ unsafe fn create_exec(
         // SAFETY: platform copies all module metadata synchronously. Retain
         // both allocations through queue teardown and unpin.
         backend(unsafe {
-            xdla_prepare(
+            xdla_prepare_slots(
                 &mut queue,
                 module.cast(),
                 cfg,
@@ -254,6 +277,7 @@ unsafe fn create_exec(
                 y.handle,
                 &mut reset,
                 queue_of,
+                input_slots,
             )
         })?;
         let exec = Exec {

@@ -41,6 +41,21 @@ impl Schedule {
             phase: Phase::Idle,
         })
     }
+    // Each group may reread the same immutable activation slots. Count
+    // outputs against all tiles because later work can overlap their users.
+    pub(crate) fn fits_slots(
+        &self,
+        slots: u32,
+        input_bytes: u32,
+        output_bytes: u32,
+        input_capacity: usize,
+        output_capacity: usize,
+    ) -> bool {
+        slots != 0
+            && self.config.tiles.is_multiple_of(slots)
+            && slots as usize * input_bytes as usize <= input_capacity
+            && self.config.tiles as usize * output_bytes as usize <= output_capacity
+    }
     pub fn retire(&mut self, poll: impl FnOnce() -> Result<()>) -> Result<()> {
         match self.phase {
             Phase::Idle => Ok(()),
@@ -340,6 +355,19 @@ mod tests {
             assert_eq!(s.retire(|| panic!()), Err(Error::State));
             assert!(!s.can_record(2));
             assert_eq!(s.acquire(2, |_| panic!()), Err(Error::State));
+        }
+    }
+    #[test]
+    fn repeated_inputs_have_independent_outputs() {
+        let s = Schedule::new(Config { tiles: 6, ..CONFIG }).unwrap();
+        for slots in [1, 2, 3, 6] {
+            let size = slots as usize * 1024;
+            assert!(s.fits_slots(slots, 1024, 512, size, 3072));
+            assert!(!s.fits_slots(slots, 1024, 512, size - 1, 3072));
+            assert!(!s.fits_slots(slots, 1024, 512, size, 3071));
+        }
+        for bad in [0, 4, 5, 7, u32::MAX] {
+            assert!(!s.fits_slots(bad, 1024, 512, usize::MAX, usize::MAX));
         }
     }
     #[test]
