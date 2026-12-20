@@ -2391,6 +2391,31 @@ static bool sm72_try_product(ggml_backend_cuda_context & ctx, ggml_cgraph * grap
 }
 #endif
 
+#if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
+// The verifier packs every input row before either projection writes. The
+// graph allocator can therefore reuse that activation for the GLU output.
+// Never pass that exception on to a different kernel if this path declines.
+static bool sm72_try_verify_fusion(ggml_backend_cuda_context & ctx, const ggml_cgraph * graph, int i) {
+    static const bool enabled = ggml_cuda_env_flag("GGML_CUDA_SM72_VERIFY_SWIGLU");
+    const auto * first = graph->nodes[i];
+    if (!enabled || first->ne[1] < 4 || first->ne[1] > 16 ||
+        !ggml_can_fuse_subgraph(graph, i, { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU }, { i + 2 })) {
+        return false;
+    }
+    const auto * second = graph->nodes[i + 1];
+    auto * glu = graph->nodes[i + 2];
+    const auto * gate = glu->src[0];
+    const auto * up = glu->src[1];
+    if (!((gate == first && up == second) || (gate == second && up == first)) ||
+        !ggml_cuda_should_fuse_mul_mat(up, gate, glu)) {
+        return false;
+    }
+    const int out = i + 2;
+    return ggml_cuda_check_fusion_memory_ranges(graph, i, 3, &out, 1, up->src[1], true) &&
+           sm72_verify_pair(ctx, up, gate, glu);
+}
+#endif
+
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
 #if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     if (sm72_try_product(*cuda_ctx, cgraph, i)) {
@@ -2685,6 +2710,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         }
     }
 
+#if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
+    if (node->op == GGML_OP_MUL_MAT && sm72_try_verify_fusion(*cuda_ctx, cgraph, i)) {
+        return 2;
+    }
+#endif
+
     bool fused_mul_mat_vec = false;
     int  fused_node_count  = 0;
 
@@ -2793,7 +2824,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             const ggml_tensor * ids  = op == GGML_OP_MUL_MAT_ID ? up->src[2] : nullptr;
 
 #if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
-            if (op==GGML_OP_MUL_MAT && sm72_dense_pair(*cuda_ctx,up,gate,glu)) {
+            if (op==GGML_OP_MUL_MAT && sm72_lt_pair(*cuda_ctx,up,gate,glu)) {
                 fused_mul_mat_vec=true;
                 fused_node_count=3;
                 break;
