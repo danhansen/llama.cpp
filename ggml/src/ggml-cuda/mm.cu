@@ -1722,7 +1722,7 @@ static __global__ void sm72_lt_output_nt(const int * __restrict__ src, float * _
 // row and token factors before SiLU, then scatter a single F32 result.
 static __global__ void sm72_lt_swiglu(const int * __restrict__ up,const int * __restrict__ gate,
         float * __restrict__ out, const float2 * __restrict__ ug, const float2 * __restrict__ gg,
-        const float * __restrict__ xg,int m,int valid) {
+        const float * __restrict__ xg,int m,int valid,int stride) {
     const int lane=threadIdx.x, warp=threadIdx.y;
     const int r=blockIdx.x*32, token=blockIdx.y*32;
     __shared__ float tile[32][33];
@@ -1739,7 +1739,7 @@ static __global__ void sm72_lt_swiglu(const int * __restrict__ up,const int * __
 #pragma unroll
     for (int j=0;j<32;j+=8) {
         const int t=token+warp+j;
-        if (t<valid) out[t*m+r+lane]=tile[lane][warp+j];
+        if (t<valid) out[t*stride+r+lane]=tile[lane][warp+j];
     }
 }
 
@@ -1897,12 +1897,14 @@ bool sm72_lt_norm(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const 
 
 template<int Words, bool Alternate>
 static void sm72_lt_materialize(const ggml_tensor * w, cudaStream_t stream, float2 *& gain, unsigned *& data,
-                                 unsigned * columns = nullptr) {
+                                 unsigned * columns, int m) {
     const auto * weights = static_cast<const block_q4_K *>(w->data);
-    const int k = w->ne[0], m = w->ne[1];
+    const int k = w->ne[0];
     float2 * saved_gain = nullptr;
     unsigned * saved_data = nullptr;
-    const bool ready = !Alternate && sm72_lt_saved(w, stream, &saved_gain, &saved_data);
+    // COL32 data depends on the row stride. Never reinterpret a full cached
+    // tensor as a packed prefix with a shorter leading dimension.
+    const bool ready = !Alternate && m == w->ne[1] && sm72_lt_saved(w, stream, &saved_gain, &saved_data);
     if (saved_gain) gain = saved_gain;
     if (saved_data) data = saved_data;
     if constexpr (!Alternate && Words == 2) {
@@ -1939,9 +1941,27 @@ static void sm72_lt_materialize(const ggml_tensor * w, cudaStream_t stream, floa
     }
 }
 
+// Optional application-owned suffix of a fused SwiGLU projection.
+// Phase 0 queries the number of rows without queueing work. Commit it
+// only after selecting an IMMA algorithm, then join before consumption.
+using sm72_swiglu_cb = int (*)(cudaStream_t, int, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, ggml_tensor *);
+static thread_local sm72_swiglu_cb sm72_swiglu_hook = nullptr;
+extern "C" __attribute__((visibility("default"))) void sm72_swiglu_register(sm72_swiglu_cb cb) {
+    sm72_swiglu_hook = cb;
+}
+
 template<bool Alternate,int Words>
 static bool sm72_lt_run(ggml_backend_cuda_context & ctx,const ggml_tensor * w,const ggml_tensor * x,ggml_tensor * y, const ggml_tensor * gate=nullptr) {
-    const int k=w->ne[0],m=w->ne[1],valid=x->ne[1],n=((valid+31)/32)*32;
+    const int k=w->ne[0],stride=w->ne[1],valid=x->ne[1],n=((valid+31)/32)*32;
+    auto hook = !Alternate && gate && ggml_cuda_info().devices[ctx.device].cc == 720 ? sm72_swiglu_hook : nullptr;
+    if (hook) {
+        cudaStreamCaptureStatus status;
+        CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &status));
+        if (status != cudaStreamCaptureStatusNone) hook = nullptr;
+    }
+    const int side = hook ? hook(ctx.stream(), 0, w, gate, x, y) : 0;
+    GGML_ASSERT(side >= 0 && side < stride && side % 128 == 0);
+    const int m = stride - side;
     const int mr=Alternate?n:m,nr=Alternate?m:n;
     const cublasLtHandle_t lt=ctx.cublaslt_handle();
     cublasLtMatmulDesc_t op;
@@ -1986,6 +2006,7 @@ static bool sm72_lt_run(ggml_backend_cuda_context & ctx,const ggml_tensor * w,co
             }
         }
         cudaStream_t stream=ctx.stream();
+        if (hook) GGML_ASSERT(hook(stream, 1, w, gate, x, y) == side);
         ggml_cuda_pool_alloc<float2> wg(ctx.pool(),m);
         // The scratch is valid only in this graph evaluation, and only
         // when the producer wrote the requested number of packed rows.
@@ -2015,7 +2036,7 @@ static bool sm72_lt_run(ggml_backend_cuda_context & ctx,const ggml_tensor * w,co
         ggml_cuda_pool_alloc<sm72_tail_entry> residual(ctx.pool());
         ggml_cuda_pool_alloc<int> counts(ctx.pool());
         unsigned * columns = carry ? extra.alloc(m*(k/4)) : nullptr;
-        sm72_lt_materialize<Words,Alternate>(w, stream, up_gain, up_data, columns);
+        sm72_lt_materialize<Words,Alternate>(w, stream, up_gain, up_data, columns, m);
         sm72_tail_entry * entries = nullptr;
         int * sizes = nullptr;
         if (carry) {
@@ -2056,11 +2077,11 @@ static bool sm72_lt_run(ggml_backend_cuda_context & ctx,const ggml_tensor * w,co
             ggml_cuda_pool_alloc<int> gz(ctx.pool(),m*n);
             float2 * gate_gain = gg.get();
             unsigned * gate_data = wt.get();
-            sm72_lt_materialize<Words,false>(gate, stream, gate_gain, gate_data);
+            sm72_lt_materialize<Words,false>(gate, stream, gate_gain, gate_data, nullptr, m);
             CUBLAS_CHECK(cublasLtMatmul(lt,op,&one,gate_data,a,input,b,&zero,
                                         gz.get(),c,gz.get(),c,&choice.algo,nullptr,0,stream));
             sm72_lt_swiglu<<<dim3(m/32,n/32),dim3(32,8),0,stream>>>(
-                z.get(),gz.get(),static_cast<float *>(y->data),up_gain,gate_gain,gains,m,valid);
+                z.get(),gz.get(),static_cast<float *>(y->data),up_gain,gate_gain,gains,m,valid,stride);
         } else if (carry) {
             sm72_residual_output<<<dim3(m/128,n/8),256,0,stream>>>(
                 z.get(),static_cast<float4 *>(y->data),up_gain,gains,
@@ -2073,6 +2094,7 @@ static bool sm72_lt_run(ggml_backend_cuda_context & ctx,const ggml_tensor * w,co
                 z.get(),static_cast<float *>(y->data),up_gain,gains,m,valid);
         }
         CUDA_CHECK(cudaGetLastError());
+        if (hook) GGML_ASSERT(hook(stream, 2, w, gate, x, y) == side);
         used=true;
     }
     CUBLAS_CHECK(cublasLtMatrixLayoutDestroy(a));
