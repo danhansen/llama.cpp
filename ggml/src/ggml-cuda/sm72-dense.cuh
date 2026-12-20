@@ -59,6 +59,7 @@ static inline size_t sm72_tail_bytes(int k, int rows) {
 // Entry points shared by fusion dispatch, the RMS producer, the matrix
 // kernels and the CUDA buffer that owns optional packed weights.
 bool sm72_lt_pair(ggml_backend_cuda_context & ctx, ggml_tensor * up, const ggml_tensor * gate, ggml_tensor * glu);
+bool sm72_rms_can_pack(const ggml_backend_cuda_context & ctx, const ggml_tensor * x);
 bool sm72_lt_norm(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_tensor * mul,
                   ggml_tensor * dst, ggml_tensor * scratch, float eps);
 bool sm72_rms_sequence(ggml_backend_cuda_context & ctx, ggml_tensor * post, ggml_tensor * weighted,

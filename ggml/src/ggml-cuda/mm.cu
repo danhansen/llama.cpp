@@ -1188,10 +1188,15 @@ static bool sm72_dense_supported(const ggml_tensor * w, const ggml_tensor * x, c
 }
 
 #if CUDART_VERSION >= 11080
+static int sm72_lt_min_rows() {
+    static const int cut = ggml_cuda_env_int("GGML_CUDA_SM72_LT8_MIN", 128);
+    return cut;
+}
+
 static bool sm72_lt_supports(const ggml_tensor * w, const ggml_tensor * x, const ggml_tensor * y, int cc, int policy);
 
 bool sm72_resident_supported(const ggml_tensor * y, int cc) {
-    static const int cut = ggml_cuda_env_int("GGML_CUDA_SM72_LT8_MIN", 128);
+    const int cut = sm72_lt_min_rows();
     static const int policy = ggml_cuda_env_int("GGML_CUDA_SM72_LT8", 0);
     const auto * w = y->src[0], * x = y->src[1];
     if (sm72_dense_group()!=32 || !x || w->ne[1]%64 || y->ne[1]!=x->ne[1] ||
@@ -1783,15 +1788,20 @@ static __global__ void __launch_bounds__(1024) sm72_rms_pack(
 #endif
 }
 
-static bool sm72_rms_valid(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_tensor * mul,
-                           const ggml_tensor * dst, const ggml_tensor * scratch) {
+// Use only properties shared by all batch sizes during allocation.
+bool sm72_rms_can_pack(const ggml_backend_cuda_context & ctx, const ggml_tensor * x) {
     static const bool enabled = ggml_cuda_env_flag("GGML_CUDA_SM72_RMS");
     static const int policy = ggml_cuda_env_int("GGML_CUDA_SM72_LT8", 0);
-    static const int cut = ggml_cuda_env_int("GGML_CUDA_SM72_LT8_MIN", 128);
-    if (!enabled || (policy != 1 && policy != 2) || !sm72_imma_compiled(ggml_cuda_info().devices[ctx.device].cc) ||
-        x->ne[1] < 17 || x->ne[1] < cut || x->ne[1] > 2048 || x->ne[0] <= 4096 || x->ne[0] > 8192 || x->ne[0]%256 ||
-        x->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
-        !ggml_is_matrix(x) || !ggml_are_same_shape(x, dst) || !ggml_is_vector(mul) || mul->ne[0] != x->ne[0] ||
+    return enabled && (policy == 1 || policy == 2) && sm72_lt_min_rows() <= 2048 &&
+           sm72_imma_compiled(ggml_cuda_info().devices[ctx.device].cc) &&
+           x->type == GGML_TYPE_F32 && ggml_is_matrix(x) && x->ne[0] > 4096 && x->ne[0] <= 8192 && x->ne[0]%256 == 0;
+}
+
+static bool sm72_rms_valid(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_tensor * mul,
+                           const ggml_tensor * dst, const ggml_tensor * scratch) {
+    if (!sm72_rms_can_pack(ctx, x) || x->ne[1] < 17 || x->ne[1] < sm72_lt_min_rows() || x->ne[1] > 2048 ||
+        mul->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
+        !ggml_are_same_shape(x, dst) || !ggml_is_vector(mul) || mul->ne[0] != x->ne[0] ||
         !ggml_is_contiguous(x) || !ggml_is_contiguous(mul) || !ggml_is_contiguous(dst) ||
         ((uintptr_t(x->data)|uintptr_t(mul->data)|uintptr_t(dst->data)|uintptr_t(scratch->data)) & 15)) {
         return false;
@@ -2089,7 +2099,7 @@ static bool sm72_lt_run(ggml_backend_cuda_context & ctx,const ggml_tensor * w,co
 
 static bool sm72_lt_supports(const ggml_tensor * w, const ggml_tensor * x, const ggml_tensor * y, int cc, int policy) {
     static const int mask = ggml_cuda_env_int("GGML_CUDA_SM72_LT8_USE", 7);
-    static const int cut = ggml_cuda_env_int("GGML_CUDA_SM72_LT8_MIN", 128);
+    const int cut = sm72_lt_min_rows();
     if (!policy || !sm72_imma_compiled(cc) || w->type!=GGML_TYPE_Q4_K || x->type!=GGML_TYPE_F32 || y->type!=GGML_TYPE_F32 ||
         !ggml_is_matrix(w) || !ggml_is_matrix(x) || !ggml_is_matrix(y) ||
         !ggml_is_contiguous(w) || !ggml_is_contiguous(x) || !ggml_is_contiguous(y) ||

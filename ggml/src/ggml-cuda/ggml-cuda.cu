@@ -3722,7 +3722,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
 
         // the concurrent-stream reordering can move the matmuls past the end of the scratch lifetime
         if (!enable_graph_optimization) {
-            ggml_cuda_convert_add_scratch(cgraph, params);
+            ggml_cuda_convert_add_scratch(*cuda_ctx, cgraph, params);
         }
     }
 

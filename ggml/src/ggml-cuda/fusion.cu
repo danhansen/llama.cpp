@@ -3233,7 +3233,8 @@ static int ggml_cuda_convert_chain_end(const ggml_cgraph * cgraph, int j) {
     return end;
 }
 
-void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
+void ggml_cuda_convert_add_scratch([[maybe_unused]] const ggml_backend_cuda_context & ctx,
+                                   ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
     static const bool enabled = [] {
         const char * env = getenv("GGML_CUDA_CONVERT_SCRATCH");
         return env == nullptr || atoi(env) != 0;
@@ -3293,9 +3294,7 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
 #if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
         // Reserve the auxiliary matrix only for rows supported by the
         // SM72 RMS packer. Keep capacity independent of the current batch.
-        static const bool packed = ggml_cuda_env_flag("GGML_CUDA_SM72_RMS");
-        if (packed && producer->type == GGML_TYPE_F32 && producer->ne[0] > 4096 &&
-            producer->ne[0] <= 8192 && producer->ne[0]%256 == 0 && ggml_is_matrix(producer)) {
+        if (sm72_rms_can_pack(ctx, producer)) {
             nbytes = std::max(nbytes, 2048*(size_t(producer->ne[0]) + sizeof(float)));
             static const bool carry = (ggml_cuda_env_int("GGML_CUDA_SM72_LT8_OUTLIERS", 0) & 4) != 0;
             if (carry) {
