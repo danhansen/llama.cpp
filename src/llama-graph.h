@@ -933,16 +933,33 @@ struct llm_graph_params {
 
     llm_graph_result * res;
 
+    // A device-feature verifier can have different logical paths on each
+    // pass. In a unified token batch, path membership is mask data. The
+    // model builder must also certify that no other graph shape depends on
+    // the number of unique sequences. Check both batches independently.
+    bool unified_verification() const {
+        return gtype == LLM_GRAPH_TYPE_DEFAULT &&
+            cparams.kv_unified && cparams.causal_attn && !cparams.training &&
+            !cparams.embeddings && !cparams.embeddings_nextn &&
+            cparams.embeddings_layer_inp_dev && layer_inp_dev && samplers.empty() &&
+            cparams.n_seq_max > 1 && n_outputs == ubatch.n_tokens && n_outputs > 1 &&
+            ubatch.n_seqs_unq > 0 && ubatch.n_seqs_unq <= cparams.n_seq_max &&
+            !ubatch.equal_seqs() && ubatch.n_pos == 1 &&
+            ubatch.token && !ubatch.embd && !ubatch.embd_row && !ubatch.embd_state && !ubatch.is_mixed();
+    }
+
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
-    bool allow_reuse(const llm_graph_params & other) const {
+    bool allow_reuse(const llm_graph_params & other, bool seq_count_in_mask = false) const {
         // first check the ubatch
         bool can_reuse_ubatch =
             ubatch.equal_seqs() == other.ubatch.equal_seqs() &&
             ubatch.n_tokens     == other.ubatch.n_tokens &&
             ubatch.n_seq_tokens == other.ubatch.n_seq_tokens &&
             ubatch.n_seqs       == other.ubatch.n_seqs &&
-            ubatch.n_seqs_unq   == other.ubatch.n_seqs_unq &&
+            (ubatch.n_seqs_unq == other.ubatch.n_seqs_unq ||
+             (seq_count_in_mask && cparams.n_seq_max == other.cparams.n_seq_max &&
+              unified_verification() && other.unified_verification())) &&
             ubatch.is_mixed()   == other.ubatch.is_mixed() &&
             (
                 (!ubatch.token && !other.ubatch.token) ||
@@ -1065,6 +1082,10 @@ public:
     const std::vector<llm_graph_fused_node> & get_fused_nodes() const { return fused_nodes; }
 
     void set_params(const llm_graph_params & params);
+
+    // Only graph builders without sequence-sized tensors may opt in.
+    // Each input (including both KV masks) still has to accept the new batch.
+    bool seq_count_in_mask = false;
 
     // important graph nodes
     ggml_tensor * t_inp_tokens  = nullptr;

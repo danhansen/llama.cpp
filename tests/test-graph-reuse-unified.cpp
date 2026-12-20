@@ -1,0 +1,181 @@
+// Graph shapes and logits for a unified target verifier. No external model required.
+#include "llama-graph.h"
+
+#include "llama-cpp.h"
+#include "ggml-backend.h"
+#include "ggml-cpp.h"
+#include "gguf.h"
+
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <vector>
+
+// Compare changing path masks to a context which has to rebuild its graph
+// after every width change. Both contexts use the same in-memory weights.
+static void compare_logits() {
+    gguf_context_ptr meta(gguf_init_empty());
+    gguf_set_val_str(meta.get(), "general.architecture", "muse-glimmer");
+    gguf_set_val_str(meta.get(), "tokenizer.ggml.model", "none");
+    gguf_set_val_u32(meta.get(), "muse-glimmer.vocab_size", 64);
+    gguf_set_val_u32(meta.get(), "muse-glimmer.context_length", 1024);
+    gguf_set_val_u32(meta.get(), "muse-glimmer.embedding_length", 32);
+    gguf_set_val_u32(meta.get(), "muse-glimmer.feed_forward_length", 64);
+    gguf_set_val_u32(meta.get(), "muse-glimmer.block_count", 4);
+    gguf_set_val_u32(meta.get(), "muse-glimmer.attention.head_count", 1);
+    gguf_set_val_u32(meta.get(), "muse-glimmer.attention.sliding_window", 32);
+    gguf_set_val_f32(meta.get(), "muse-glimmer.attention.layer_norm_rms_epsilon", 1e-5f);
+    gguf_set_val_f32(meta.get(), "muse-glimmer.logit_scale", 1.0f);
+    auto mp = llama_model_default_params();
+    ggml_backend_dev_t devices[] = { nullptr };
+    mp.devices = devices;
+    uint32_t rng = 42;
+    auto fill = [](ggml_tensor * t, void * arg) {
+        GGML_ASSERT(t->type == GGML_TYPE_F32);
+        uint32_t & state = *static_cast<uint32_t *>(arg);
+        std::vector<float> data(ggml_nelements(t));
+        for (float & v : data) {
+            state = 1664525u*state + 1013904223u;
+            v = ggml_is_vector(t) ? 1.f : (int(state >> 24) - 128)/512.f;
+        }
+        ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+    };
+    llama_model_ptr model(llama_model_init_from_user(meta.get(), fill, &rng, mp));
+    GGML_ASSERT(model);
+    auto cp = llama_context_default_params();
+    cp.n_ctx = 1024;
+    cp.n_seq_max = 12;
+    cp.n_batch = cp.n_ubatch = 32;
+    cp.n_threads = cp.n_threads_batch = 1;
+    cp.kv_unified = true;
+    cp.no_perf = false;
+    llama_context_ptr cached(llama_init_from_model(model.get(), cp));
+    llama_context_ptr rebuilt(llama_init_from_model(model.get(), cp));
+    GGML_ASSERT(cached && rebuilt);
+    llama_set_embeddings_layer_inp(cached.get(), 1, true);
+    llama_set_embeddings_layer_inp_dev(cached.get(), true);
+
+    const char * env = std::getenv("LLAMA_GRAPH_REUSE_DISABLE");
+    const bool disabled = env && std::atoi(env) != 0;
+    llama_pos start = 0;
+    const int paths[] = { 1, 3, 12, 2, 9, 5, 8, 4, 7, 6, 10, 11 };
+    for (int pass = 0; pass < 72; ++pass) {
+        const int count = paths[pass % 12];
+        for (auto * ctx : { cached.get(), rebuilt.get() }) {
+            const auto mem = llama_get_memory(ctx);
+            for (int i = 1; i < count; ++i) {
+                llama_memory_seq_cp(mem, 0, i, 0, start);
+            }
+            llama_batch_ext_ptr batch(llama_batch_ext_init(ctx));
+            for (int j = 0; j < 16; ++j) {
+                const int seq = j == 0 ? 0 : (j-1)%count;
+                const llama_pos pos = start + (j == 0 ? 0 : (j-1)/count + 1);
+                GGML_ASSERT(llama_batch_ext_add_token(batch.get(), seq, (pass*7 + j)%64) == j);
+                if (j == 0) {
+                    for (int i = 1; i < count; ++i) {
+                        GGML_ASSERT(llama_batch_ext_add_seq(batch.get(), j, i));
+                    }
+                }
+                GGML_ASSERT(llama_batch_ext_set_pos(batch.get(), j, &pos));
+                GGML_ASSERT(llama_batch_ext_set_output_logits(batch.get(), j, true));
+            }
+            GGML_ASSERT(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
+        }
+        for (int j = 0; j < 16; ++j) {
+            const auto * a = llama_get_logits_ith(cached.get(), j);
+            const auto * b = llama_get_logits_ith(rebuilt.get(), j);
+            GGML_ASSERT(a && b);
+            for (int v = 0; v < 64; ++v) {
+                GGML_ASSERT(std::isfinite(a[v]) && a[v] == b[v]);
+            }
+            GGML_ASSERT(a[0] != a[1]);
+        }
+        for (auto * ctx : { cached.get(), rebuilt.get() }) {
+            const auto mem = llama_get_memory(ctx);
+            for (int i = 1; i < count; ++i) {
+                GGML_ASSERT(llama_memory_seq_rm(mem, i, -1, -1));
+            }
+        }
+        // Initially both masks keep the same padded size. Later, changes
+        // in KV length or the row-selection layout must still reject reuse.
+        if (pass < 24) {
+            GGML_ASSERT(llama_perf_context(cached.get()).n_reused == (disabled ? 0 : pass));
+        }
+        start = llama_memory_seq_pos_max(llama_get_memory(cached.get()), 0) + 1;
+        GGML_ASSERT(start == llama_memory_seq_pos_max(llama_get_memory(rebuilt.get()), 0) + 1);
+    }
+    GGML_ASSERT(start > 256);
+    GGML_ASSERT(llama_perf_context(rebuilt.get()).n_reused == 0);
+    GGML_ASSERT(llama_perf_context(cached.get()).n_reused < 71);
+}
+
+
+int main() {
+    llama_token tokens[16] = {};
+    ggml_tensor features = {};
+    llm_graph_params p = {};
+    p.gtype = LLM_GRAPH_TYPE_DEFAULT;
+    p.cparams.kv_unified = true;
+    p.cparams.causal_attn = true;
+    p.cparams.embeddings_layer_inp_dev = true;
+    p.cparams.n_seq_max = 12;
+    p.layer_inp_dev = &features;
+    p.n_outputs = 16;
+    p.ubatch.n_tokens = 16;
+    p.ubatch.n_seqs = 16;
+    p.ubatch.n_pos = 1;
+    p.ubatch.n_seq_tokens = 1;
+    p.ubatch.token = tokens;
+
+    for (uint32_t before = 1; before <= p.cparams.n_seq_max; ++before) {
+        p.ubatch.n_seqs_unq = before;
+        for (uint32_t after = 1; after <= p.cparams.n_seq_max; ++after) {
+            auto other = p;
+            other.ubatch.n_seqs_unq = after;
+            GGML_ASSERT(p.allow_reuse(other) == (before == after));
+            GGML_ASSERT(p.allow_reuse(other, true));
+            if (before == after) {
+                continue;
+            }
+
+            // Even with the annotation, retain the strict test whenever
+            // one side is ineligible or another topology property changes.
+            auto reject = [&](auto change) {
+                auto q = other;
+                change(q);
+                GGML_ASSERT(!p.allow_reuse(q, true));
+                GGML_ASSERT(!q.allow_reuse(p, true));
+            };
+            reject([](auto & q) { q.cparams.kv_unified = false; });
+            reject([](auto & q) { q.cparams.causal_attn = false; });
+            reject([](auto & q) { q.cparams.embeddings = true; });
+            reject([](auto & q) { q.cparams.embeddings_nextn = true; });
+            reject([](auto & q) { q.cparams.training = true; });
+            reject([](auto & q) { q.cparams.embeddings_layer_inp_dev = false; });
+            reject([](auto & q) { q.layer_inp_dev = nullptr; });
+            reject([](auto & q) { q.samplers.emplace(0, nullptr); });
+            reject([](auto & q) { q.ubatch.b_equal_seqs = 1; });
+            reject([](auto & q) { q.ubatch.token = nullptr; });
+            reject([](auto & q) { q.ubatch.n_seqs_unq = 0; });
+            reject([](auto & q) { q.ubatch.n_seqs_unq = 13; });
+            reject([](auto & q) { ++q.cparams.n_seq_max; });
+            reject([](auto & q) { ++q.ubatch.n_pos; });
+            reject([](auto & q) { ++q.ubatch.n_seq_tokens; });
+            reject([](auto & q) { --q.ubatch.n_seqs; });
+            reject([](auto & q) { --q.ubatch.n_tokens; });
+            reject([](auto & q) { --q.n_outputs; });
+            reject([](auto & q) { q.gtype = LLM_GRAPH_TYPE_ENCODER; });
+        }
+    }
+
+    // The legacy equal-count rule must still work when both batches are
+    // unrelated to verification. A model opt-in must never bypass pooling.
+    p.ubatch.n_seqs_unq = 1;
+    p.cparams.embeddings = true;
+    GGML_ASSERT(p.allow_reuse(p, true));
+    auto other = p;
+    other.ubatch.n_seqs_unq = 2;
+    GGML_ASSERT(!p.allow_reuse(other, true));
+    compare_logits();
+    return 0;
+}
