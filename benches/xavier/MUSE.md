@@ -788,6 +788,22 @@ The probe requires CUDA cooperative launch and limits its grid using the runtime
 
 Use `--grid-even` in both commands to restrict each grid to the largest resident block count that evenly divides the work at all four stages. The two additional launch bounds try 13 warps per SM in one block or in 13 separate blocks. For the 6656 × 19968 matrices on an eight-SM GPU, 104 active warps divide both 416 and 1248. A smaller grid can also leave some SMs with less work. Check the measured block count and register use for each build.
 
+### Device verification probe
+
+From the repository root, add the Nsight NVTX include directory for named ranges when profiling.
+
+```bash
+nvcc -O3 --use_fast_math -arch=sm_72 -std=c++17 -Iinclude -Icommon -Ivendor -Iggml/include \
+    -I"$NVTX_INCLUDE" benches/xavier/choice_probe.cu -ldl -o choice_probe
+./choice_probe time
+nsys profile --cuda-graph-trace=node --capture-range=cudaProfilerApi --capture-range-end=stop \
+    --trace=cuda,nvtx --sample=none ./choice_probe profile
+```
+
+This isolates the boundary after the output projection. Use the host wall times from `time` and the kernel and copy counts from the independent `profile` replay. The host control reads the full scores and returns row IDs before the feature gather. The GPU controls return only pairs of row and token IDs. The cooperative variant uses one grid barrier and the split variant can issue more blocks. The data are synthetic. The timing excludes building the proposal, updating KV membership, serving the tokens and subsequent draft layers.
+
+Changing inputs on captured graphs exercise exact per-row decisions, tie handling after the soft cap, non-finite scores, terminal edges, padding, and out-of-place and in-place feature selection. An invalid selected row requires fallback before any feature write.
+
 ### Projection switches
 
 For narrow projections, `GGML_CUDA_SM72_VERIFY_SPLIT_K=1` distributes the 256-weight blocks among 13 warps and retires their contributions in order. It applies to packed group-32 projections with at most 256 outputs, 13–32 blocks and 4–16 input rows. Each CTA uses 1 KiB of shared memory per block. Verify the `sm72_split_q4` grid has one CTA per 16 outputs.

@@ -1,0 +1,187 @@
+// One row per target prediction. Each increasing path begins at row zero.
+// Scores can always be reread by the original sampler on an ambiguous maximum.
+#pragma once
+
+#include <cuda_runtime.h>
+#include <cooperative_groups.h>
+#include <cstdint>
+
+namespace sm72_choice {
+
+constexpr int max_rows = 32;
+constexpr unsigned full = 0xffffffffu;
+
+struct tree {
+    int rows;
+    int parent[max_rows]; // smaller row, or -1 to disable an edge (including EOS)
+    int token[max_rows];
+};
+
+struct transform {
+    float multiplier;
+    float inverse_cap;
+    float cap;
+};
+
+struct pick {
+    uint32_t key;
+    int      id;
+};
+
+__device__ __forceinline__ pick merge(pick a, pick b) {
+    // Equal maxima invalidate the result even across warp and block boundaries.
+    // A later, strictly higher score can still replace a tie.
+    const int id = b.key > a.key ? b.id : a.id;
+    return { max(a.key, b.key), a.key == b.key ? -1 : id };
+}
+
+template<bool ApplyCap>
+__device__ __forceinline__ pick rank(float value, int id, transform op) {
+    if constexpr (ApplyCap) {
+        // Preserve both rounding points in SCALE -> SCALE -> TANH -> SCALE.
+        value = tanhf(op.inverse_cap * (value * op.multiplier)) * op.cap;
+    }
+    const unsigned u = __float_as_uint(value);
+    const unsigned exponent = u & 0x7f800000u;
+    const unsigned ordered = u ^ ((0u - (u >> 31)) | 0x80000000u);
+    // Poison any non-finite row, even when the bad score would not have won.
+    // A zero or a subnormal is ambiguous only if it is the maximum.
+    const bool bad = exponent == 0x7f800000u;
+    return { bad ? full : ordered, bad || exponent == 0 ? -1 : id };
+}
+
+__device__ __forceinline__ pick warp_reduce(pick p) {
+#pragma unroll
+    for (int d = 16; d > 0; d >>= 1) {
+        const pick q = { __shfl_down_sync(full, p.key, d), __shfl_down_sync(full, p.id, d) };
+        p = merge(p, q);
+    }
+    return p;
+}
+
+template<bool ApplyCap, int Threads>
+__device__ __forceinline__ void scan(const float * logits, int cols, int groups, transform op, pick * summary) {
+    static_assert(Threads >= 32 && Threads <= 1024 && Threads % 32 == 0);
+    __shared__ pick winners[Threads / 32];
+    const int tid  = threadIdx.x;
+    const int lane = tid & 31;
+    const int row  = blockIdx.y;
+    const int from = blockIdx.x * Threads + tid;
+    const int step = groups * Threads;
+    const float * values = logits + size_t(row) * cols;
+    pick best = { 0, -1 };
+    // Prefer aligned loads but accept any row length and stride.
+    if ((reinterpret_cast<uintptr_t>(values) & 15u) == 0) {
+        for (int j = from; j < cols / 4; j += step) {
+            const float4 v = reinterpret_cast<const float4 *>(values)[j];
+            const pick a = merge(rank<ApplyCap>(v.x, 4*j,   op), rank<ApplyCap>(v.y, 4*j+1, op));
+            const pick b = merge(rank<ApplyCap>(v.z, 4*j+2, op), rank<ApplyCap>(v.w, 4*j+3, op));
+            best = merge(best, merge(a, b));
+        }
+        const int tail = (cols & ~3) + from;
+        if (tail < cols) {
+            best = merge(best, rank<ApplyCap>(values[tail], tail, op));
+        }
+    } else {
+        for (int j = from; j < cols; j += step) {
+            best = merge(best, rank<ApplyCap>(values[j], j, op));
+        }
+    }
+    best = warp_reduce(best);
+    if (!lane) {
+        winners[tid >> 5] = best;
+    }
+    __syncthreads();
+    if (tid < 32) {
+        best = warp_reduce(lane < Threads / 32 ? winners[lane] : pick{ 0, -1 });
+        if (!lane) {
+            summary[row * groups + blockIdx.x] = best;
+        }
+    }
+}
+
+template<bool ApplyCap, int Threads>
+static __global__ void choice_scan(const float * logits, int cols, transform op, pick * summary) {
+    scan<ApplyCap, Threads>(logits, cols, gridDim.x, op, summary);
+}
+
+// The first warp reduces the small table and traverses the tree. Each lane
+// owns one output position. A miss anywhere on the chosen path cancels the
+// entire operation before either features or sampler state can be changed.
+__device__ __forceinline__ int2 walk(const pick * summary, int groups, const tree & plan) {
+    const int lane = threadIdx.x;
+    const bool live = lane < plan.rows;
+    pick best = { 0, -1 };
+    if (live) {
+        for (int i = 0; i < groups; ++i) {
+            best = merge(best, summary[lane * groups + i]);
+        }
+    }
+    const int parent = plan.parent[lane];
+    const int edge   = plan.token[lane];
+    int2 item = make_int2(-1, -1);
+    int row = 0;
+    for (int i = 0; row >= 0; ++i) {
+        const int next = __shfl_sync(full, best.id, row);
+        if (next < 0) {
+            return make_int2(-1, -1);
+        }
+        if (i == lane) {
+            item = make_int2(row, next);
+        }
+        const unsigned children = __ballot_sync(full, live && lane > row && parent == row && edge == next);
+        row = __ffs(children) - 1; // first matching child, or leave the tree
+    }
+    return item;
+}
+
+template<int Threads>
+__device__ __forceinline__ void finish(const pick * summary, int groups, const tree & plan, int2 * result,
+                                      const float * src, float * dst, int width) {
+    __shared__ int path[max_rows];
+    const int block = blockIdx.y * gridDim.x + blockIdx.x;
+    if (threadIdx.x < 32) {
+        const int2 item = walk(summary, groups, plan);
+        if (block == 0 && threadIdx.x < plan.rows) {
+            result[threadIdx.x] = item;
+        }
+        path[threadIdx.x] = item.x;
+    }
+    if (width == 0) {
+        return;
+    }
+    __syncthreads();
+    if (path[0] < 0) {
+        return;
+    }
+    // Own complete columns. Paths are strictly increasing, so overwriting
+    // earlier rows cannot disturb a later read. Padding always uses the root.
+    for (int j = block * Threads + threadIdx.x; j < width; j += gridDim.x * gridDim.y * Threads) {
+        for (int i = 0; i < plan.rows; ++i) {
+            const int row = max(path[i], 0);
+            if (src != dst || row != i) {
+                dst[i * width + j] = src[row * width + j];
+            }
+        }
+    }
+}
+
+// Ordinary kernel boundary instead of a grid barrier. Optionally gather
+// features in the same launch as path selection, with no upload of row IDs.
+template<int Threads>
+static __global__ void choice_finish(const pick * summary, int groups, tree plan, int2 * result,
+                                     const float * src, float * dst, int width) {
+    finish<Threads>(summary, groups, plan, result, src, dst, width);
+}
+
+// Launch only after checking cooperative launch support and occupancy for
+// this specialization. There are no software spin barriers.
+template<bool ApplyCap, int Threads>
+static __global__ void choice_cooperative(const float * logits, int cols, transform op, pick * summary,
+                                          tree plan, int2 * result, const float * src, float * dst, int width) {
+    scan<ApplyCap, Threads>(logits, cols, gridDim.x, op, summary);
+    cooperative_groups::this_grid().sync();
+    finish<Threads>(summary, gridDim.x, plan, result, src, dst, width);
+}
+
+} // namespace sm72_choice
