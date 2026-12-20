@@ -116,6 +116,7 @@ static void test_sampler_state() {
     p.temp = 0.0f;
     p.seed = 72;
     common_sampler_ptr greedy(common_sampler_init(model.get(), p));
+    GGML_ASSERT(common_sampler_can_unique_greedy(greedy.get(), ctx.get()));
     const auto chosen = common_sampler_try_unique_greedy(greedy.get(), ctx.get(), 0);
     GGML_ASSERT(chosen == 4);
     common_sampler_accept(greedy.get(), chosen, true);
@@ -150,6 +151,7 @@ static void test_sampler_state() {
 
     p.penalty_repeat = 2.0f;
     common_sampler_ptr penalized(common_sampler_init(model.get(), p));
+    GGML_ASSERT(!common_sampler_can_unique_greedy(penalized.get(), ctx.get()));
     common_sampler_accept(penalized.get(), 4, true);
     GGML_ASSERT(common_sampler_try_unique_greedy(penalized.get(), ctx.get(), 0) == LLAMA_TOKEN_NULL);
     GGML_ASSERT(common_sampler_sample(penalized.get(), ctx.get(), 0) == 8);

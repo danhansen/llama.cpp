@@ -85,6 +85,12 @@ inline llama_token unique_max(const float * logits, int32_t n) {
 
 } // namespace common_greedy
 
+// A token-only path may skip the CPU sampler only when none of its
+// configured stages can change the winning token. The decoding context
+// separately excludes active backend samplers.
+bool common_sampler_can_unique_greedy(const common_sampler * smpl, const llama_context * ctx);
+void common_sampler_clear_candidates(common_sampler * smpl);
+
 // Token only. No candidate array is populated. On a miss, run the regular
 // sampler. In either case the caller must accept the chosen token once.
 llama_token common_sampler_try_unique_greedy(common_sampler * smpl, llama_context * ctx, int idx);

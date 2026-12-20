@@ -624,14 +624,23 @@ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl) {
     return gsmpl->chain;
 }
 
-llama_token common_sampler_try_unique_greedy(common_sampler * smpl, llama_context * ctx, int idx) {
-    if (smpl->grmr || smpl->rbudget || !common_greedy::eligible(smpl->params)) {
-        return LLAMA_TOKEN_NULL;
+bool common_sampler_can_unique_greedy(const common_sampler * smpl, const llama_context * ctx) {
+    if (!smpl || !ctx || smpl->grmr || smpl->rbudget || !common_greedy::eligible(smpl->params)) {
+        return false;
     }
-    const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
     int32_t n_suppress = 0;
-    llama_vocab_get_suppress_tokens(vocab, &n_suppress);
-    if (n_suppress || llama_get_sampled_token_ith(ctx, idx) != LLAMA_TOKEN_NULL ||
+    llama_vocab_get_suppress_tokens(llama_model_get_vocab(llama_get_model(ctx)), &n_suppress);
+    return n_suppress == 0;
+}
+
+void common_sampler_clear_candidates(common_sampler * smpl) {
+    smpl->cur.clear();
+    smpl->cur_p = { nullptr, 0, -1, false };
+}
+
+llama_token common_sampler_try_unique_greedy(common_sampler * smpl, llama_context * ctx, int idx) {
+    if (!common_sampler_can_unique_greedy(smpl, ctx) ||
+            llama_get_sampled_token_ith(ctx, idx) != LLAMA_TOKEN_NULL ||
             llama_get_sampled_logits_ith(ctx, idx) || llama_get_sampled_probs_ith(ctx, idx)) {
         return LLAMA_TOKEN_NULL;
     }
@@ -640,10 +649,10 @@ llama_token common_sampler_try_unique_greedy(common_sampler * smpl, llama_contex
         return LLAMA_TOKEN_NULL;
     }
     const auto tm = smpl->tm();
+    const auto * vocab = llama_model_get_vocab(llama_get_model(ctx));
     const auto id = common_greedy::unique_max(logits, llama_vocab_n_tokens(vocab));
     if (id != LLAMA_TOKEN_NULL) {
-        smpl->cur.clear();
-        smpl->cur_p = { nullptr, 0, -1, false };
+        common_sampler_clear_candidates(smpl);
     }
     return id;
 }
