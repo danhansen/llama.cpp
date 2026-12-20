@@ -203,9 +203,10 @@ size_t exercise_cycles(ggml_backend_t gpu, std::ofstream & dump, bool tails) {
 
 // Every read must expose the exact uploaded bytes, including the half
 // bit patterns. The last case mutates only a slice of the original.
-size_t exercise_read(ggml_backend_t gpu, std::ofstream & dump, int how) {
-    constexpr int k=4096, m=128, n=16;
-    constexpr size_t stride=k/256*144, size=m*stride, offset=0;
+size_t exercise_read(ggml_backend_t gpu, std::ofstream & dump, int how,
+                     int k=4096, int m=128, bool mixed=false) {
+    constexpr int n=16;
+    const size_t stride=k/256*144, size=m*stride, offset=0;
     auto * c = ggml_init({2<<20,nullptr,true});
     auto * model_ctx = ggml_init({2<<20,nullptr,true});
     require(c && model_ctx, "read contexts");
@@ -223,8 +224,8 @@ size_t exercise_read(ggml_backend_t gpu, std::ofstream & dump, int how) {
     ggml_build_forward_expand(graph,y);
     auto * work=ggml_backend_alloc_ctx_tensors(c,gpu);
     require(work,"read workspace");
-    auto data=contents(k,m,71,false);
-    const auto replace=contents(k,m,13,false);
+    auto data=contents(k,m,71,mixed);
+    if (m>128) ggml_set_name(w, m==202048 ? "output.weight" : mixed ? "mixed" : "rows");
     std::vector<uint8_t> got(size);
     std::vector<float> in(k*n), out(m*n);
     for (int i=0; i<k*n; ++i) in[i]=float(i%101-50)/128;
@@ -243,10 +244,13 @@ size_t exercise_read(ggml_backend_t gpu, std::ofstream & dump, int how) {
         case 5: ggml_backend_tensor_copy(source,copy); break;
         case 6: ggml_backend_tensor_copy_async(gpu,gpu,source,copy); break;
         case 7: ggml_backend_tensor_copy_n(&source,&copy,1); break;
-        case 8:
-            ggml_backend_tensor_set(view,replace.data()+stride,stride,2*stride);
-            std::memcpy(data.data()+stride,replace.data()+stride,2*stride);
+        case 8: {
+            const auto replace=contents(k,3,13,false);
+            const size_t start=(m==128 ? 1 : m-3)*stride;
+            ggml_backend_tensor_set(view,replace.data()+stride,start,2*stride);
+            std::memcpy(data.data()+start,replace.data()+stride,2*stride);
             break;
+        }
     }
     ggml_backend_synchronize(gpu);
     if (how>=5) ggml_backend_tensor_get(how==8?w:copy,got.data(),0,size);
@@ -261,10 +265,11 @@ size_t exercise_read(ggml_backend_t gpu, std::ofstream & dump, int how) {
 }
 
 int main(int argc,char ** argv) try {
+    const bool chunks=argc==3 && std::string(argv[2])=="--chunks";
     const bool tails=argc==3 && std::string(argv[2])=="--tails";
     const bool resident=tails || (argc==3 && std::string(argv[2])=="--resident");
     const bool narrow=resident || (argc==3 && std::string(argv[2])=="--verifier");
-    require(argc==2 || narrow,"check_stream NEW_OUTPUT_FILE [--verifier|--resident|--tails]");
+    require(argc==2 || narrow || chunks,"check_stream NEW_OUTPUT_FILE [--verifier|--resident|--tails|--chunks]");
     require(!std::ifstream(argv[1]).good(),"use a fresh output file");
     std::ofstream dump(argv[1],std::ios::binary);
     require(dump.is_open(),"open results");
@@ -272,7 +277,13 @@ int main(int argc,char ** argv) try {
     require(gpu,"CUDA");
     size_t floats = 0;
     require(cudaProfilerStart()==cudaSuccess,"profile start");
-    if (tails) {
+    if (chunks) {
+        // Exercise all accessors with a small scratch budget. Include a
+        // rejection in the last block, then a large shared-head shape.
+        for (int how=0; how<=8; ++how) floats+=exercise_read(gpu,dump,how,6656,1024);
+        floats+=exercise_read(gpu,dump,0,6656,1024,true);
+        floats+=exercise_read(gpu,dump,8,6656,202048);
+    } else if (tails) {
         for (int n : {1,2,3}) for (bool pair : {false,true}) {
             for (int how=0; how<13; ++how) floats+=exercise(gpu,dump,how,pair,6656,512,false,n);
             floats+=exercise(gpu,dump,0,pair,19968,128,true,n);
@@ -305,7 +316,7 @@ int main(int argc,char ** argv) try {
     ggml_backend_free(gpu);
     dump.close();
     require(dump.good(),"close results");
-    std::printf("Captured %zu floats across %d graph evaluations.\n",floats,tails?989:resident?309:224);
+    std::printf("Captured %zu floats across %d graph evaluations.\n",floats,chunks?11:tails?989:resident?309:224);
     return 0;
 } catch (const std::exception & e) {
     std::fprintf(stderr,"check_stream failed %s\n",e.what());

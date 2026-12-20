@@ -1307,6 +1307,26 @@ static __global__ void sm72_restore_blocks(const uint4 * __restrict__ table,
     }
 }
 
+// A Q4_K block uses 136 bytes of tiled codes and coefficients followed
+// by eight reversible header bytes per block at the end of the matrix.
+// Large matrices can use the same layout as long as scratch can stage
+// all original headers and at least one 64-row tile. A restore needs
+// 144 bytes of workspace per block, more than the forward transform.
+static int sm72_chunk_rows(size_t cap, int blocks, int rows) {
+    static const bool enabled = std::getenv("GGML_CUDA_SM72_RESIDENT_CHUNKS") &&
+                              std::atoi(std::getenv("GGML_CUDA_SM72_RESIDENT_CHUNKS")) == 1;
+    static_assert(sizeof(block_q4_K) == 144 && sizeof(uint2) == 8, "Q4_K layout");
+    if (!enabled || blocks < 1 || blocks > 256 || rows < 64 || rows > 524288 || rows % 64 != 0) {
+        return 0;
+    }
+    const size_t headers = size_t(blocks)*rows*sizeof(uint2);
+    if (headers >= cap) {
+        return 0;
+    }
+    const size_t tile = size_t(64)*blocks*sizeof(block_q4_K);
+    return 64*int(std::min(size_t(rows/64), (cap - headers)/tile));
+}
+
 void sm72_resident_state::restore(int device, bool disable, const std::unordered_set<void *> * subset) {
     if (!active.load()) return;
     std::lock_guard<std::recursive_mutex> guard(sm72_resident_lock);
@@ -1329,12 +1349,30 @@ void sm72_resident_state::restore(int device, bool disable, const std::unordered
         }
         const int blocks = it.second.blocks, m = it.second.m;
         const auto * data = static_cast<const uint4 *>(it.first);
-        const auto * header = reinterpret_cast<const uint2 *>(data + (m/16)*blocks*136);
-        sm72_restore_blocks<<<dim3(m/64,blocks),dim3(32,4),0,stream>>>(
-                data, header, reinterpret_cast<block_q4_K *>(scratch), blocks);
-        CUDA_CHECK(cudaGetLastError());
-        CUDA_CHECK(cudaMemcpyAsync(it.first, scratch, size_t(m)*blocks*sizeof(block_q4_K),
-                                   cudaMemcpyDeviceToDevice, stream));
+        const size_t count = size_t(m)*blocks;
+        const auto * header = reinterpret_cast<const uint2 *>(data + (count/16)*136);
+        auto * stage = reinterpret_cast<block_q4_K *>(scratch);
+        int chunk = m;
+        if (count*sizeof(block_q4_K) > sm72_resident_bytes()) {
+            chunk = sm72_chunk_rows(sm72_resident_bytes(), blocks, m);
+            GGML_ASSERT(chunk > 0);
+            // Expanding the last rows overwrites the saved header area.
+            CUDA_CHECK(cudaMemcpyAsync(scratch, header, count*sizeof(uint2), cudaMemcpyDeviceToDevice, stream));
+            header = reinterpret_cast<const uint2 *>(scratch);
+            stage = reinterpret_cast<block_q4_K *>(scratch + count*sizeof(uint2));
+        }
+        // Expand backwards. A completed row can only overwrite later
+        // packed rows, which have already been consumed on this stream.
+        for (int end = m; end > 0;) {
+            const int n = std::min(chunk, end);
+            end -= n;
+            const size_t offset = size_t(end)*blocks;
+            sm72_restore_blocks<<<dim3(n/64,blocks),dim3(32,4),0,stream>>>(
+                    data + (offset/16)*136, header + offset, stage, blocks);
+            CUDA_CHECK(cudaGetLastError());
+            CUDA_CHECK(cudaMemcpyAsync(static_cast<block_q4_K *>(it.first) + offset, stage,
+                                       size_t(n)*blocks*sizeof(block_q4_K), cudaMemcpyDeviceToDevice, stream));
+        }
         pos = entries.erase(pos);
     }
     CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -1381,7 +1419,19 @@ static void sm72_resident_plan(ggml_backend_cuda_context * ctx, ggml_cgraph * gr
                 b->sm72_modified();
                 continue;
             }
-            if (root->type != GGML_TYPE_Q4_K || ggml_nbytes(root) > cap) continue;
+            if (root->type != GGML_TYPE_Q4_K ||
+                (ggml_nbytes(root) > cap &&
+                 (!ggml_is_matrix(root) || !ggml_is_contiguous(root) ||
+                  root->ne[0] < 256 || root->ne[0] > 65536 || root->ne[0]%256 ||
+                  root->ne[1] < 64 || root->ne[1] > 524288 ||
+                  !sm72_chunk_rows(cap, int(root->ne[0]/256), int(root->ne[1]))))) {
+                // An alias can describe the same allocation with different
+                // dimensions. A previous packed layout must not leak to it.
+                if (b->sm72_resident.active.load() && b->sm72_resident.entries.count(root->data)) {
+                    buffers[b].plain.insert(root->data);
+                }
+                continue;
+            }
             auto & request = buffers[b];
             if (w != root || w->op != GGML_OP_NONE) {
                 request.raw = true;
@@ -1444,9 +1494,15 @@ static void sm72_resident_plan(ggml_backend_cuda_context * ctx, ggml_cgraph * gr
             if (item.second.plain.count(w->data) || s.entries.count(w->data) || s.rejected.count(w->data)) continue;
             const int blocks = int(w->ne[0]/256), m = int(w->ne[1]);
             const int count = blocks*m;
-            GGML_ASSERT(size_t(count)*sizeof(block_q4_K) == ggml_nbytes(w) && ggml_nbytes(w) <= cap);
+            GGML_ASSERT(size_t(count)*sizeof(block_q4_K) == ggml_nbytes(w));
+            const bool large = ggml_nbytes(w) > cap;
+            const int chunk = large ? sm72_chunk_rows(cap, blocks, m) : m;
+            GGML_ASSERT(chunk > 0);
             CUDA_CHECK(cudaMemsetAsync(status, 0, sizeof(int), stream));
-            sm72_verify_prepare(w, table, status, true, stream);
+            // Validate the entire matrix before changing a single byte.
+            // The coefficient-only variant checks the same headers and
+            // touches only the first eight bytes of scratch per block.
+            sm72_verify_prepare(w, table, status, !large, stream);
             CUDA_CHECK(cudaGetLastError());
             int invalid = 0;
             CUDA_CHECK(cudaMemcpyAsync(&invalid, status, sizeof(int), cudaMemcpyDeviceToHost, stream));
@@ -1455,11 +1511,36 @@ static void sm72_resident_plan(ggml_backend_cuda_context * ctx, ggml_cgraph * gr
                 s.rejected[w->data] = {blocks, m};
                 continue;
             }
-            auto * saved = reinterpret_cast<uint2 *>(table + (count/16)*136);
+            auto * saved = reinterpret_cast<uint2 *>(large ? table : table + (count/16)*136);
             sm72_record_headers<<<(count+255)/256,256,0,stream>>>(
                     static_cast<const block_q4_K *>(w->data), saved, count);
             CUDA_CHECK(cudaGetLastError());
-            CUDA_CHECK(cudaMemcpyAsync(w->data, table, ggml_nbytes(w), cudaMemcpyDeviceToDevice, stream));
+            if (large) {
+                auto * stage = reinterpret_cast<uint4 *>(saved + count);
+                auto * data = static_cast<uint4 *>(w->data);
+                ggml_tensor part = *w;
+                // Compress forwards. A copy never reaches the first unread
+                // source row. Each chunk begins at a whole 64-row tile.
+                for (int start = 0; start < m; start += chunk) {
+                    const int n = std::min(chunk, m - start);
+                    const size_t offset = size_t(start)*blocks;
+                    part.ne[1] = n;
+                    part.nb[3] = part.nb[2] = size_t(n)*part.nb[1];
+                    part.data = static_cast<block_q4_K *>(w->data) + offset;
+                    sm72_verify_prepare(&part, stage, status, true, stream);
+                    CUDA_CHECK(cudaGetLastError());
+                    CUDA_CHECK(cudaMemcpyAsync(data + (offset/16)*136, stage,
+                                               size_t(n)*blocks*136, cudaMemcpyDeviceToDevice, stream));
+                }
+                CUDA_CHECK(cudaMemcpyAsync(data + (count/16)*136, saved, size_t(count)*sizeof(uint2),
+                                           cudaMemcpyDeviceToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(&invalid, status, sizeof(int), cudaMemcpyDeviceToHost, stream));
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                GGML_ASSERT(!invalid);
+                GGML_LOG_INFO("%s: packed %s in chunks of %d rows\n", __func__, w->name, chunk);
+            } else {
+                CUDA_CHECK(cudaMemcpyAsync(w->data, table, ggml_nbytes(w), cudaMemcpyDeviceToDevice, stream));
+            }
             s.entries[w->data] = {blocks, m};
         }
         CUDA_CHECK(cudaStreamSynchronize(stream));

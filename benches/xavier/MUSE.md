@@ -184,7 +184,23 @@ export GGML_CUDA_SM72_VERIFY_WINDOW=1
 python3 benches/xavier/muse_chat.py --model "$MODEL" --draft "$DRAFT" --batch 2048 --timings --chat
 ```
 
-This changes GPU memory only. Eligible Q4_K matrices use their existing storage for lane-ordered codes, coefficients and the bytes needed to reconstruct the original blocks. The loader checks all subscales and minima. `RESIDENT_MIB` specifies scratch per eligible weight buffer, from 1 to 512 MiB. A matrix must fit in that scratch to use the layout. The target had 416 such matrices. The separate 704 MiB table held the shared output head. This leaves more system memory for other work than the larger per-buffer tables.
+This changes GPU memory only. Eligible Q4_K matrices use their existing storage for lane-ordered codes, coefficients and the bytes needed to reconstruct the original blocks. The loader checks all subscales and minima. `RESIDENT_MIB` specifies scratch per eligible weight buffer, from 1 to 512 MiB. By default a matrix must fit in that scratch to use the layout. The target had 416 such matrices. The separate 704 MiB table held the shared output head. This leaves more system memory for other work than the larger per-buffer tables.
+
+For an opt-in memory experiment set `GGML_CUDA_SM72_RESIDENT_CHUNKS=1`. A larger eligible matrix can then use the same representation in place. Scratch must fit eight header bytes per block for the entire matrix plus 64 rows of original Q4_K blocks. The implementation validates all blocks before writing. It compresses from the first row and restores from the last row to keep unread bytes intact. The output shape with 202,048 rows and 6,656 columns uses ten groups with a 120 MiB budget. Keep the independent verifier setting fixed for comparisons and check the log and kernels to see which representation was used.
+
+To test with synthetic weights, run the same CUDA build in separate processes. Use the Balanced SM72 switches above, with `GGML_CUDA_SM72_DA8=32`, `GGML_CUDA_SM72_DA8_MAX=128` and `GGML_CUDA_SM72_RESIDENT_VECTOR=1`. The 1 MiB case exercises multiple chunks, alias accessors and rejection of a nonuniform block in the last tile. The 120 MiB case includes a large output matrix and a partial write through its alias. Check that the enabled logs show chunked packing. Unset the chunk switch to return to the default.
+
+```bash
+out=$(mktemp -d)
+export GGML_CUDA_SM72_VERIFY_MIB=0
+GGML_CUDA_SM72_RESIDENT_MIB=0 build/bin/check_stream "$out/raw" --chunks
+for mib in 1 120; do
+    GGML_CUDA_SM72_RESIDENT_MIB=$mib GGML_CUDA_SM72_RESIDENT_CHUNKS=1 \
+        build/bin/check_stream "$out/packed-$mib" --chunks 2>"$out/log-$mib"
+    cmp "$out/raw" "$out/packed-$mib"
+    grep 'packed .* in chunks of' "$out/log-$mib"
+done
+```
 
 The narrow path prepares a matrix once, outside graph capture. Vector mode 1 reuses prepared data for the last one to three rows. Mode 2 can also prepare weights at one row. The 17–128 row path and the wider two-word COL32 converter can consume the same layout. The backend restores the original bytes for incompatible operations and readback. Mutation disables reuse. Direct access to a raw CUDA weight pointer, concurrent modification, sharded weights and multiple devices are outside this test. Use backend accessors for all reads and writes. Unset `GGML_CUDA_SM72_RESIDENT_MIB`, `GGML_CUDA_SM72_RESIDENT_VECTOR`, `GGML_CUDA_SM72_VERIFY_MIB`, `GGML_CUDA_SM72_VERIFY_KIND` and `GGML_CUDA_SM72_VERIFY_WINDOW` for a fresh Balanced control.
 
