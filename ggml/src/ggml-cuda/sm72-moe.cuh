@@ -47,9 +47,22 @@ struct sm72_moe_policy {
         return down ? 4 : type == GGML_TYPE_Q6_K ? 2 : 1;
     }
 
-    constexpr bool enabled(ggml_type type, bool down) const {
+    // Graph allocation may depend on fixed options, never on the length
+    // or addresses of a particular microbatch. Either automatic width
+    // supports INT8, but a forced eight-column tile is FP16 only.
+    constexpr bool int8_enabled(ggml_type type, bool down) const {
         return (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K) &&
-               (products & bit(type, down)) != 0;
+               (width == 0 || width == 16 || width == 32) && (products & int8_products & bit(type, down)) != 0;
+    }
+
+    constexpr bool enabled(ggml_type type, bool down) const {
+        const bool fp16 = (type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K) &&
+                          (width == 0 || width == 8 || width == 16 || width == 32) && (products & bit(type, down)) != 0;
+        return fp16 || int8_enabled(type, down);
+    }
+
+    constexpr bool can_chain(ggml_type up, ggml_type down) const {
+        return chain && int8_enabled(up, false) && int8_enabled(down, true);
     }
 
     static bool accepts_input(const ggml_tensor * x) {
@@ -60,10 +73,10 @@ struct sm72_moe_policy {
         const bool down = x->ne[1] != 1;
         const int64_t n = x->ne[2];
         const int columns = width ? width : (n > 256 ? 32 : 16);
-        if (!enabled(w->type, down) || !accepts_input(x) || (columns != 8 && columns != 16 && columns != 32)) {
+        if (!enabled(w->type, down) || !accepts_input(x)) {
             return {};
         }
-        const bool integer = columns >= 16 && (int8_products & bit(w->type, down)) &&
+        const bool integer = int8_enabled(w->type, down) &&
                              !(uintptr_t(w->data) & 15u) && (!gate || !(uintptr_t(gate->data) & 15u));
         // The FP16 specialization only handles Q5_K and Q6_K.
         if (!integer && w->type == GGML_TYPE_Q4_K) {

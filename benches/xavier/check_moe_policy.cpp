@@ -48,6 +48,30 @@ int main() {
     check(half.select(down, y).columns == 32 && !half.select(down, y).int8, "Q6_K half fallback");
     check(!q6.select(down, y).columns && output.select(down, y).int8, "direction takes precedence");
 
+    // An aligned launch at a supported length exercises every possible
+    // static path. Planning must not extend lifetimes for disabled chains.
+    for (int width : { 0, 8, 16, 24, 32 }) {
+        for (int mask = 0; mask < 8; ++mask) {
+            for (int integer = 0; integer < 8; ++integer) {
+                const sm72_moe_policy policy{ mask, integer, width, true };
+                const auto types = { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0 };
+                for (auto up_type : types) {
+                    ggml_tensor up = *w;
+                    up.type = up_type;
+                    const auto first = policy.select(&up, x);
+                    check(policy.enabled(up_type, false) == (first.columns != 0), "pair planning");
+                    for (auto down_type : types) {
+                        ggml_tensor d = *down;
+                        d.type = down_type;
+                        const auto second = policy.select(&d, y);
+                        check(policy.can_chain(up_type, down_type) == (first.int8 && second.int8), "chain planning");
+                    }
+                }
+            }
+        }
+    }
+    check(!sm72_moe_policy{ 7, 7, 32, false }.can_chain(w->type, down->type), "disabled chain");
+
     alignas(16) char view[16] = {};
     ggml_tensor gate = *w;
     gate.data = view + 2;

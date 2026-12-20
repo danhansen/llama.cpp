@@ -442,7 +442,8 @@ static bool sm72_can_chain(const ggml_cgraph * graph, int i, const ggml_tensor *
         return false;
     }
     const auto * d = down->src[0];
-    return d->ne[1] == up->src[0]->ne[0] && d->ne[2] == up->src[0]->ne[2] &&
+    return sm72_moe_options().can_chain(up->src[0]->type, d->type) &&
+           d->ne[1] == up->src[0]->ne[0] && d->ne[2] == up->src[0]->ne[2] &&
            sm72_moe_shape::matches(d, glu, up->src[2], down);
 }
 
