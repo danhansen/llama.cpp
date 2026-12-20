@@ -52,6 +52,47 @@ int main() {
         GGML_ASSERT(rows == expected);
     }
 
+    {
+        // Physical cell order is not position order. Include duplicate
+        // positions, shared cells, complete words, holes and a partial tail.
+        llama_kv_cells cells;
+        cells.resize(259);
+        for (uint32_t i = 0; i < cells.size(); ++i) {
+            if (i >= 128 && i < 192) {
+                continue;
+            }
+            cells.pos_set(i, (i*17 % 259)/2);
+            cells.seq_add(i, 0);
+            if (i < 64 || i % 3 == 0) {
+                cells.seq_add(i, 1);
+            }
+        }
+        auto check = [&](llama_seq_id seq, llama_pos p, uint32_t n, bool expected) {
+            std::vector<uint16_t> row(n + 1, 42);
+            GGML_ASSERT(cells.try_fill_causal_mask<uint16_t>(seq, p, n, row.data(), 0, 0xfc00) == expected);
+            for (uint32_t i = 0; i < n; ++i) {
+                const bool keep = !cells.is_empty(i) && cells.seq_has(i, seq) && cells.pos_get(i) <= p;
+                GGML_ASSERT(row[i] == (expected ? (keep ? 0 : 0xfc00) : 42));
+            }
+            GGML_ASSERT(row.back() == 42);
+        };
+        for (auto n : { 63u, 64u, 65u, 128u, 193u, 258u, 259u }) {
+            check(0, 129, n, true);
+            check(0, 113, n, true);
+            check(1, 110, n, true);
+            check(0,   0, n, false);
+            check(2, 128, n, false);
+        }
+        const auto saved = cells.cp(0, 66);
+        cells.seq_rm(0, 115, 130);
+        check(0, 103, 259, true);
+        check(1, 120, 259, true);
+        cells.set(0, saved);
+        check(0, 113, 259, true);
+        cells.reset();
+        check(0, 113, 259, true);
+    }
+
     llama_backend_init();
 
     {

@@ -392,6 +392,47 @@ public:
         return seq_pos[seq_id];
     }
 
+    // Expand one scalar causal row in physical cell order. Sequence membership
+    // already excludes holes and other branches. Only cells ahead of the query
+    // need correction. Fall back before writing if the suffix is long or the
+    // secondary indices are unavailable (e.g. a temporary rollback snapshot).
+    template<typename T>
+    bool try_fill_causal_mask(llama_seq_id seq_id, llama_pos p, uint32_t n, T * dst, T keep, T drop) const {
+        assert(seq_id >= 0 && seq_id < LLAMA_MAX_SEQ);
+
+        const auto & bits = seq_bits[seq_id];
+        if (n > pos.size() || bits.empty()) {
+            return false;
+        }
+
+        const auto & sp = seq_pos[seq_id];
+        auto stop = sp.rbegin();
+        for (int count = 0; stop != sp.rend() && stop->first > p; ++stop) {
+            if (++count > 64) {
+                return false;
+            }
+        }
+
+        for (size_t i = 0; i < n; i += 64) {
+            const uint64_t word = bits[i/64];
+            const size_t len = std::min<size_t>(64, n - i);
+            if (word == UINT64_MAX || word == 0) {
+                std::fill_n(dst + i, len, word ? keep : drop);
+            } else {
+                for (size_t j = 0; j < len; ++j) {
+                    dst[i + j] = ((word >> j) & 1) ? keep : drop;
+                }
+            }
+        }
+
+        for (auto it = sp.rbegin(); it != stop; ++it) {
+            if (it->second < n) {
+                dst[it->second] = drop;
+            }
+        }
+        return true;
+    }
+
     // the token of the cell of sequence seq_id at the largest position <= p
     // when several cells share that position, the one with the highest index wins
     // return LLAMA_TOKEN_NULL if the sequence has no cell at or before p

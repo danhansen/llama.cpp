@@ -1774,6 +1774,16 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
 
             const uint64_t idst = n_kv*i;
 
+            // Short decode batches can share a long prefix across many
+            // sequences. Use the transposed membership bits instead of
+            // rereading the per-cell sequence sets for every branch.
+            if constexpr (causal && !swa && !is_2d && !alibi) {
+                if (!rows && n_tps <= 32 && n_kv >= 4096 && n_kv <= cells.size() &&
+                        cells.try_fill_causal_mask(seq_id, p1, uint32_t(n_kv), data + idst, mask_keep, mask_drop)) {
+                    continue;
+                }
+            }
+
             // for tokens of the same sequence, the mask is mostly the same, so we can reuse it
             // the only cells that could change are the ones that are with similar positions as the
             //   ones in the batch (i.e. due to causal masking, SWA, etc.)
