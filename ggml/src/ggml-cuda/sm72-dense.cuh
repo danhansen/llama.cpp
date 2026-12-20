@@ -2,7 +2,39 @@
 
 #include "common-context.cuh"
 
-#if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
+#if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+
+// Providers are local to the inference thread. The phase stays an integer for ABI compatibility.
+// Queries have no side effects. Submit and join must return the queried row count.
+enum sm72_split_phase {
+    SM72_SPLIT_QUERY  = 0,
+    SM72_SPLIT_SUBMIT = 1,
+    SM72_SPLIT_JOIN   = 2,
+};
+
+using sm72_split_cb = int (*)(cudaStream_t, int, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, ggml_tensor *);
+using sm72_product_cb = bool (*)(cudaStream_t, ggml_tensor *, const ggml_tensor *, ggml_tensor *);
+
+extern "C" {
+    // Vision counts the GPU prefix. Text counts the provider suffix.
+    GGML_BACKEND_API void sm72_vision_register(sm72_split_cb cb);
+    GGML_BACKEND_API void sm72_product_register(sm72_product_cb cb);
+#if CUDART_VERSION >= 11080
+    GGML_BACKEND_API void sm72_swiglu_register(sm72_split_cb cb);
+    GGML_BACKEND_API void sm72_projection_register(sm72_split_cb cb);
+#endif
+}
+
+static inline bool sm72_can_submit(cudaStream_t stream) {
+    cudaStreamCaptureStatus status;
+    CUDA_CHECK(cudaStreamIsCapturing(stream, &status));
+    return status == cudaStreamCaptureStatusNone;
+}
+
+bool sm72_vision_ffn(ggml_backend_cuda_context & ctx, ggml_tensor * add, ggml_tensor * act, ggml_tensor * dst);
+bool sm72_vision_split(ggml_backend_cuda_context & ctx, ggml_tensor * up, ggml_tensor * add, ggml_tensor * act, ggml_tensor * dst);
+
+#if CUDART_VERSION >= 11080
 
 // The packed RMS scratch is live through the last projection in the
 // current graph split. The optional second view holds a different INT8
@@ -42,4 +74,5 @@ bool sm72_resident_packed(const ggml_tensor * w);
 void sm72_resident_export(const ggml_tensor * w, void * dst, cudaStream_t stream);
 
 bool sm72_lt_saved(const ggml_tensor * w, cudaStream_t stream, float2 ** gains, unsigned ** codes);
-#endif
+#endif // CUDART_VERSION >= 11080
+#endif // CUDA

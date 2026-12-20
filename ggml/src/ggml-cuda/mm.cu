@@ -386,13 +386,11 @@ static __global__ void sm72_gelu_to_half(const float4 * __restrict__ x,
 // Optional split of the hidden channels of an unbatched vision FFN.
 // The callback owns the omitted suffix. The GPU keeps a prefix of both
 // matrices and the caller still applies the contraction bias once.
-using sm72_vision_split_cb = int (*)(cudaStream_t, int, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, ggml_tensor *);
-static thread_local sm72_vision_split_cb sm72_vision_cb = nullptr;
-extern "C" __attribute__((visibility("default"))) void sm72_vision_register(sm72_vision_split_cb cb) {
+static thread_local sm72_split_cb sm72_vision_cb = nullptr;
+extern "C" void sm72_vision_register(sm72_split_cb cb) {
     sm72_vision_cb = cb;
 }
 
-bool sm72_vision_split(ggml_backend_cuda_context &, ggml_tensor *, ggml_tensor *, ggml_tensor *, ggml_tensor *);
 bool sm72_vision_split(ggml_backend_cuda_context & ctx, ggml_tensor * up, ggml_tensor * add, ggml_tensor * act, ggml_tensor * dst) {
     if (!sm72_vision_cb || ggml_cuda_info().devices[ctx.device].cc != 720 || getenv("GGML_CUDA_CUBLAS_COMPUTE_TYPE") ||
             ggml_prec_get_acc(up) != GGML_PREC_BF16 || ggml_prec_get_acc(dst) != GGML_PREC_BF16 ||
@@ -413,10 +411,10 @@ bool sm72_vision_split(ggml_backend_cuda_context & ctx, ggml_tensor * up, ggml_t
     for (const auto * t : {x,w,b,d,static_cast<const ggml_tensor *>(dst)}) {
         if (!ggml_is_matrix(t) || !ggml_is_contiguous(t) || uintptr_t(t->data)%16) return false;
     }
-    cudaStreamCaptureStatus status;
-    CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &status));
-    if (status != cudaStreamCaptureStatusNone) return false;
-    const int keep = sm72_vision_cb(ctx.stream(), 0, up, b, d, dst);
+    if (!sm72_can_submit(ctx.stream())) {
+        return false;
+    }
+    const int keep = sm72_vision_cb(ctx.stream(), SM72_SPLIT_QUERY, up, b, d, dst);
     if (!keep) return false;
     GGML_ASSERT(keep > 0 && keep < up->ne[0] && keep%128 == 0);
 
@@ -437,7 +435,7 @@ bool sm72_vision_split(ggml_backend_cuda_context & ctx, ggml_tensor * up, ggml_t
     auto mid = resize(*up, keep, rows, GGML_TYPE_F32, pre.get());
     ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_F16>(ctx, &win, x, &mid);
 
-    GGML_ASSERT(sm72_vision_cb(ctx.stream(), 1, up, b, d, dst) == keep);
+    GGML_ASSERT(sm72_vision_cb(ctx.stream(), SM72_SPLIT_SUBMIT, up, b, d, dst) == keep);
     ggml_cuda_pool_alloc<half> input(ctx.pool(), size_t(rows)*keep);
     sm72_gelu_to_half<<<dim3((keep/4+127)/128,rows),128,0,ctx.stream()>>>(
         reinterpret_cast<const float4 *>(pre.get()), static_cast<const float4 *>(b->data),
@@ -456,11 +454,10 @@ bool sm72_vision_split(ggml_backend_cuda_context & ctx, ggml_tensor * up, ggml_t
     // A prefix with the original pitch uses the Q8_0 strided conversion.
     auto hidden = resize(*act, keep, rows, GGML_TYPE_F16, input.get());
     ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_F16>(ctx, &wout, &hidden, dst);
-    GGML_ASSERT(sm72_vision_cb(ctx.stream(), 2, up, b, d, dst) == keep);
+    GGML_ASSERT(sm72_vision_cb(ctx.stream(), SM72_SPLIT_JOIN, up, b, d, dst) == keep);
     return true;
 }
 
-bool sm72_vision_ffn(ggml_backend_cuda_context & ctx, ggml_tensor * add, ggml_tensor * act, ggml_tensor * dst);
 bool sm72_vision_ffn(ggml_backend_cuda_context & ctx, ggml_tensor * add, ggml_tensor * act, ggml_tensor * dst) {
     static const int mode=getenv("GGML_CUDA_SM72_VISION_HALF") ? atoi(getenv("GGML_CUDA_SM72_VISION_HALF")) : 0;
     if ((mode!=1 && mode!=2) || ggml_cuda_info().devices[ctx.device].cc!=720 ||
@@ -1951,16 +1948,15 @@ static void sm72_lt_materialize(const ggml_tensor * w, cudaStream_t stream, floa
 // Optional application-owned suffix of a fused SwiGLU projection.
 // Phase 0 queries the number of rows without queueing work. Commit it
 // only after selecting an IMMA algorithm, then join before consumption.
-using sm72_swiglu_cb = int (*)(cudaStream_t, int, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, ggml_tensor *);
-static thread_local sm72_swiglu_cb sm72_swiglu_hook = nullptr;
-extern "C" __attribute__((visibility("default"))) void sm72_swiglu_register(sm72_swiglu_cb cb) {
+static thread_local sm72_split_cb sm72_swiglu_hook = nullptr;
+extern "C" void sm72_swiglu_register(sm72_split_cb cb) {
     sm72_swiglu_hook = cb;
 }
 
 // The corrected dense projection has no gate. Preserve the output pitch
 // while the GPU materializes and computes only the leading rows.
-static thread_local sm72_swiglu_cb sm72_projection_hook = nullptr;
-extern "C" __attribute__((visibility("default"))) void sm72_projection_register(sm72_swiglu_cb cb) {
+static thread_local sm72_split_cb sm72_projection_hook = nullptr;
+extern "C" void sm72_projection_register(sm72_split_cb cb) {
     sm72_projection_hook = cb;
 }
 
@@ -1974,19 +1970,17 @@ static bool sm72_lt_run(ggml_backend_cuda_context & ctx,const ggml_tensor * w,co
                        k >= 2048 && k <= 20480;
     auto hook = !Alternate && ggml_cuda_info().devices[ctx.device].cc == 720 ?
             (gate ? sm72_swiglu_hook : carry && ggml_is_contiguous(y) ? sm72_projection_hook : nullptr) : nullptr;
-    if (hook) {
-        cudaStreamCaptureStatus status;
-        CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &status));
-        if (status != cudaStreamCaptureStatusNone) hook = nullptr;
+    if (hook && !sm72_can_submit(ctx.stream())) {
+        hook = nullptr;
     }
-    const int side = hook ? hook(ctx.stream(), 0, w, gate, x, y) : 0;
+    const int side = hook ? hook(ctx.stream(), SM72_SPLIT_QUERY, w, gate, x, y) : 0;
     // A complete independent projection may have been issued from an
     // earlier branch sharing the same input. Let the provider join the
     // result here, without constructing a zero-row cuBLASLt matrix.
     if (hook && !gate && side > 0 && side == stride) {
         cudaStream_t stream = ctx.stream();
-        GGML_ASSERT(hook(stream, 1, w, gate, x, y) == side);
-        GGML_ASSERT(hook(stream, 2, w, gate, x, y) == side);
+        GGML_ASSERT(hook(stream, SM72_SPLIT_SUBMIT, w, gate, x, y) == side);
+        GGML_ASSERT(hook(stream, SM72_SPLIT_JOIN, w, gate, x, y) == side);
         return true;
     }
     GGML_ASSERT(side >= 0 && side < stride && side % 128 == 0);
@@ -2035,7 +2029,7 @@ static bool sm72_lt_run(ggml_backend_cuda_context & ctx,const ggml_tensor * w,co
             }
         }
         cudaStream_t stream=ctx.stream();
-        if (hook) GGML_ASSERT(hook(stream, 1, w, gate, x, y) == side);
+        if (hook) GGML_ASSERT(hook(stream, SM72_SPLIT_SUBMIT, w, gate, x, y) == side);
         ggml_cuda_pool_alloc<float2> wg(ctx.pool(),m);
         // The scratch is valid only in this graph evaluation, and only
         // when the producer wrote the requested number of packed rows.
@@ -2118,7 +2112,7 @@ static bool sm72_lt_run(ggml_backend_cuda_context & ctx,const ggml_tensor * w,co
                 z.get(),static_cast<float *>(y->data),up_gain,gains,m,valid);
         }
         CUDA_CHECK(cudaGetLastError());
-        if (hook) GGML_ASSERT(hook(stream, 2, w, gate, x, y) == side);
+        if (hook) GGML_ASSERT(hook(stream, SM72_SPLIT_JOIN, w, gate, x, y) == side);
         used=true;
     }
     CUBLAS_CHECK(cublasLtMatrixLayoutDestroy(a));

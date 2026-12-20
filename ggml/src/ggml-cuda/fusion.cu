@@ -2353,15 +2353,12 @@ static int sm72_try_gdn_final(ggml_backend_cuda_context *ctx,ggml_cgraph *g,int 
 
 // try and fuse nodes and return the number of nodes to skip
 #if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-extern bool sm72_vision_ffn(ggml_backend_cuda_context &,ggml_tensor *,ggml_tensor *,ggml_tensor *);
-extern bool sm72_vision_split(ggml_backend_cuda_context &,ggml_tensor *,ggml_tensor *,ggml_tensor *,ggml_tensor *);
 
 // An external projection may have been submitted earlier in the graph.
 // A provider may consume the pending result directly in the product if
 // neither intermediate has any other reader. A decline has no side effects.
-using sm72_product_cb = bool (*)(cudaStream_t, ggml_tensor *, const ggml_tensor *, ggml_tensor *);
 static thread_local sm72_product_cb sm72_product_hook = nullptr;
-extern "C" __attribute__((visibility("default"))) void sm72_product_register(sm72_product_cb cb) {
+extern "C" void sm72_product_register(sm72_product_cb cb) {
     sm72_product_hook = cb;
 }
 
@@ -2393,9 +2390,7 @@ static bool sm72_try_product(ggml_backend_cuda_context & ctx, ggml_cgraph * grap
     if (!ggml_cuda_check_fusion_memory_ranges(graph, i, 3, out, 1, alias, true)) {
         return false;
     }
-    cudaStreamCaptureStatus status;
-    CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &status));
-    return status == cudaStreamCaptureStatusNone && sm72_product_hook(ctx.stream(), mm, x, dst);
+    return sm72_can_submit(ctx.stream()) && sm72_product_hook(ctx.stream(), mm, x, dst);
 }
 #endif
 
