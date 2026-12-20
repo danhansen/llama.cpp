@@ -986,6 +986,36 @@ void llama_context::sched_sync_family() {
     }
 }
 
+// A single DFlash2 draft shares the target's compute arena. The large pass
+// ingests target features into K/V. Only the short noise block needs a
+// vocabulary projection and selector. Reserve both actual graph shapes,
+// retaining the token graph last for sampler and logits discovery.
+static bool llama_dflash_separate_reserve(const llama_context & ctx, uint32_t rows) {
+    const auto & model = ctx.get_model();
+    if (model.arch != LLM_ARCH_DFLASH || !model.dflash_selector_hidden || model.no_alloc()) {
+        return false;
+    }
+    const auto & cp = ctx.get_cparams();
+    const uint32_t block = model.hparams.dflash_block_size;
+    const char * option = getenv("LLAMA_DFLASH_SEPARATE_RESERVE");
+    return option && std::strcmp(option, "1") == 0 && cp.ctx_other && !cp.training &&
+           !cp.pipeline_parallel && cp.n_seq_max == 1 && block > 1 && rows > block &&
+           cp.n_outputs_max_per_seq == block && cp.n_outputs_max >= block;
+}
+
+static uint32_t llama_reserve_dflash_features(
+        llama_context & ctx, uint32_t rows, const llama_memory_context_i * mctx) {
+    if (!mctx || !llama_dflash_separate_reserve(ctx, rows)) {
+        return rows;
+    }
+    const auto block = ctx.get_model().hparams.dflash_block_size;
+    if (!ctx.graph_reserve(rows, 1, 0, mctx)) {
+        throw std::runtime_error("failed to reserve DFlash2 feature injection");
+    }
+    LLAMA_LOG_INFO("%s: DFlash2 reserve feature_rows=%u token_rows=%u\n", __func__, rows, block);
+    return block;
+}
+
 void llama_context::sched_reserve() {
     // the contexts that share the compute buffers must be done with them, before this context uses or grows them
     sched_sync_family();
@@ -1003,7 +1033,7 @@ void llama_context::sched_reserve() {
     const int64_t t_start_us = ggml_time_us();
 
     const uint32_t n_seqs = cparams.n_seq_max;
-    const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
+    const uint32_t feature_rows = std::min(cparams.n_ctx, cparams.n_ubatch);
 
     const size_t max_nodes = this->graph_max_nodes();
 
@@ -1036,12 +1066,13 @@ void llama_context::sched_reserve() {
         }
     }
 
-    // avoid reserving graphs with zero outputs - assume one output per sequence
+    resolve_fused_ops(mctx.get(), n_seqs);
+
+    // Token batches produce at least one output per sequence.
+    const uint32_t n_tokens = llama_reserve_dflash_features(*this, feature_rows, mctx.get());
     const int n_outputs = n_seqs;
 
     LLAMA_LOG_DEBUG("%s: worst-case: n_tokens = %d, n_seqs = %d, n_outputs = %d\n", __func__, n_tokens, n_seqs, n_outputs);
-
-    resolve_fused_ops(mctx.get(), n_seqs);
 
     // the MoE cache borrows the part of the compute buffer that only the large ubatches use
     // only the main decoder uses the borrowed layers
@@ -1305,7 +1336,8 @@ bool llama_context::memory_update(bool optimize) {
         }
 
         const uint32_t n_seqs = cparams.n_seq_max;
-        const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
+        const uint32_t n_tokens = llama_reserve_dflash_features(
+                *this, std::min(cparams.n_ctx, cparams.n_ubatch), mctx.get());
 
         const uint32_t n_outputs_max = std::min(n_tokens, cparams.n_outputs_max);
 
@@ -3326,7 +3358,9 @@ static void ubatch_prepare_reserve(
 ggml_cgraph * llama_context::graph_reserve(
         uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only, size_t * sizes) {
     LLAMA_LOG_DEBUG("%s: reserving a graph for ubatch with n_tokens = %4u, n_seqs = %2u, n_outputs = %4u\n", __func__, n_tokens, n_seqs, n_outputs);
-    GGML_ASSERT(n_outputs >= 1);
+    const bool feature_injection = n_outputs == 0 && n_seqs == 1 && !split_only && !sizes && mctx &&
+            llama_dflash_separate_reserve(*this, n_tokens);
+    GGML_ASSERT(n_outputs >= 1 || feature_injection);
 
     if (n_tokens % n_seqs != 0) {
         n_tokens = ((n_tokens + (n_seqs - 1)) / n_seqs) * n_seqs; // round to next multiple of n_seqs
@@ -3351,6 +3385,19 @@ ggml_cgraph * llama_context::graph_reserve(
     llama_ubatch ubatch = balloc.ubatch_reserve(n_tokens/n_seqs, n_seqs);
 
     ubatch_prepare_reserve(ubatch, n_outputs, sampling.samplers, cparams.n_outputs_max_per_seq);
+    if (feature_injection) {
+        // Reserve-only input markers live with the dummy batch. No input is
+        // read or copied. Before the parent creates its feature buffer, the
+        // draft uses the host embedding path with the same feature width.
+        ubatch.token = nullptr;
+        if (supports_embd_row()) {
+            ubatch.data->embd_row.resize(n_tokens, 0);
+            ubatch.embd_row = ubatch.data->embd_row.data();
+        } else {
+            ubatch.data->embd.resize(1);
+            ubatch.embd = ubatch.data->embd.data();
+        }
+    }
 
     auto * res = gf_res_reserve.get();
 

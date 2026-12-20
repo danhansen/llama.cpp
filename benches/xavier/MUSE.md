@@ -172,6 +172,14 @@ for mib in 2 16; do
 done
 ```
 
+### Reserve separate DFlash2 graph shapes
+
+For one sequence with a DFlash2 draft, the feature injection and the draft token pass use different shapes. The injection pass reads the target's hidden states for a full microbatch and populates the draft KV cache. The token pass evaluates the draft block with a vocabulary projection and a selector.
+
+Set `LLAMA_DFLASH_SEPARATE_RESERVE=1` before starting a new server to reserve the two shapes independently. The scheduler can reuse its compute buffers for both. This option leaves the batch settings, weight formats and context capacity unchanged. It applies when the draft has a selector and a parent context, the microbatch exceeds the model's draft block size, and the output limit per sequence equals the block size. Training, allocation estimates, pipeline parallelism and multiple sequences keep the standard reservation.
+
+Check the startup log for `DFlash2 reserve feature_rows=` and `token_rows=`. Compare the **last** CUDA compute allocation once the target has set up its feature buffer. When testing, use identical prompt IDs, temperature, output limit and draft settings in separate processes with the switch unset and set. Verify output IDs, proposed and accepted counts, graph reallocations and memory at the same points in each request. Check both a short request and a full microbatch with a remainder. A smaller value of `--spec-draft-n-ubatch` also changes feature processing, so measure it separately.
+
 ### Keeping Q4_K weights in verification order
 
 Use the local inference exports above and substitute these settings for the 3,072 MiB table. Start a fresh, single-device process with immutable weights. Keep the Balanced prefill correction and the 12-path tree.
