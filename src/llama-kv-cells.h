@@ -704,7 +704,9 @@ private:
     }
 
     void seq_pos_inc(llama_seq_id s, uint32_t i) {
-        seq_pos[s].insert({ pos[i], i });
+        // Appends and sequence copies usually arrive in position order.
+        // A hole or a shifted position falls back to the usual set lookup.
+        seq_pos[s].insert(seq_pos[s].end(), { pos[i], i });
 
         if (seq_bits[s].empty()) {
             seq_bits[s].assign((pos.size() + 63)/64, 0);
