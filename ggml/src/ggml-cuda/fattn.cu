@@ -1191,11 +1191,15 @@ static constexpr int sm72_window_verify_kv  = 65536;
 static constexpr int sm72_window_long_kv    = 409600;
 static constexpr size_t sm72_window_scratch = 4*32*(64+4)*sizeof(half2);
 static_assert(sm72_window_long_kv % 256 == 0);
-static_assert(sm72_window_scratch + 2*(sm72_window_long_kv/256)*sizeof(uint32_t) + 4*sizeof(int2) <= 48*1024);
+// Simultaneous K and V storage occupies the existing combination workspace.
+// The four padded mask rows follow both tiles.
+static constexpr size_t sm72_window_pair_scratch = 2*64*68*sizeof(half2) + 4*72*sizeof(half);
+static_assert(sm72_window_pair_scratch >= sm72_window_scratch);
+static_assert(sm72_window_pair_scratch + 2*(sm72_window_long_kv/256)*sizeof(uint32_t) + 4*sizeof(int2) <= 48*1024);
 
 // Each CTA processes four adjacent queries and the 16 heads that share
 // a KV head. Alternate short and long causal tiles to balance the last wave.
-template<int MaxKV>
+template<int MaxKV, bool StageKV = false>
 static __global__ void __launch_bounds__(128, 2) flash_attn_ext_f16_window(
         const float2 * __restrict__ q, const half2 * __restrict__ k, const half2 * __restrict__ v,
         const half * __restrict__ mask, float2 * __restrict__ out, uint3 nq, int heads, int kv,
@@ -1248,7 +1252,7 @@ static __global__ void __launch_bounds__(128, 2) flash_attn_ext_f16_window(
         hi = max(hi, extent[i].y);
     }
     const bool empty = hi < lo;
-    flash_attn_ext_f16_process_tile<128, 128, 4, 16, 4, false, false, false, false, false, false, half2, half2>(
+    flash_attn_ext_f16_process_tile<128, 128, 4, 16, 4, false, false, false, false, false, false, half2, half2, StageKV>(
         q + head*sq2, k + group*sk2, v + group*sv2, mask, nullptr, nullptr, out + head*64, nullptr,
         scale, 1.f, 0.f, nq, heads, 16, kv, sq1, sq2, sk1, sv1, sm1, fattn_bias_indexed{}, jt, 0,
         empty ? 0 : lo, empty ? kv/64 : hi+1, kv/64, empty ? nullptr : live, empty ? nullptr : nonzero);
@@ -1681,9 +1685,14 @@ static bool sm72_gqa128(ggml_backend_cuda_context & ctx,ggml_tensor * dst) {
                       cfg.nbatch_V2 == 64 && cfg.nbatch_combine == 64 && cfg.Q_in_reg);
         float scale;
         memcpy(&scale, dst->op_params, sizeof(scale));
+        static const bool stage_kv = ggml_cuda_env_flag("GGML_CUDA_SM72_STAGE_KV");
         auto kernel = k->ne[1] <= sm72_window_prefill_kv ?
             flash_attn_ext_f16_window<sm72_window_prefill_kv> : flash_attn_ext_f16_window<sm72_window_long_kv>;
-        kernel<<<dim3((q->ne[1]+3)/4, k->ne[2]), dim3(32, 4), sm72_window_scratch, ctx.stream()>>>(
+        if (stage_kv) {
+            kernel = flash_attn_ext_f16_window<sm72_window_long_kv, true>;
+        }
+        const size_t scratch = stage_kv ? sm72_window_pair_scratch : sm72_window_scratch;
+        kernel<<<dim3((q->ne[1]+3)/4, k->ne[2]), dim3(32, 4), scratch, ctx.stream()>>>(
             static_cast<const float2 *>(q->data), static_cast<const half2 *>(k->data),
             static_cast<const half2 *>(v->data), static_cast<const half *>(mask->data),
             static_cast<float2 *>(dst->data), init_fastdiv_values(q->ne[1]), q->ne[2], k->ne[1],

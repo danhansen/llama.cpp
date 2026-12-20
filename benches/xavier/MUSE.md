@@ -726,6 +726,8 @@ The optional `depths` sweep in `gqa_lab` checks full-history and wrapped masks, 
 
 Set `GGML_CUDA_SM72_LONG_WINDOW=1` in a separate process to extend the selected window kernels to 409,600 padded keys. This requires `GGML_CUDA_SM72_GQA=4` and the corresponding prefill or verification window switch. The normal limits are 32,768 keys during prefill and 65,536 during verification. Larger contexts use the regular grouped kernel. The longer specialization budgets up to 12,800 additional shared bytes per block for visibility and mask bits. Test both paths at 131,072 keys and the extra two KV pads used to reserve a 512-token answer.
 
+To try staging keys and values together in the four-query prefill kernel, set `GGML_CUDA_SM72_STAGE_KV=1`. This optional variant loads two independent full tiles into shared memory before the score computation. It keeps one barrier after both loads and one before overwriting the tiles. Total static and dynamic shared storage is 48,224 bytes per block. Compare it to the same window policy with staging disabled. Check the output matrices and the separate profiler capture before comparing latency. This switch leaves the 16-query verifier unchanged.
+
 ```bash
 mkdir -p gqa-depths
 GGML_CUDA_SM72_GQA=4 GGML_CUDA_SM72_WINDOW=1 GGML_CUDA_SM72_VERIFY_WINDOW=1 \
