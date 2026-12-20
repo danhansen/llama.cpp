@@ -206,13 +206,13 @@ bool run(ggml_backend_t gpu,sample c,bool profile,int reps,const char *dir) {
 }
 
 int main(int argc,char ** argv) try {
-    check(argc==4 || argc==5,"gqa_lab time|profile REPEATS full|screen|masks|verify|depths|uniform [OUTPUT_DIR]");
+    check(argc==4 || argc==5,"gqa_lab time|profile REPEATS full|screen|masks|verify|depths|rates|uniform [OUTPUT_DIR]");
     const auto cmd=std::string(argv[1]);
     const bool profile=cmd=="profile";
     const int reps=std::stoi(argv[2]);
     const std::string test=argv[3];
     const bool uniform = test == "uniform";
-    check((test=="full"||test=="screen"||test=="masks"||test=="verify"||test=="depths"||uniform) && (profile || cmd=="time") && reps>=1 && reps<=31,"bad arguments");
+    check((test=="full"||test=="screen"||test=="masks"||test=="verify"||test=="depths"||test=="rates"||uniform) && (profile || cmd=="time") && reps>=1 && reps<=31,"bad arguments");
     auto gpu=ggml_backend_cuda_init(0);
     check(gpu,"CUDA");
     std::puts("case,n,kv,past,window,hash,relative_l2,worst,min_us,median_us,max_us,causal_tops");
@@ -254,6 +254,15 @@ int main(int argc,char ** argv) try {
         cases.push_back({129, 409600, 2048, 1});
         cases.push_back({16, 409600, 2048, 1});
         cases.push_back({16, 409856, 2048, 5}); // four branches across a circular wrap
+    }
+    if (test == "rates") {
+        // Compare a full prompt batch and a small verification tree at the
+        // next padded KV size. Keep two wrapped, short-history controls.
+        cases = {{2048, 2048, 0}, {2048, 4096, 2048, 1}, {16, 4096, 2048, 5}};
+        for (int kv : {4096, 32768, 65536, 131072}) {
+            cases.push_back({2048, kv, 0});
+            cases.push_back({16, kv+256, 0, 4});
+        }
     }
     if (uniform) {
         // Bracket long FP16 value reductions with and without a K split.
