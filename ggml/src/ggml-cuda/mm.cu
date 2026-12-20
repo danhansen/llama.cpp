@@ -383,6 +383,76 @@ static __global__ void sm72_gelu_to_half(const float4 * __restrict__ x,
     out[2*i+1]=__floats2half2_rn(sm72_exact_gelu(a.z+b.z),sm72_exact_gelu(a.w+b.w));
 }
 
+// Optional split of the hidden channels of an unbatched vision FFN.
+// The callback owns the omitted suffix. The GPU keeps a prefix of both
+// matrices and the caller still applies the contraction bias once.
+using sm72_vision_split_cb = int (*)(cudaStream_t, int, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, ggml_tensor *);
+static thread_local sm72_vision_split_cb sm72_vision_cb = nullptr;
+extern "C" __attribute__((visibility("default"))) void sm72_vision_register(sm72_vision_split_cb cb) {
+    sm72_vision_cb = cb;
+}
+
+bool sm72_vision_split(ggml_backend_cuda_context &, ggml_tensor *, ggml_tensor *, ggml_tensor *, ggml_tensor *);
+bool sm72_vision_split(ggml_backend_cuda_context & ctx, ggml_tensor * up, ggml_tensor * add, ggml_tensor * act, ggml_tensor * dst) {
+    if (!sm72_vision_cb || ggml_cuda_info().devices[ctx.device].cc != 720 || getenv("GGML_CUDA_CUBLAS_COMPUTE_TYPE") ||
+            ggml_prec_get_acc(up) != GGML_PREC_BF16 || ggml_prec_get_acc(dst) != GGML_PREC_BF16 ||
+            add->src[0] != up || act->src[0] != add || dst->src[1] != act || ggml_get_unary_op(act) != GGML_UNARY_OP_GELU_ERF ||
+            ggml_get_src_scale(up,0) || ggml_get_src_scale(up,1) || ggml_get_src_scale(dst,0) || ggml_get_src_scale(dst,1)) {
+        return false;
+    }
+    const auto * x = up->src[1], * w = up->src[0], * b = add->src[1], * d = dst->src[0];
+    if (!x || !b || !w || !d || x->type != GGML_TYPE_F32 || w->type != GGML_TYPE_Q4_1 || b->type != GGML_TYPE_F32 ||
+            d->type != GGML_TYPE_Q8_0 || up->type != GGML_TYPE_F32 || add->type != GGML_TYPE_F32 ||
+            act->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || !ggml_is_vector(b) ||
+            !ggml_are_same_shape(up,add) || !ggml_are_same_shape(up,act) || !ggml_are_same_shape(x,dst) ||
+            w->ne[0] != x->ne[0] || w->ne[1] != up->ne[0] || up->ne[0] != b->ne[0] || up->ne[1] != x->ne[1] ||
+            d->ne[0] != up->ne[0] || d->ne[1] != x->ne[0] || x->ne[0] % 32 || up->ne[0] % 32 ||
+            x->ne[0] > 16384 || up->ne[0] > 16384 || x->ne[1] > 16384 || x->ne[1] < 32) {
+        return false;
+    }
+    for (const auto * t : {x,w,b,d,static_cast<const ggml_tensor *>(dst)}) {
+        if (!ggml_is_matrix(t) || !ggml_is_contiguous(t) || uintptr_t(t->data)%16) return false;
+    }
+    cudaStreamCaptureStatus status;
+    CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &status));
+    if (status != cudaStreamCaptureStatusNone) return false;
+    const int keep = sm72_vision_cb(ctx.stream(), 0, up, b, d, dst);
+    if (!keep) return false;
+    GGML_ASSERT(keep > 0 && keep < up->ne[0] && keep%128 == 0);
+
+    auto resize = [](ggml_tensor t, int k, int m, ggml_type type, void * ptr) {
+        t.type = type;
+        t.ne[0] = k;
+        t.ne[1] = m;
+        t.nb[0] = ggml_type_size(type);
+        t.nb[1] = ggml_row_size(type,k);
+        t.nb[2] = t.nb[3] = t.nb[1]*m;
+        t.data = ptr;
+        return t;
+    };
+    const int rows = int(x->ne[1]);
+    const int width = int(x->ne[0]);
+    ggml_cuda_pool_alloc<float> pre(ctx.pool(), size_t(rows)*keep);
+    auto win = resize(*w, width, keep, w->type, w->data);
+    auto mid = resize(*up, keep, rows, GGML_TYPE_F32, pre.get());
+    ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_F16>(ctx, &win, x, &mid);
+
+    GGML_ASSERT(sm72_vision_cb(ctx.stream(), 1, up, b, d, dst) == keep);
+    ggml_cuda_pool_alloc<half> input(ctx.pool(), size_t(rows)*keep);
+    sm72_gelu_to_half<<<dim3((keep/4+127)/128,rows),128,0,ctx.stream()>>>(
+        reinterpret_cast<const float4 *>(pre.get()), static_cast<const float4 *>(b->data),
+        reinterpret_cast<half2 *>(input.get()), keep/4);
+    CUDA_CHECK(cudaGetLastError());
+    const size_t stride = ggml_row_size(d->type,keep);
+    ggml_cuda_pool_alloc<char> scratch(ctx.pool(), stride*width);
+    CUDA_CHECK(cudaMemcpy2DAsync(scratch.get(), stride, d->data, d->nb[1], stride, width, cudaMemcpyDeviceToDevice, ctx.stream()));
+    auto wout = resize(*d, keep, width, d->type, scratch.get());
+    auto hidden = resize(*act, keep, rows, GGML_TYPE_F16, input.get());
+    ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_F16>(ctx, &wout, &hidden, dst);
+    GGML_ASSERT(sm72_vision_cb(ctx.stream(), 2, up, b, d, dst) == keep);
+    return true;
+}
+
 bool sm72_vision_ffn(ggml_backend_cuda_context & ctx, ggml_tensor * add, ggml_tensor * act, ggml_tensor * dst);
 bool sm72_vision_ffn(ggml_backend_cuda_context & ctx, ggml_tensor * add, ggml_tensor * act, ggml_tensor * dst) {
     static const int mode=getenv("GGML_CUDA_SM72_VISION_HALF") ? atoi(getenv("GGML_CUDA_SM72_VISION_HALF")) : 0;
