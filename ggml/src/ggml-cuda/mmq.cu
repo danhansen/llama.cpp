@@ -357,26 +357,89 @@ static __device__ __forceinline__ sm72_meta sm72_unpack_meta(const W &b) {
                         __half2float(__ushort_as_half(u.x>>16))};
 }
 
-template<typename W,int J,bool Pair,bool QuantOut=false,bool NextOffset=false>
+// Keep the original input slot in each compact descriptor. Gather and
+// hidden-state addresses are unchanged even if the work order changes.
+struct sm72_packed_tile {
+    int32_t expert;
+    int32_t col_low;
+    int32_t col_high;
+    int32_t source;
+};
+
+constexpr int sm72_split_threads = 256;
+
+// A stable partition keeps consecutive tiles for each expert adjacent.
+// Each warp ranks its live tiles with ballots, then adds the earlier
+// warps' counts. Unused slots never dereference the packed activations.
+static __global__ void sm72_split_tiles(
+        const ggml_cuda_mm_id_tile_spec * __restrict__ src, sm72_packed_tile * __restrict__ dst,
+        int count, int narrow, int wide) {
+    constexpr int warps = sm72_split_threads/32;
+    __shared__ int2 sizes[warps];
+    const int tid = threadIdx.x, warp = tid/32, lane = tid%32;
+    for (int i = tid; i < narrow + wide; i += sm72_split_threads) {
+        dst[i] = {};
+    }
+    __syncthreads();
+
+    int2 base = make_int2(0, narrow);
+    for (int i = 0; i < count; i += sm72_split_threads) {
+        const int tile = i + tid;
+        const auto item = tile < count ? src[tile] : ggml_cuda_mm_id_tile_spec{};
+        const int n = item.col_high - item.col_low;
+        const unsigned small = __ballot_sync(0xffffffffu, n > 0 && n <= 16);
+        const unsigned large = __ballot_sync(0xffffffffu, n > 16);
+        if (lane == 0) {
+            sizes[warp] = make_int2(__popc(small), __popc(large));
+        }
+        __syncthreads();
+        int pos = n <= 16 ? base.x : base.y;
+#pragma unroll
+        for (int j = 0; j < warps; ++j) {
+            const int2 delta = sizes[j];
+            base.x += delta.x;
+            base.y += delta.y;
+            if (j < warp) {
+                pos += n <= 16 ? delta.x : delta.y;
+            }
+        }
+        __syncthreads();
+        if (n > 0) {
+            pos += __popc((n <= 16 ? small : large) & ((1u << lane) - 1));
+            dst[pos] = { item.expert, item.col_low, item.col_high, tile };
+        }
+    }
+}
+
+template<typename W, int J, bool Pair, bool QuantOut = false, bool NextOffset = false,
+         typename Tile = ggml_cuda_mm_id_tile_spec>
 static __global__ void __launch_bounds__(128,3) sm72_imma_moe(
         const W * __restrict__ w, const W * __restrict__ gate,
         const uint4 * __restrict__ y, const float4 * __restrict__ scales,
         const int * __restrict__ dst_ids,
-        const ggml_cuda_mm_id_tile_spec * __restrict__ tiles, float * __restrict__ dst,
+        const Tile * __restrict__ tiles, float * __restrict__ dst,
         int k, int m, int tile_parts, unsigned *next=nullptr, float *next_d=nullptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 720
-    const auto spec=tiles[blockIdx.y];
-    if (spec.col_low>=spec.col_high) return;
-    const int count=spec.col_high-spec.col_low;
-    // A partial 32-column tile that fits in 16 columns has an
-    // independent launch, with fewer loads and accumulators.
-    if constexpr (J==32) { if (count<=16) return; }
-    else { if (count>16) return; }
+    constexpr bool compact = std::is_same_v<Tile, sm72_packed_tile>;
+    const int slot = compact ? blockIdx.z*gridDim.x + blockIdx.x : blockIdx.y;
+    const int row_group = compact ? blockIdx.y : blockIdx.x;
+    const auto spec = tiles[slot];
+    const int count = spec.col_high - spec.col_low;
+    if (count <= 0) {
+        return;
+    }
+    int tile = slot;
+    if constexpr (compact) {
+        tile = spec.source;
+    } else if ((J == 32) != (count > 16)) {
+        // The original list is shared by both launches.
+        return;
+    }
     constexpr int Parts=J/16;
     constexpr bool q6=std::is_same_v<std::remove_cv_t<W>,block_q6_K>;
     static_assert(J==16 || J==32);
     const int lane=threadIdx.x, p=(lane%4)*4;
-    const int row=(blockIdx.x*4+threadIdx.y)*(Pair?8:16)+lane/4;
+    const int row=(row_group*4+threadIdx.y)*(Pair?8:16)+lane/4;
     const int blocks=k/256, base=(spec.expert*m+row)*blocks;
     const W *x0=w+base, *x1=Pair?gate+base:w+base+8*blocks;
     float result[Parts][2][4]={};
@@ -410,7 +473,7 @@ static __global__ void __launch_bounds__(128,3) sm72_imma_moe(
             const int pos=ib*8+s;
 #pragma unroll
             for(int j=0;j<Parts;++j) {
-                const int index=(blockIdx.y*tile_parts+j)*(k/32)+pos;
+                const int index=(tile*tile_parts+j)*(k/32)+pos;
                 const uint4 data=y[index*32+lane];
                 const int offset=index*(q6?4:8)+lane%4;
                 const float4 factors=scales[offset];
@@ -478,7 +541,7 @@ static __global__ void __launch_bounds__(128,3) sm72_imma_moe(
         __syncthreads();
 #pragma unroll
         for (int j=0;j<Parts;++j) {
-            const int pos=(blockIdx.y*tile_parts+j)*(m/32)+blockIdx.x;
+            const int pos=(tile*tile_parts+j)*(m/32)+row_group;
             float v[4];
 #pragma unroll
             for(int c=0;c<4;++c) {
@@ -515,7 +578,7 @@ static __global__ void __launch_bounds__(128,3) sm72_imma_moe(
             if(threadIdx.y==0 && lane<16) {
 #pragma unroll
                 for(int j=0;j<Parts;++j) {
-                    const int idx=((blockIdx.y*tile_parts+j)*(m/32)+blockIdx.x)*32+lane;
+                    const int idx=((tile*tile_parts+j)*(m/32)+row_group)*32+lane;
                     int sum=0;
 #pragma unroll
                     for(int r=0;r<4;r++)sum+=partial[j][r][lane];
@@ -523,17 +586,17 @@ static __global__ void __launch_bounds__(128,3) sm72_imma_moe(
                 }
             }
         }
-        return;
-    }
+    } else {
 #pragma unroll
-    for(int j=0;j<Parts;++j) {
+        for(int j=0;j<Parts;++j) {
 #pragma unroll
-        for(int c=0;c<4;++c) {
-            const int col=j*16+(c/2)*8+2*(lane%4)+c%2;
-            if (col<count) {
-                float *out=dst+dst_ids[spec.col_low+col]*m+row;
-                if constexpr (Pair) out[0]=result[j][0][c]*ggml_cuda_op_silu_single(result[j][1][c]);
-                else { out[0]=result[j][0][c]; out[8]=result[j][1][c]; }
+            for(int c=0;c<4;++c) {
+                const int col=j*16+(c/2)*8+2*(lane%4)+c%2;
+                if (col<count) {
+                    float *out=dst+dst_ids[spec.col_low+col]*m+row;
+                    if constexpr (Pair) out[0]=result[j][0][c]*ggml_cuda_op_silu_single(result[j][1][c]);
+                    else { out[0]=result[j][0][c]; out[8]=result[j][1][c]; }
+                }
             }
         }
     }
@@ -544,6 +607,16 @@ static __global__ void __launch_bounds__(128,3) sm72_imma_moe(
 #endif
 
 #if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+template<class F>
+static void sm72_dispatch_k_quant(const ggml_tensor * w, F run) {
+    switch (w->type) {
+        case GGML_TYPE_Q4_K: run(static_cast<const block_q4_K *>(w->data)); return;
+        case GGML_TYPE_Q5_K: run(static_cast<const block_q5_K *>(w->data)); return;
+        case GGML_TYPE_Q6_K: run(static_cast<const block_q6_K *>(w->data)); return;
+        default: GGML_ABORT("unsupported expert weight type");
+    }
+}
+
 // The structural and liveness checks are in sm72_can_chain and ggml_can_fuse_subgraph_ext.
 bool sm72_try_routed_chain(ggml_backend_cuda_context & ctx, const ggml_tensor * up,
                            const ggml_tensor * gate, ggml_tensor * down) {
@@ -576,33 +649,58 @@ bool sm72_try_routed_chain(ggml_backend_cuda_context & ctx, const ggml_tensor * 
     ggml_cuda_pool_alloc<float2> meta(ctx.pool(),size_t(n)*hidden_dim/32);
     sm72_prepare_experts((const float4 *)x->data,srcmap.get(),tiles.get(),input.get(),factors.get(),
                          raw.get(),meta.get(),hidden_dim,n,parts,ntiles,affine,stream);
-    auto launch=[&](auto *weight,auto width_tag) {
-        constexpr int Width=decltype(width_tag)::value;
-        using T=std::remove_pointer_t<decltype(weight)>;
-        auto pair=[&](auto kind) {
-            constexpr bool Offset=decltype(kind)::value;
-            sm72_imma_moe<T,Width,true,true,Offset><<<dim3(inner/32,ntiles),dim3(32,4),0,stream>>>(
-                weight,(const T *)gate->src[0]->data,input.get(),(const float4 *)factors.get(),
-                nullptr,tiles.get(),nullptr,hidden_dim,inner,parts,(unsigned *)hidden.get(),hscales.get());
+    static const int group = ggml_cuda_env_int("GGML_CUDA_SM72_MOE_ORDER", 0);
+    const auto split = sm72_moe_split::make(experts, n*routes, J, group);
+    ggml_cuda_pool_alloc<sm72_packed_tile> compact(ctx.pool());
+    if (split.group) {
+        compact.alloc(split.narrow + split.wide);
+        sm72_split_tiles<<<1, sm72_split_threads, 0, stream>>>(
+            tiles.get(), compact.get(), ntiles, split.narrow, split.wide);
+    }
+
+    const auto launch = [&](auto width, const auto * list, int count, int span) {
+        using Tile = std::remove_cv_t<std::remove_pointer_t<decltype(list)>>;
+        constexpr int Width = decltype(width)::value;
+        const auto grid = [=](int rows) {
+            if constexpr (std::is_same_v<Tile, sm72_packed_tile>) {
+                return dim3(span, rows, count/span);
+            }
+            return dim3(rows, count);
         };
-        if(offset_down)pair(std::true_type{});else pair(std::false_type{});
-        auto out=[&](auto *dw) {
-            using D=std::remove_pointer_t<decltype(dw)>;
-            sm72_imma_moe<D,Width,false><<<dim3(hidden_dim/64,ntiles),dim3(32,4),0,stream>>>(
-                dw,nullptr,hidden.get(),(const float4 *)hscales.get(),
-                dstmap.get(),tiles.get(),(float *)down->data,inner,hidden_dim,parts);
-        };
-        if(d->type==GGML_TYPE_Q4_K)out((const block_q4_K *)d->data);
-        else if(d->type==GGML_TYPE_Q5_K)out((const block_q5_K *)d->data);
-        else out((const block_q6_K *)d->data);
+        const dim3 block(32, 4);
+        sm72_dispatch_k_quant(w, [&](const auto * weights) {
+            using T = std::remove_pointer_t<decltype(weights)>;
+            const auto pair = [&](auto kind) {
+                constexpr bool Offset = decltype(kind)::value;
+                sm72_imma_moe<T, Width, true, true, Offset><<<grid(inner/32), block, 0, stream>>>(
+                    weights, static_cast<const T *>(gate->src[0]->data), input.get(),
+                    reinterpret_cast<const float4 *>(factors.get()), nullptr, list, nullptr, hidden_dim, inner,
+                    parts, reinterpret_cast<unsigned *>(hidden.get()), hscales.get());
+            };
+            if (offset_down) {
+                pair(std::true_type{});
+            } else {
+                pair(std::false_type{});
+            }
+        });
+        sm72_dispatch_k_quant(d, [&](const auto * weights) {
+            using T = std::remove_pointer_t<decltype(weights)>;
+            sm72_imma_moe<T, Width, false><<<grid(hidden_dim/64), block, 0, stream>>>(
+                weights, nullptr, hidden.get(), reinterpret_cast<const float4 *>(hscales.get()),
+                dstmap.get(), list, static_cast<float *>(down->data), inner, hidden_dim, parts);
+        });
     };
-    auto run=[&](auto *weight){
-        launch(weight,std::integral_constant<int,16>{});
-        if(J==32)launch(weight,std::integral_constant<int,32>{});
-    };
-    if(w->type==GGML_TYPE_Q4_K)run((const block_q4_K*)w->data);
-    else if(affine)run((const block_q5_K*)w->data);
-    else run((const block_q6_K*)w->data);
+    constexpr std::integral_constant<int, 16> narrow{};
+    constexpr std::integral_constant<int, 32> wide{};
+    if (split.group) {
+        launch(narrow, compact.get(), split.narrow, 1);
+        launch(wide, compact.get() + split.narrow, split.wide, split.group);
+    } else {
+        launch(narrow, tiles.get(), ntiles, 1);
+        if (J == 32) {
+            launch(wide, tiles.get(), ntiles, 1);
+        }
+    }
     CUDA_CHECK(cudaGetLastError());
     return true;
 }
@@ -898,9 +996,7 @@ void ggml_cuda_mul_mat_q(
                 run8(weights,std::integral_constant<int,16>{});
                 if (J==32) run8(weights,std::integral_constant<int,32>{});
             };
-            if (src0->type==GGML_TYPE_Q4_K) run_type((const block_q4_K *)src0_d);
-            else if (src0->type==GGML_TYPE_Q5_K) run_type((const block_q5_K *)src0_d);
-            else run_type((const block_q6_K *)src0_d);
+            sm72_dispatch_k_quant(src0, run_type);
             CUDA_CHECK(cudaGetLastError());
             return;
         }

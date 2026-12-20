@@ -71,6 +71,23 @@ int main() {
                   "Q5_K forced width");
         }
     }
+    // Enumerate every assignment count for two experts, including
+    // skipped routes. A wide grid must cover the tail without padding reads.
+    for (int a = 0; a <= 96; ++a) {
+        for (int b = 0; b <= 96; ++b) {
+            const int total = a + b + (a%3);
+            if (total < 64) { continue; }
+            const int small = (a%32 && a%32 <= 16) + (b%32 && b%32 <= 16);
+            const int large = a/32 + b/32 + (a%32 > 16) + (b%32 > 16);
+            for (int group : { 1, 2, 4, 8, 16 }) {
+                const auto work = sm72_moe_split::make(2, total, 32, group);
+                check(work.narrow >= small && work.wide >= large, "partition capacity");
+                check(work.group > 0 && work.group <= group && work.wide % work.group == 0, "CTA group");
+            }
+        }
+    }
+    check(!sm72_moe_split::make(32, 512, 16, 4).group, "already narrow");
+    check(!sm72_moe_split::make(32, 512, 32, 3).group, "unsupported CTA group");
     ggml_free(ctx);
     std::puts("MoE policy checks passed");
 }

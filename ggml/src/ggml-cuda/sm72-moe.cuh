@@ -2,9 +2,32 @@
 
 #include "common-env.cuh"
 #include "ggml.h"
+#include <algorithm>
 #include <cstdint>
 
 struct ggml_backend_cuda_context;
+
+// A full tile covers 32 routed columns. Each expert can have one tail.
+// Budget space for both lists without copying a counter to the host.
+struct sm72_moe_split {
+    int narrow;
+    int wide;
+    int group;
+
+    static sm72_moe_split make(int experts, int routed, int width, int group) {
+        if (width != 32 || routed < 17 || group < 1 || group > 16 || (group & (group - 1))) {
+            return {};
+        }
+        const int narrow = std::min(experts, routed);
+        // Wide tiles contain at least 17 columns. Each expert can leave
+        // at most 15 unused columns in its final wide tile.
+        const int wide = std::min(routed/17, (routed + 15*experts)/32);
+        while (wide % group) {
+            group /= 2;
+        }
+        return { narrow, wide, group };
+    }
+};
 
 struct sm72_moe_plan {
     int  columns; // Zero selects the ordinary backend.
