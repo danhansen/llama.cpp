@@ -1078,15 +1078,24 @@ static __global__ void __launch_bounds__(32*Warps,Residency) sm72_tile_q4(
             result[i]+=d*partial[i]-t*sm72_dense_lane(sum,2*(i/4)+i%2);
         }
     }
+    // Stage the whole up fragment before any in-place writes. Otherwise
+    // aliasing serializes eight load/activation/store chains on SM72.
+    float up[8];
+    if constexpr (ApplyGate) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int col = 2*p + 8*(i/4) + i%2;
+            const int out = col*m + row + g + 8*((i/2)%2);
+            up[i] = col < n ? y[out] : 0.0f;
+        }
+    }
 #pragma unroll
     for (int i=0;i<8;++i) {
         const int col=2*p+8*(i/4)+i%2;
         if (col < n) {
             const int out = col*m + row + g + 8*((i/2)%2);
             if constexpr (ApplyGate) {
-                // The preceding up projection wrote this element. Each lane
-                // owns the same disjoint output elements in both launches.
-                y[out] = ggml_cuda_op_silu_single(result[i]) * y[out];
+                y[out] = ggml_cuda_op_silu_single(result[i]) * up[i];
             } else {
                 y[out] = result[i];
             }
