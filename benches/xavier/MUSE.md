@@ -740,6 +740,8 @@ One bounded attention operation requests up to 96 MiB of scratch from its CUDA s
 
 Add `GGML_CUDA_SM72_SPLIT_MAJOR=1` in a separate process to group neighbouring query tiles by key partition. This changes the scheduling order in the bounded path. Metadata and partial results keep the original tile and split indices, so the FP32 reduction order is unchanged. Compare complete output matrices at the same partition limit before timing the model.
 
+Set `GGML_CUDA_SM72_SKIP_EMPTY_KV=1` to skip K and V reads when every mask entry in a bounded partition is negative infinity. The block writes a zero numerator and row sum for the FP32 merge. Check both empty leading and trailing partitions, wrapped windows, finite biases and partial query tiles.
+
 Run the uniform test with and without the limit. The test includes large values, signed channels and short visible windows at high capacity. A passing constant-value test does not bound the error on arbitrary attention distributions. Always compare the random, masked and end-to-end tests too.
 
 ```bash
