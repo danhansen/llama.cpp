@@ -4977,22 +4977,35 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
 }
 
 #if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// The plan is passed by value. Keep both device tensors and the host
+// destination (two int32 values per row) live until the stream completes.
 static bool ggml_cuda_greedy_path(ggml_backend_t backend, const ggml_tensor * logits,
         const int32_t * parent, const int32_t * token, ggml_tensor * features, void * host_pairs) {
     if (!backend || !ggml_backend_is_cuda(backend) || !logits || !parent || !token || !host_pairs) {
         return false;
     }
     auto & ctx = *static_cast<ggml_backend_cuda_context *>(backend->context);
+    if (!sm72_compiled(ggml_cuda_info().devices[ctx.device].cc) ||
+            logits->ne[1] < 1 || logits->ne[1] > sm72_choice::max_rows) {
+        return false;
+    }
     auto valid = [&](const ggml_tensor * t) {
-        return t->buffer && t->data && ggml_backend_buffer_is_cuda(t->buffer) &&
-               static_cast<ggml_backend_cuda_buffer_context *>(t->buffer->context)->device == ctx.device &&
-               t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) && ggml_is_matrix(t) &&
-               t->ne[0] > 0 && t->ne[0] <= INT32_MAX / sm72_choice::max_rows;
+        if (!t->buffer || !t->data || !ggml_backend_buffer_is_cuda(t->buffer) ||
+                t->type != GGML_TYPE_F32 || !ggml_is_matrix(t) || !ggml_is_contiguous(t) ||
+                t->ne[0] < 1 || t->ne[0] > INT32_MAX / sm72_choice::max_rows || t->ne[1] < logits->ne[1]) {
+            return false;
+        }
+        // A contiguous view can still have a byte offset. Scalar loads and
+        // the in-place gather both need complete, float-aligned active rows.
+        const auto * buf = static_cast<const ggml_backend_cuda_buffer_context *>(t->buffer->context);
+        const uintptr_t ptr = reinterpret_cast<uintptr_t>(t->data);
+        const uintptr_t offset = ptr - reinterpret_cast<uintptr_t>(buf->dev_ptr);
+        return buf->device == ctx.device && ptr % alignof(float) == 0 && offset <= t->buffer->size &&
+               size_t(t->ne[0]) * logits->ne[1] <= (t->buffer->size - offset)/sizeof(float);
     };
-    if (!sm72_compiled(ggml_cuda_info().devices[ctx.device].cc) || !valid(logits) ||
-            logits->ne[1] < 1 || logits->ne[1] > sm72_choice::max_rows ||
-            (features && (!valid(features) || features->ne[1] < logits->ne[1] ||
-                          features->buffer == logits->buffer || features->view_src))) {
+    if (!valid(logits) || (features && (!valid(features) || features->view_src ||
+            features->buffer == logits->buffer ||
+            ggml_backend_buffer_get_usage(features->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS))) {
         return false;
     }
     using namespace sm72_choice;
@@ -5008,13 +5021,20 @@ static bool ggml_cuda_greedy_path(ggml_backend_t backend, const ggml_tensor * lo
         plan.token[i] = token[i];
     }
     ggml_cuda_set_device(ctx.device);
+    // Submit after graph replay. A captured launch would retain the old
+    // plan, scratch addresses and host destination across future batches.
+    const auto stream = ctx.stream();
+    cudaStreamCaptureStatus capture;
+    CUDA_CHECK(cudaStreamIsCapturing(stream, &capture));
+    if (capture != cudaStreamCaptureStatusNone) {
+        return false;
+    }
     const int groups = std::min(128, 512 / plan.rows);
     const int width = features ? int(features->ne[0]) : 0;
     auto * state = features ? static_cast<float *>(features->data) : nullptr;
     const auto * scores = static_cast<const float *>(logits->data);
     ggml_cuda_pool_alloc<pick> partial(ctx.pool(), plan.rows * groups);
     ggml_cuda_pool_alloc<int2> output(ctx.pool(), plan.rows);
-    const auto stream = ctx.stream();
     choice_scan<false, 128><<<dim3(groups, plan.rows), 128, 0, stream>>>(scores, cols, {}, partial.ptr);
     CUDA_CHECK(cudaGetLastError());
     choice_finish<128><<<width ? (width + 127)/128 : 1, 128, 0, stream>>>(
