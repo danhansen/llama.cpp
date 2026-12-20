@@ -32,6 +32,14 @@ Give each branch its measured **concurrent** duration. A pack or submit hidden b
 
 For a dense FFN, let the GPU keep a prefix of hidden channels. Split the suffix into two independent slices and issue each as a convolution, activation and contraction. Sweep the split point and number of positions per task together. Smaller tiles reduce the scratch requirement and increase submissions.
 
+### Returning a complete projection
+
+The optional `sm72_projection_register` hook runs on the calling thread of the SM72 CUDA backend. Install callbacks on the inference thread and unregister them at the end of each transaction. They are inactive by default and skipped during stream capture. Use the same CUDA context for producer and consumer.
+
+For a corrected dense matrix with a contiguous destination, phase 0 may return any supported suffix length, including the entire output width. It must leave the queue and buffers untouched. Phase 1 commits the plan and phase 2 joins it. All phases must agree on the number of rows. A partial suffix retains the full output pitch. A complete projection has no remaining GPU matrix, so the two commit calls are adjacent.
+
+One useful case is an independent projection submitted earlier while the GPU processes another branch of the graph. Keep the result in separate storage until the destination becomes live. Validate the exact producer, input, stream, output and position within the layer sequence before joining. A shared shape alone is insufficient. The consumer must observe the result on the supplied CUDA stream.
+
 ## Deciding how often to cross between devices
 
 Use two measurements. A dependent request measures the time from producing the input to reading the result. A queued list measures the cost per item when the engine can stay busy. Compare the *same* list size, tensor, clock policy and number of host submitters. The [comparison tool](native/tests/compare.cu) includes separate producer events, fused dependency reset and a second host submitter.

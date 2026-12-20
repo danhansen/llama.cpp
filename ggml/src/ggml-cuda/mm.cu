@@ -1980,6 +1980,15 @@ static bool sm72_lt_run(ggml_backend_cuda_context & ctx,const ggml_tensor * w,co
         if (status != cudaStreamCaptureStatusNone) hook = nullptr;
     }
     const int side = hook ? hook(ctx.stream(), 0, w, gate, x, y) : 0;
+    // A complete independent projection may have been issued from an
+    // earlier branch sharing the same input. Let the provider join the
+    // result here, without constructing a zero-row cuBLASLt matrix.
+    if (hook && !gate && side > 0 && side == stride) {
+        cudaStream_t stream = ctx.stream();
+        GGML_ASSERT(hook(stream, 1, w, gate, x, y) == side);
+        GGML_ASSERT(hook(stream, 2, w, gate, x, y) == side);
+        return true;
+    }
     GGML_ASSERT(side >= 0 && side < stride && side % 128 == 0);
     const int m = stride - side;
     const int mr=Alternate?n:m,nr=Alternate?m:n;
