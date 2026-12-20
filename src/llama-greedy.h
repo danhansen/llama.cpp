@@ -52,4 +52,5 @@ struct llama_greedy_path {
 };
 
 // Completes the decode before returning, including the normal fallback.
-LLAMA_API int32_t llama_decode_greedy_path(llama_context * ctx, const llama_batch_ext * batch, llama_greedy_path * path);
+// Keep a stable lookup name for optional callers when swapping libraries.
+extern "C" LLAMA_API int32_t llama_decode_greedy_path(llama_context * ctx, const llama_batch_ext * batch, llama_greedy_path * path);
