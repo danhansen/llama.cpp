@@ -901,6 +901,12 @@ llama_token_data_array * common_sampler_get_candidates(struct common_sampler * g
     auto * res = &gsmpl->cur_p;
 
     if (do_sort && !res->sorted) {
+        // The token-only greedy path deliberately publishes no candidates.
+        if (res->size == 0) {
+            res->sorted = true;
+            return res;
+        }
+
         // remember the selected token before sorting
         const llama_token id = res->data[res->selected].id;
 

@@ -1,4 +1,10 @@
 #include "sampling-unique.h"
+#include "ggml-backend.h"
+#include "ggml-cpp.h"
+#include "gguf.h"
+#include "llama-cpp.h"
+
+#include <algorithm>
 #include <cmath>
 #include <random>
 
@@ -41,8 +47,72 @@ static void test_unique_choice() {
     GGML_ASSERT(unique_max(zeros, 3) == LLAMA_TOKEN_NULL);
 }
 
+// Use a real CPU context and control one output row without loading a model file.
+static void test_sampler_state() {
+    gguf_context_ptr meta(gguf_init_empty());
+    gguf_set_val_str(meta.get(), "general.architecture", "llama");
+    gguf_set_val_u32(meta.get(), "llama.vocab_size", 64);
+    gguf_set_val_u32(meta.get(), "llama.context_length", 256);
+    gguf_set_val_u32(meta.get(), "llama.embedding_length", 32);
+    gguf_set_val_u32(meta.get(), "llama.feed_forward_length", 64);
+    gguf_set_val_u32(meta.get(), "llama.block_count", 1);
+    gguf_set_val_u32(meta.get(), "llama.attention.head_count", 1);
+    gguf_set_val_f32(meta.get(), "llama.attention.layer_norm_rms_epsilon", 1e-5f);
+    gguf_set_val_str(meta.get(), "tokenizer.ggml.model", "none");
+    auto mp = llama_model_default_params();
+    ggml_backend_dev_t devices[] = { nullptr };
+    mp.devices = devices;
+    auto zero = [](ggml_tensor * tensor, void *) {
+        ggml_backend_tensor_memset(tensor, 0, 0, ggml_nbytes(tensor));
+    };
+    llama_model_ptr model(llama_model_init_from_user(meta.get(), zero, nullptr, mp));
+    GGML_ASSERT(model && llama_vocab_n_tokens(llama_model_get_vocab(model.get())) == 64);
+
+    auto cp = llama_context_default_params();
+    cp.n_ctx = 256;
+    cp.n_threads = cp.n_threads_batch = 1;
+    llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+    GGML_ASSERT(ctx);
+    auto batch = common_batch_get_one(ctx.get(), llama_tokens{3});
+    GGML_ASSERT(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
+    auto * logits = llama_get_logits_ith(ctx.get(), 0);
+    GGML_ASSERT(logits);
+    std::fill_n(logits, 64, -8.0f);
+    logits[4] = 3.0f;
+    logits[8] = 2.8f;
+    logits[10] = 2.6f;
+
+    common_params_sampling p;
+    p.temp = 0.0f;
+    p.seed = 72;
+    common_sampler_ptr greedy(common_sampler_init(model.get(), p));
+    const auto chosen = common_sampler_try_unique_greedy(greedy.get(), ctx.get(), 0);
+    GGML_ASSERT(chosen == 4);
+    common_sampler_accept(greedy.get(), chosen, true);
+    const auto * empty = common_sampler_get_candidates(greedy.get(), true);
+    GGML_ASSERT(empty->data == nullptr && empty->size == 0 && empty->selected == -1 && empty->sorted);
+
+    logits[8] = logits[4];
+    GGML_ASSERT(common_sampler_try_unique_greedy(greedy.get(), ctx.get(), 0) == LLAMA_TOKEN_NULL);
+    GGML_ASSERT(common_sampler_last(greedy.get()) == chosen);
+    const auto tie = common_sampler_sample(greedy.get(), ctx.get(), 0);
+    GGML_ASSERT(tie == 4 || tie == 8);
+    const auto * candidates = common_sampler_get_candidates(greedy.get(), true);
+    GGML_ASSERT(candidates->selected >= 0 && candidates->data[candidates->selected].id == tie);
+    logits[8] = 2.8f;
+
+    p.penalty_repeat = 2.0f;
+    common_sampler_ptr penalized(common_sampler_init(model.get(), p));
+    common_sampler_accept(penalized.get(), 4, true);
+    GGML_ASSERT(common_sampler_try_unique_greedy(penalized.get(), ctx.get(), 0) == LLAMA_TOKEN_NULL);
+    GGML_ASSERT(common_sampler_sample(penalized.get(), ctx.get(), 0) == 8);
+}
+
 int main(void) {
     test_unique_choice();
+    llama_backend_init();
+    test_sampler_state();
+    llama_backend_free();
     std::mt19937 rng(72);
     std::uniform_real_distribution<float> logits(-24.0f, 18.0f);
     int hits = 0;
