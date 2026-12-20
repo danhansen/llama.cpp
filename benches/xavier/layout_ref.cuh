@@ -77,7 +77,15 @@ static __device__ __forceinline__ void sm72_pack_warp(
             reinterpret_cast<float *>(out.sum[g+4])[z] = dh*sh;
         }
     }
-    float s = dl*sl + dh*sh;
+    // The control materializes both scaled sums. Removing their stores
+    // permits contraction into FFMA unless both multiplications still
+    // round separately. Preserve those two roundings for the block sum.
+    float s;
+    if constexpr (GroupSums) {
+        s = dl*sl + dh*sh;
+    } else {
+        s = __fadd_rn(__fmul_rn(dl, float(sl)), __fmul_rn(dh, float(sh)));
+    }
     s += __shfl_xor_sync(0xffffffffu,s,8);
     s += __shfl_xor_sync(0xffffffffu,s,16);
     if (lane == 0) reinterpret_cast<float *>(out.sum_block)[z] = s;

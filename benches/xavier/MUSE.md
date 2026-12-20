@@ -782,6 +782,8 @@ The forward-ported Xavier driver used here faulted when enabling CUPTI hardware 
 
 Run `tile_probe time MODEL --grid` and then `tile_probe profile MODEL --grid` under Nsight Systems with CUDA graph node tracing. This checks a full dense feed-forward block (two input projections, SwiGLU, activation packing and the down projection) on real Q4_K weights. The control replays four kernels in a CUDA graph. The compact control omits per-group sums only for verified full tables. The single-kernel trials keep a fixed set of blocks resident, alternating packing and matrix work through three grid synchronizations.
 
+To reproduce the independent reference, pipe `git show ae995e9:ggml/src/ggml-cuda/mm.cu` to a temporary source file. Pass that file and an unused output path to `make_dense_layout.py`, then compare the generated header to `layout_ref.cuh`. Keep separate rounding of both scaled sums when removing the per-group stores. The SM72 compiler can otherwise contract one multiplication with the following addition.
+
 The probe requires CUDA cooperative launch and limits its grid using the runtime occupancy of each compiled specialization. It checks a signed input, a zero input and the restored signed input with fresh scratch sentinels at 16, 4 and 13 columns. The two sweeps use reversed order and different layers. Only 16 columns are timed. This experiment uses synthetic activations and excludes model routing, cache updates, sampling and CPU work.
 
 ### Projection switches

@@ -38,7 +38,17 @@ static __global__ void sm72_dense_pack(
         const float4 * __restrict__ x, sm72_dense_inputs * __restrict__ tmp, int blocks, int n) {
     sm72_pack_warp<Group, true>(x, tmp, blocks, n, blockIdx.x, blockIdx.y*4 + threadIdx.y);
 }""")
-    return src
+    old = "    float s = dl*sl + dh*sh;"
+    assert src.count(old) == 1
+    return src.replace(old, """    // The control materializes both scaled sums. Removing their stores
+    // permits contraction into FFMA unless both multiplications still
+    // round separately. Preserve those two roundings for the block sum.
+    float s;
+    if constexpr (GroupSums) {
+        s = dl*sl + dh*sh;
+    } else {
+        s = __fadd_rn(__fmul_rn(dl, float(sl)), __fmul_rn(dh, float(sh)));
+    }""")
 
 
 def extract(src):
