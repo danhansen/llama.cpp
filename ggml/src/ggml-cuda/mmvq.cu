@@ -2799,6 +2799,100 @@ static bool sm72_try_glu_q4(
     CUDA_CHECK(cudaGetLastError());
     return true;
 }
+
+// The verification kernels reuse an expert across route slots. Their K
+// loops read eight 256-element blocks on the way up and two on the way
+// down. Keep these restrictions local to verification, separate from MMQ.
+static bool sm72_try_verify_moe(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * x,
+        const ggml_tensor * ids, ggml_tensor * out, const ggml_cuda_mm_fusion_args_device & f,
+        const void * q8, int64_t padded_k) {
+    constexpr int routes = 8;
+    static const int mode = ggml_cuda_env_int("GGML_CUDA_SM72_SLOTS", 3);
+    const bool affine = w->type == GGML_TYPE_Q4_K || w->type == GGML_TYPE_Q5_K;
+    const int64_t n = x->ne[2];
+    if (!ids || (w->type != GGML_TYPE_Q6_K && (!affine || !(mode & 1))) ||
+            n < 2 || n > 6 || (n > 3 && !sm72_four()) || ggml_cuda_info().devices[ctx.device].cc != 720 ||
+            w->ne[2] != 256 || w->ne[3] != 1 || x->ne[3] != 1 || out->ne[3] != 1 ||
+            x->ne[0] != w->ne[0] || padded_k != w->ne[0] || out->ne[0] != w->ne[1] ||
+            out->ne[1] != routes || out->ne[2] != n || out->type != GGML_TYPE_F32 ||
+            ids->ne[0] != routes || ids->ne[1] != n || !ggml_is_matrix(ids) ||
+            f.shared_up || f.x_bias || f.gate_bias || f.x_scale || f.gate_scale) {
+        return false;
+    }
+    const bool up = w->ne[0] == 2048 && w->ne[1] == 512 && x->ne[1] == 1 && f.gate &&
+                    f.glu_op == GGML_GLU_OP_SWIGLU;
+    const bool down = w->ne[0] == 512 && w->ne[1] == 2048 && x->ne[1] == routes && !f.gate;
+    if (!up && !down) {
+        return false;
+    }
+
+    // The kernels use signed 32-bit offsets, including on padded views.
+    const size_t block_size = ggml_type_size(w->type);
+    const size_t row = w->nb[1]/block_size, expert = w->nb[2]/block_size;
+    const size_t slot = out->nb[1]/sizeof(float), col = out->nb[2]/sizeof(float);
+    const size_t pitch = ids->nb[1]/sizeof(int32_t);
+    // Q6_K reads pairs of 210-byte blocks. Q4_K and Q5_K use 16-byte loads.
+    if (((uintptr_t(w->data) | uintptr_t(f.gate)) & (affine ? 15u : 3u)) || ((row | expert) & 1) ||
+            w->nb[1] % block_size || w->nb[2] % block_size || ids->nb[1] % sizeof(int32_t) ||
+            out->nb[1] % sizeof(float) || out->nb[2] % sizeof(float) ||
+            row > INT32_MAX || expert > INT32_MAX || pitch > INT32_MAX || slot > INT32_MAX || col > INT32_MAX ||
+            (w->ne[2] - 1)*expert + (w->ne[1] - 1)*row + w->ne[0]/256 - 1 > INT32_MAX ||
+            (n - 1)*pitch + routes - 1 > INT32_MAX || (n - 1)*col + (routes - 1)*slot + out->ne[0] - 1 > INT32_MAX) {
+        return false;
+    }
+
+    const int count = padded_k/8*x->ne[1]*n;
+    ggml_cuda_pool_alloc<int4> packed(ctx.pool(), count);
+    const auto * input = static_cast<const block_q8_1 *>(q8);
+    const auto * map = static_cast<const int32_t *>(ids->data);
+    auto * dst = static_cast<float *>(out->data);
+    const dim3 block(32, 4), grid(w->ne[1]/(up ? 4 : 8), routes*n);
+    cudaStream_t stream = ctx.stream();
+    if (affine) {
+        sm72_q5_prepare<<<count/128, 128, 0, stream>>>(input, packed.get());
+    } else {
+        sm72_q6_prepare<<<count/128, 128, 0, stream>>>(input, packed.get());
+    }
+    const auto launch = [&](auto * weights, auto wide) {
+        using W = std::remove_cv_t<std::remove_pointer_t<decltype(weights)>>;
+        constexpr bool Wide = decltype(wide)::value;
+        if constexpr (std::is_same_v<W, block_q6_K>) {
+            if (up) {
+                sm72_q6_gate_sorted<Wide><<<grid, block, 0, stream>>>(
+                    weights, f.gate, packed.get(), map, dst, n, pitch, row, expert, padded_k/8, slot, col);
+            } else if (mode & 2) {
+                sm72_q6_down_unique<Wide><<<grid, block, 0, stream>>>(
+                    weights, packed.get(), map, dst, n, row, expert, pitch, slot, col);
+            } else {
+                sm72_q6_down_pair<<<dim3(grid.x, routes, n), block, 0, stream>>>(
+                    weights, packed.get(), map, dst, row, expert, pitch, slot, col);
+            }
+        } else if (up) {
+            sm72_affine_gate<W, Wide><<<grid, block, 0, stream>>>(
+                weights, f.gate, packed.get(), map, dst, n, pitch, row, expert, padded_k/8, slot, col);
+        } else {
+            sm72_affine_down<W, Wide><<<grid, block, 0, stream>>>(
+                weights, packed.get(), map, dst, n, row, expert, pitch, slot, col);
+        }
+    };
+    // Eight routes per token fit in one warp ballot for up to four tokens.
+    const auto select = [&](auto * weights) {
+        if (n <= 4) {
+            launch(weights, std::false_type{});
+        } else {
+            launch(weights, std::true_type{});
+        }
+    };
+    switch (w->type) {
+        case GGML_TYPE_Q4_K: select(static_cast<const block_q4_K *>(w->data)); break;
+        case GGML_TYPE_Q5_K: select(static_cast<const block_q5_K *>(w->data)); break;
+        case GGML_TYPE_Q6_K: select(static_cast<const block_q6_K *>(w->data)); break;
+        default: GGML_ABORT("unsupported verification type");
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
 #endif
 
 void ggml_cuda_mul_mat_vec_q(
@@ -2975,83 +3069,8 @@ void ggml_cuda_mul_mat_vec_q(
 #endif
     if (!ids && sm72_try_glu_q4(ctx, src0, src1, dst, fusion, src1_q8_1_d)) return;
     if (!ids && sm72_try_stream(ctx, src0, src1, dst, fusion, src1_q8_1_d)) return;
-    static const int mode72 = ggml_cuda_env_int("GGML_CUDA_SM72_SLOTS", 3);
-    if ((mode72&1) && (src0->type==GGML_TYPE_Q5_K || src0->type==GGML_TYPE_Q4_K) && ids && dst->type==GGML_TYPE_F32 &&
-            ne02==256 && ne03==1 && ne13==1 && ne3==1 && ne1==8 && ne2>=2 && (ne2<=3 || (ne2<=6 && sm72_four())) &&
-            ne10==ne00 && ne0==ne01 && ne12==ne2 && s11*32==ne00 &&
-            !fusion_local.shared_up && !fusion_local.x_bias && !fusion_local.gate_bias &&
-            !fusion_local.x_scale && !fusion_local.gate_scale &&
-            !((s01|s02)&1) && !(((uintptr_t)src0->data|(uintptr_t)fusion_local.gate)&3u) &&
-            ggml_cuda_info().devices[ctx.device].cc==720) {
-        const bool up=ne00==2048 && ne01==512 && ne11==1 && fusion_local.gate &&
-                      fusion_local.glu_op==GGML_GLU_OP_SWIGLU;
-        const bool down=ne00==512 && ne01==2048 && ne11==8 && !fusion_local.gate;
-        if ((up || down) && !(((uintptr_t)src0->data|(uintptr_t)fusion_local.gate)&15u)) {
-            const int count=ne00/8*ne11*ne12;
-            ggml_cuda_pool_alloc<int4> packed(ctx.pool(),count);
-            sm72_q5_prepare<<<count/128,128,0,stream>>>((const block_q8_1 *)src1_q8_1_d,packed.get());
-            auto run=[&](auto *weights,auto wide) {
-                using W=std::remove_cv_t<std::remove_pointer_t<decltype(weights)>>;
-                constexpr bool Wide=decltype(wide)::value;
-                if(up) {
-                    sm72_affine_gate<W,Wide><<<dim3(ne01/4,8*ne12),dim3(32,4),0,stream>>>(
-                        weights,fusion_local.gate,packed.get(),ids_d,(float *)dst_d,ne12,ids_stride,
-                        s01,s02,ne00/8,s1,s2);
-                } else {
-                    sm72_affine_down<W,Wide><<<dim3(ne01/8,8*ne12),dim3(32,4),0,stream>>>(
-                        weights,packed.get(),ids_d,(float *)dst_d,ne12,s01,s02,ids_stride,s1,s2);
-                }
-            };
-            auto select=[&](auto *weights) {
-                if(ne12<=4)run(weights,std::false_type{});
-                else run(weights,std::true_type{});
-            };
-            if(src0->type==GGML_TYPE_Q4_K)select((const block_q4_K *)src0->data);
-            else select((const block_q5_K *)src0->data);
-            CUDA_CHECK(cudaGetLastError());
-            return;
-        }
-    }
-    if (src0->type==GGML_TYPE_Q6_K && ids && dst->type==GGML_TYPE_F32 &&
-            ne02==256 && ne03==1 && ne13==1 && ne3==1 && ne1==8 && ne2>=2 && (ne2<=3 || (ne2<=6 && sm72_four())) &&
-            ne10==ne00 && ne0==ne01 && ne12==ne2 && s11*32==ne00 &&
-            !fusion_local.shared_up && !fusion_local.x_bias && !fusion_local.gate_bias &&
-            !fusion_local.x_scale && !fusion_local.gate_scale &&
-            !((s01|s02)&1) && !(((uintptr_t)src0->data|(uintptr_t)fusion_local.gate)&3u) &&
-            ggml_cuda_info().devices[ctx.device].cc==720) {
-        const bool up = ne00==2048 && ne01==512 && ne11==1 && fusion_local.gate &&
-                        fusion_local.glu_op==GGML_GLU_OP_SWIGLU;
-        const bool down = ne00==512 && ne01==2048 && ne11==8 && !fusion_local.gate;
-        if (up || down) {
-            const int count=ne00/8*ne11*ne12;
-            ggml_cuda_pool_alloc<int4> packed(ctx.pool(),count);
-            sm72_q6_prepare<<<count/128,128,0,stream>>>((const block_q8_1 *) src1_q8_1_d,packed.get());
-            if (up) {
-                if (ne12<=4) {
-                    sm72_q6_gate_sorted<false><<<dim3(ne01/4,8*ne12),dim3(32,4),0,stream>>>(
-                        src0->data,fusion_local.gate,packed.get(),ids_d,(float *)dst_d,ne12,ids_stride,
-                        s01,s02,ne00/8,s1,s2);
-                } else {
-                    sm72_q6_gate_sorted<true><<<dim3(ne01/4,8*ne12),dim3(32,4),0,stream>>>(
-                        src0->data,fusion_local.gate,packed.get(),ids_d,(float *)dst_d,ne12,ids_stride,
-                        s01,s02,ne00/8,s1,s2);
-                }
-            } else {
-                if (mode72&2) {
-                    if (ne12<=4) {
-                        sm72_q6_down_unique<false><<<dim3(ne01/8,8*ne12),dim3(32,4),0,stream>>>(
-                            (const block_q6_K *)src0->data,packed.get(),ids_d,(float *)dst_d,ne12,s01,s02,ids_stride,s1,s2);
-                    } else {
-                        sm72_q6_down_unique<true><<<dim3(ne01/8,8*ne12),dim3(32,4),0,stream>>>(
-                            (const block_q6_K *)src0->data,packed.get(),ids_d,(float *)dst_d,ne12,s01,s02,ids_stride,s1,s2);
-                    }
-                    return;
-                }
-                sm72_q6_down_pair<<<dim3(ne01/8,8,ne12),dim3(32,4),0,stream>>>(
-                    (const block_q6_K *) src0->data,packed.get(),ids_d,(float *)dst_d,s01,s02,ids_stride,s1,s2);
-            }
-            return;
-        }
+    if (ids && sm72_try_verify_moe(ctx, src0, src1, ids, dst, fusion_local, src1_q8_1_d, ne10_padded)) {
+        return;
     }
 #endif
 
