@@ -73,9 +73,11 @@ __global__ void fill(uint4 *x,uint4 *second,unsigned words,unsigned epoch,dlaRes
     dlaResetAt(a,j);
     dlaResetAt(b,j);
 }
-__global__ void verify(const uint4 *y,const uint4 *other,unsigned words,unsigned epoch,unsigned swap,unsigned *errors) {
+__global__ void verify(const uint4 *y,const uint4 *other,unsigned words,unsigned epoch,unsigned swap,unsigned *errors,
+                       unsigned alternate_every=0) {
     unsigned j=blockIdx.x*blockDim.x+threadIdx.x;
     if (j>=words) return;
+    if (alternate_every) swap^=(j/alternate_every)%2;
     const uint4 g=pattern(j^swap,epoch), a=y[j];
     unsigned bad=(a.x^g.x)|(a.y^g.y)|(a.z^g.z)|(a.w^g.w);
     if (other) {

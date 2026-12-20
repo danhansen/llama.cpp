@@ -187,11 +187,16 @@ struct Run : Unique {
         return dlaSuccess;
     }
 
-    int select(cudaStream_t s, uint32_t index, bool wait_previous) {
-        if (index > variants.size()) return dlaErrorInvalidValue;
+    int select(cudaStream_t s, const uint32_t *indices, uint32_t count, bool wait_previous) {
+        if (!indices || (count != tiles && count != 1)) return dlaErrorInvalidValue;
+        // Validate the entire selection before queuing any dependency or
+        // modifying any task. No user storage is retained by the queue.
+        for (unsigned i=0; i<count; ++i)
+            if (indices[i] > variants.size()) return dlaErrorInvalidValue;
         if (int rc = stream_status(s)) return rc;
         if (wait_previous) check_cuda(cudaStreamWaitEvent(s,joined.event,0),"order successive launches");
         for (unsigned i=0; i<tiles; ++i) {
+            const auto index = indices[count == 1 ? 0 : i];
             auto &addresses = index ? variants[index-1]->table[i] : tile[i].addresses;
             tasks[i].address_list = uintptr_t(addresses.data());
         }
@@ -295,8 +300,8 @@ extern "C" void xdla_release(void *q) { delete static_cast<Run *>(q); }
 extern "C" int xdla_add(void *q,dlaModule_t module,uint32_t *index) {
     return protect([&]{return static_cast<Run *>(q)->add(module,index);});
 }
-extern "C" int xdla_select(void *q,cudaStream_t s,uint32_t index,int wait) {
-    return protect([&]{return static_cast<Run *>(q)->select(s,index,wait != 0);});
+extern "C" int xdla_select(void *q,cudaStream_t s,const uint32_t *indices,uint32_t count,int wait) {
+    return protect([&]{return static_cast<Run *>(q)->select(s,indices,count,wait != 0);});
 }
 extern "C" int xdla_record(void *q, cudaStream_t s, uint32_t ticket, unsigned flags) {
     return protect([&]{return static_cast<Run *>(q)->record(s,ticket,flags);});

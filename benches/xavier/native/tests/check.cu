@@ -46,7 +46,8 @@ int main(int argc,char **argv) try {
     require(reset.tiles==tiles && reset.bytes>0 && dlaResetCount(reset)<=words,"reset extent");
     require(dlaExecSubmit(e)==dlaErrorState,"submit before record");
     require(dlaLaunchAsync(e,nullptr)==dlaErrorInvalidValue,"null stream");
-    for (unsigned k=0;k<12;k++) {
+    unsigned launches=0;
+    for (unsigned k=0;k<12;k++,++launches) {
         const bool split=k%3!=0;
         const bool fused=k%3==2;
         fill<<<words/256,256,0,producer>>>(static_cast<uint4*>(xp),nullptr,words,k+1,
@@ -75,7 +76,7 @@ int main(int argc,char **argv) try {
     if (argc==7) {
         // No readback between launches. Reusing the consumer stream as the
         // next producer orders writes after all previous output reads.
-        for (unsigned k=0;k<16;++k) {
+        for (unsigned k=0;k<16;++k,++launches) {
             const unsigned id=k%2;
             check(dlaStreamAcquireExec(producer,e,id));
             require(dlaExecRecordInput(e,consumer,dlaDefault)==dlaErrorBusy,"different producer");
@@ -91,9 +92,32 @@ int main(int argc,char **argv) try {
             std::swap(producer,consumer);
         }
         check(cudaStreamSynchronize(producer));
+        // Vary the transformation across tiles in a single group. Include
+        // the tail of a partial group and reuse the host array immediately.
+        uint32_t ids[64]{};
+        require(dlaStreamAcquireExecTiles(producer,e,nullptr,tiles)==dlaErrorInvalidValue,"null list");
+        require(dlaStreamAcquireExecTiles(producer,e,ids,tiles-1)==dlaErrorInvalidValue,"short list");
+        ids[tiles-1]=2;
+        require(dlaStreamAcquireExecTiles(producer,e,ids,tiles)==dlaErrorInvalidValue,"bad last tile");
+        for (unsigned k=0;k<4;++k,++launches) {
+            for (unsigned i=0;i<tiles;++i) ids[i]=(i+k)%2;
+            check(dlaStreamAcquireExecTiles(producer,e,ids,tiles));
+            for (unsigned i=0;i<tiles;++i) ids[i]=2;
+            fill<<<words/256,256,0,producer>>>(static_cast<uint4*>(xp),nullptr,words,150+k,
+                                              reset,dlaResetView{});
+            check(cudaGetLastError());
+            check(dlaExecRecordInput(e,producer,dlaResetInProducer));
+            check(dlaExecSubmit(e));
+            check(dlaStreamWaitExec(consumer,e));
+            verify<<<words/256,256,0,consumer>>>(static_cast<const uint4*>(yp),nullptr,words,150+k,
+                                                m.swap^(k%2),bad,words/tiles);
+            check(cudaGetLastError());
+            std::swap(producer,consumer);
+        }
+        check(cudaStreamSynchronize(producer));
         // Start the next producer on the other stream without an intervening
         // CPU synchronization. Only the final output is needed in this loop.
-        for (unsigned k=0;k<8;++k) {
+        for (unsigned k=0;k<8;++k,++launches) {
             const unsigned id=k%2;
             check(dlaStreamAcquireExec(producer,e,id));
             fill<<<words/256,256,0,producer>>>(static_cast<uint4*>(xp),nullptr,words,200+k,
@@ -114,7 +138,7 @@ int main(int argc,char **argv) try {
     check(cudaStreamDestroy(consumer));
     check(cudaStreamDestroy(producer));
     require(!failures,"mismatched output vectors "+std::to_string(failures));
-    std::printf("PASS core=%u tiles=%u group=%u jobs=%u bytes=%zu\n",core,tiles,group,(argc==7?36:12)*tiles,(argc==7?36:12)*n);
+    std::printf("PASS core=%u tiles=%u group=%u jobs=%u bytes=%zu\n",core,tiles,group,launches*tiles,launches*n);
     return 0;
 } catch (const std::exception &e) {
     std::fprintf(stderr,"check: %s\n",e.what());

@@ -52,6 +52,12 @@ dlaError_t dlaExecSynchronize(dlaExec_t exec);
 dlaError_t dlaExecAddModule(uint32_t *index, dlaExec_t exec, dlaModule_t module);
 dlaError_t dlaStreamAcquireExec(cudaStream_t stream, dlaExec_t exec, uint32_t index);
 
+// Select one resident module per tile. Pass exactly config.tiles indices.
+// This reads the array synchronously. No task is changed if any index is
+// invalid. The selected layout persists until the next successful acquire.
+dlaError_t dlaStreamAcquireExecTiles(cudaStream_t stream, dlaExec_t exec,
+                                    const uint32_t *indices, uint32_t count);
+
 // Enqueue on a nonblocking CUDA stream. The CPU submits the work. The GPU
 // waits for completion on the stream without a host relay.
 dlaError_t dlaLaunchAsync(dlaExec_t exec, cudaStream_t stream);

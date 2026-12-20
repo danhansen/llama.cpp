@@ -37,7 +37,7 @@ unsafe extern "C" {
     ) -> c_int;
     fn xdla_release(exec: Raw);
     fn xdla_add(exec: Raw, module: *const c_void, index: *mut u32) -> c_int;
-    fn xdla_select(exec: Raw, stream: Raw, index: u32, wait: c_int) -> c_int;
+    fn xdla_select(exec: Raw, stream: Raw, indices: *const u32, count: u32, wait: c_int) -> c_int;
     fn xdla_record(exec: Raw, stream: Raw, ticket: u32, flags: u32) -> c_int;
     fn xdla_submit(exec: Raw, offset: u32, count: u32) -> c_int;
     fn xdla_wait(exec: Raw, stream: Raw, ticket: u32) -> c_int;
@@ -301,7 +301,30 @@ unsafe extern "C" fn dlaStreamAcquireExec(s: Raw, p: *mut Exec, index: u32) -> c
         }
         let q = unsafe { exec(p)? };
         q.schedule.acquire(s as usize, |wait| {
-            backend(unsafe { xdla_select(q.queue, s, index, i32::from(wait)) })
+            backend(unsafe { xdla_select(q.queue, s, &index, 1, i32::from(wait)) })
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn dlaStreamAcquireExecTiles(
+    s: Raw,
+    p: *mut Exec,
+    indices: *const u32,
+    count: u32,
+) -> c_int {
+    status(|| {
+        if s.is_null() || indices.is_null() {
+            return Err(Error::InvalidValue);
+        }
+        let q = unsafe { exec(p)? };
+        if count != q.reset.tiles || count == 0 {
+            return Err(Error::InvalidValue);
+        }
+        q.schedule.acquire(s as usize, |wait| {
+            // SAFETY: the caller borrows count indices for this call. The
+            // backend checks every index and only keeps owned task pointers.
+            backend(unsafe { xdla_select(q.queue, s, indices, count, i32::from(wait)) })
         })
     })
 }
