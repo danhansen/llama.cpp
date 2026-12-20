@@ -25,8 +25,12 @@ void check(bool ok, const char *s) {
     if(!ok) throw std::runtime_error(s);
 }
 
-struct sample { int n,kv,window; int pattern = 0; };
-bool run(ggml_backend_t gpu,sample c,bool profile,int reps,const char *dir,bool uniform=false) {
+enum class inputs { random, unit, large, alternating };
+struct sample { int n,kv,window; int pattern = 0; inputs mode = inputs::random; };
+
+bool run(ggml_backend_t gpu,sample c,bool profile,int reps,const char *dir) {
+    const bool uniform = c.mode != inputs::random;
+    const float magnitude = c.mode == inputs::large ? 8.f : 1.f;
     const int n=c.n,kv=c.kv,window=c.window;
     const int past=kv-n-((!uniform && kv-n>=64)?37:0);
     const int padded=((n+31)/32)*32;
@@ -50,9 +54,14 @@ bool run(ggml_backend_t gpu,sample c,bool profile,int reps,const char *dir,bool 
     std::vector<ggml_fp16_t> a(dim*kv_heads*kv),b(dim*kv_heads*kv),m(size_t(padded)*kv);
     auto value=[&](){return (int(rng()%2049)-1024)/512.f;};
     if (uniform) {
-        // Zero Q and K make every live score equal. With constant unit V,
-        // all outputs must be one even when softmax is split across CTAs.
-        std::fill(b.begin(), b.end(), ggml_fp32_to_fp16(1.f));
+        // Zero Q and K make every live score equal. Each channel is constant
+        // across keys, so even with a split softmax its output must equal V.
+        std::fill(b.begin(), b.end(), ggml_fp32_to_fp16(magnitude));
+        if (c.mode == inputs::alternating) {
+            static_assert(dim % 2 == 0);
+            const auto negative = ggml_fp32_to_fp16(-magnitude);
+            for (size_t i = 1; i < b.size(); i += 2) b[i] = negative;
+        }
     } else {
         for(auto &w:x) w=value();
         for(auto &w:a) w=ggml_fp32_to_fp16(value());
@@ -97,7 +106,8 @@ bool run(ggml_backend_t gpu,sample c,bool profile,int reps,const char *dir,bool 
     ggml_backend_tensor_set(v,b.data(),0,b.size()*2);
     ggml_backend_tensor_set(mask,m.data(),0,m.size()*2);
     const auto name="gqa_"+std::to_string(n)+"_"+std::to_string(kv)+"_"+std::to_string(window)+
-        (c.pattern?"_pattern"+std::to_string(c.pattern):"") + (uniform ? "_uniform" : "");
+        (c.pattern?"_pattern"+std::to_string(c.pattern):"") + (uniform ? "_uniform" : "") +
+        (c.mode == inputs::large ? "_v8" : c.mode == inputs::alternating ? "_signed" : "");
     auto execute=[&](){
         check(ggml_backend_graph_compute_async(gpu,graph)==GGML_STATUS_SUCCESS,"Attention failed");
         ggml_backend_synchronize(gpu);
@@ -123,11 +133,13 @@ bool run(ggml_backend_t gpu,sample c,bool profile,int reps,const char *dir,bool 
     }
     uint64_t digest=14695981039346656037ULL;
     double err=0,norm=0,worst=0;
-    for (float val:result) {
+    for (size_t i = 0; i < result.size(); ++i) {
+        const float val = result[i];
         if (uniform) {
-            const double d = std::isfinite(val) ? std::abs(double(val) - 1.0) : INFINITY;
+            const double target = c.mode == inputs::alternating && i%2 ? -magnitude : magnitude;
+            const double d = std::isfinite(val) ? std::abs(double(val) - target) : INFINITY;
             err += d*d;
-            norm += 1.0;
+            norm += target*target;
             worst = std::max(worst, d);
         } else {
             check(std::isfinite(val),"Output was not finite");
@@ -247,17 +259,23 @@ int main(int argc,char ** argv) try {
         // Bracket long FP16 value reductions with and without a K split.
         cases.clear();
         for (int kv : {2048, 8192, 16384, 17408, 32768, 34816, 65536, 131072, 409600, 409856}) {
-            cases.push_back({128, kv, 0});
-            cases.push_back({16, kv, 0});
+            cases.push_back({128, kv, 0, 0, inputs::unit});
+            cases.push_back({16, kv, 0, 0, inputs::unit});
         }
-        cases.push_back({128, 409600, 2048, 1});
-        cases.push_back({16, 409600, 2048, 5});
+        cases.push_back({128, 409600, 2048, 1, inputs::unit});
+        cases.push_back({16, 409600, 2048, 5, inputs::unit});
+        for (int n : {128, 16}) {
+            // The numerator exceeds FP16 range before division, even with
+            // four partial sums. Check lane signs separately at short depth.
+            cases.push_back({n, 409600, 0, 0, inputs::large});
+            cases.push_back({n, 2048, 0, 0, inputs::alternating});
+        }
     }
     if(profile) check(cudaProfilerStart()==cudaSuccess,"start capture");
     bool matched = true;
     for (auto s:cases) {
         // A failed uniform row must not hide deeper cases or the window controls.
-        if (!run(gpu,s,profile,reps,argc==5?argv[4]:nullptr,uniform)) matched = false;
+        if (!run(gpu,s,profile,reps,argc==5?argv[4]:nullptr)) matched = false;
     }
     if(profile) check(cudaProfilerStop()==cudaSuccess,"end capture");
     ggml_backend_free(gpu);
