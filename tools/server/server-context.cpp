@@ -1211,6 +1211,7 @@ private:
 
     common_speculative_ptr spec;
     server_dflash_tree verifier;
+    server_greedy_path device_path;
     decltype(&sm72_hint_text) text_hint = nullptr;
 
     bool add_bos_token = true;
@@ -1448,6 +1449,12 @@ private:
 
         try {
             verifier.configure(params_base);
+            const double mode = server_dflash_tree::option("LLAMA_GREEDY_PATH", 0, 0, 2);
+            if (mode != int(mode)) {
+                throw std::invalid_argument("LLAMA_GREEDY_PATH must be an integer");
+            }
+            device_path = {};
+            device_path.mode = int(mode);
         } catch (const std::exception & e) {
             SRV_ERR("DFlash2 tree configuration: %s\n", e.what());
             return false;
@@ -1766,6 +1773,12 @@ private:
             SLT_TRC(slot, "new slot, n_ctx = %d\n", slot.n_ctx);
 
             slot.callback_on_release = [this](int id_slot) {
+                if (device_path.mode && slots.size() == 1) {
+                    SRV_INF("greedy path mode=%d attempts=%d submitted=%d completed=%d tokens=%d gathered=%d\n",
+                            device_path.mode, device_path.attempts, device_path.submitted,
+                            device_path.completed, device_path.tokens, device_path.gathered);
+                    device_path.reset_stats();
+                }
                 if (verifier.leaves) {
                     SRV_INF("DFlash2 tree: branched passes = %d, leaves = %d, accepted alternatives = %d\n",
                             verifier.rounds, verifier.forks, verifier.alternates);
@@ -5055,6 +5068,18 @@ private:
             verifier.refresh_idle(llama_get_memory(ctx_tgt));
         }
 
+        device_path.result.count = 0;
+        llama_greedy_path * path = nullptr;
+        if (device_path.mode && has_output && slots.size() == 1 && off == 0 && batch.size() == batch.view.size() &&
+                (!spec || verifier.leaves)) {
+            const auto & slot = slots.front();
+            if (slot.state == SLOT_STATE_GENERATING && slot.task && slot.task->need_sampling() &&
+                    slot.task->params.sampling.n_probs == 0 && !slot.spec_is_replay && slot.spec_draft_q.empty()) {
+                path = device_path.prepare(ctx_tgt, slot.smpl.get(), batch.view, slot.spec_draft,
+                                           slot.spec_i_batch, verifier.plan);
+            }
+        }
+
         // The worker owns a token snapshot and joins before the model can
         // be unloaded. The main thread alone accesses the live KV state.
         std::future<std::pair<int, int64_t>> upcoming;
@@ -5091,11 +5116,18 @@ private:
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
         queue_tasks.yield_to_queue([&]() {
-            ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
-            if (ret == 0 && has_output) {
-                llama_synchronize(ctx_tgt);
+            if (path) {
+                ret = llama_decode_greedy_path(ctx_tgt, batch.view.get(), path);
+            } else {
+                ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+                if (ret == 0 && has_output) {
+                    llama_synchronize(ctx_tgt);
+                }
             }
         });
+        if (!ret && path) {
+            device_path.record();
+        }
         if (upcoming.valid()) {
             const int64_t t = ggml_time_us();
             const auto result = upcoming.get();
@@ -5282,7 +5314,12 @@ private:
             llama_token id;
             {
                 scoped_timer timer(t_sampl, n_sampl);
-                id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
+                if (device_path.ready()) {
+                    GGML_ASSERT(device_path.result.count == 1 && tok_idx == 0);
+                    id = device_path.choice(slot.ctx_tgt, slot.smpl.get(), 0);
+                } else {
+                    id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
+                }
             }
 
             slot.i_batch = -1;
@@ -5351,7 +5388,9 @@ private:
 
                 std::vector<llama_token> accepted;
                 if (verifier.active()) {
-                    accepted = verifier.accept(ctx_tgt, ctx_dft, slot.smpl.get(), spec_i_batch);
+                    accepted = verifier.accept(ctx_tgt, ctx_dft, slot.smpl.get(), spec_i_batch, device_path);
+                } else if (device_path.ready()) {
+                    accepted = device_path.accept_linear(slot.ctx_tgt, slot.smpl.get(), slot.spec_draft);
                 } else if (!synth_probs.empty()) {
                     // synthetic acceptance replaces verification entirely, so it comes first
                     accepted = server_sample_and_accept_synth(

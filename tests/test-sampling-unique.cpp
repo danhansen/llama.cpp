@@ -1,5 +1,6 @@
 #include "sampling-unique.h"
 #include "../src/llama-greedy.h"
+#include "../tools/server/server-greedy-path.h"
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
 #include "gguf.h"
@@ -119,6 +120,36 @@ static void test_sampler_state() {
     GGML_ASSERT(common_sampler_can_unique_greedy(greedy.get(), ctx.get()));
     const auto chosen = common_sampler_try_unique_greedy(greedy.get(), ctx.get(), 0);
     GGML_ASSERT(chosen == 4);
+    {
+        server_greedy_path server{};
+        server.mode = 2;
+        common_batch view(ctx.get());
+        view.add(3, 1, 0, true);
+        view.add(4, 2, 0, true);
+        view.add(3, 3, 0, true);
+        GGML_ASSERT(!server.prepare(ctx.get(), greedy.get(), view, {4,3}, {0,2,1}, {}));
+        GGML_ASSERT(!server.prepare(ctx.get(), greedy.get(), view, {4,5}, {0,1,2}, {}));
+        auto * path = server.prepare(ctx.get(), greedy.get(), view, {4,3}, {0,1,2}, {});
+        GGML_ASSERT(path && path->check && !path->gather && path->parent[2] == 1);
+        xavier_tree::plan tree;
+        tree.rows = { {3,-1,0,0,0,0}, {4,0,1,0,0,0}, {3,0,1,1,1,0} };
+        path = server.prepare(ctx.get(), greedy.get(), view, {4,5}, {0,1,2}, tree);
+        GGML_ASSERT(path && path->gather && path->parent[2] == 0 && path->token[2] == 3);
+        view.set_output(1, false);
+        GGML_ASSERT(!server.prepare(ctx.get(), greedy.get(), view, {4,3}, {0,1,2}, tree));
+        common_batch single(ctx.get());
+        single.add(3, 1, 0, true);
+        path = server.prepare(ctx.get(), greedy.get(), single, {}, {}, {});
+        GGML_ASSERT(path && !path->gather && path->rows == 1 && path->parent[0] == -1);
+        path->count = 1;
+        path->accepted[0] = {0, 4};
+        common_sampler_ptr oracle(common_sampler_init(model.get(), p));
+        GGML_ASSERT(server.choice(ctx.get(), oracle.get(), 0) == 4);
+        GGML_ASSERT(common_sampler_get_candidates(oracle.get(), false)->size);
+        path->check = false;
+        GGML_ASSERT(server.choice(ctx.get(), oracle.get(), 0) == 4);
+        GGML_ASSERT(common_sampler_get_candidates(oracle.get(), false)->size == 0);
+    }
     common_sampler_accept(greedy.get(), chosen, true);
     const auto * empty = common_sampler_get_candidates(greedy.get(), true);
     GGML_ASSERT(empty->data == nullptr && empty->size == 0 && empty->selected == -1 && empty->sorted);

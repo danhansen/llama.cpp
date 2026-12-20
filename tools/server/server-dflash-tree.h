@@ -7,6 +7,7 @@
 #include "common.h"
 #include "sampling.h"
 #include "sampling-unique.h"
+#include "server-greedy-path.h"
 #include "speculative.h"
 
 #include <cstdlib>
@@ -207,20 +208,38 @@ struct server_dflash_tree {
     }
 
     llama_tokens accept(llama_context * target, llama_context * draft, common_sampler * sampler,
-                        std::vector<int> & indices) {
+                        std::vector<int> & indices, const server_greedy_path & device) {
         const auto * dict = llama_model_get_vocab(llama_get_model(target));
         llama_tokens result;
         std::vector<int> path;
-        int row = 0;
-        while (row >= 0) {
+        if (device.ready()) {
+            const auto & accepted = device.result;
+            for (int i = 0; i < accepted.count; ++i) {
+                const int row = accepted.accepted[i].row;
+                const llama_token id = device.choice(target, sampler, i);
+                if (accepted.check) {
+                    const int next = llama_vocab_is_eog(dict, id) ? -1 : plan.child(row, id);
+                    if (next != (i+1 < accepted.count ? accepted.accepted[i+1].row : -1)) {
+                        throw std::runtime_error("device followed a different draft branch");
+                    }
+                }
+                path.push_back(row);
+                common_sampler_accept(sampler, id, true);
+                result.push_back(id);
+            }
+        } else {
+            int row = 0;
+            while (row >= 0) {
+                path.push_back(row);
+                const llama_token id = select_target(target, sampler, indices.at(row));
+                common_sampler_accept(sampler, id, true);
+                result.push_back(id);
+                if (llama_vocab_is_eog(dict, id)) break;
+                row = plan.child(row, id);
+            }
+        }
+        for (int row : path) {
             if (plan.rows[row].rank > 0) ++alternates;
-            path.push_back(row);
-            const int idx = indices.at(row);
-            const llama_token id = select_target(target, sampler, idx);
-            common_sampler_accept(sampler, id, true);
-            result.push_back(id);
-            if (llama_vocab_is_eog(dict, id)) break;
-            row = plan.child(row, id);
         }
         const llama_pos end = start + int(path.size());
         const auto mask = plan.rows[path.back()].mask;
@@ -242,7 +261,10 @@ struct server_dflash_tree {
         for (int i = 0; i < width; ++i) {
             const llama_pos pos = start + i;
             const llama_pos p[4] = { pos, pos, pos, 0 };
-            inj.add_embd_row(i < int(path.size()) ? path[i] : 0, p, 0, false);
+            // A completed device gather has already ordered and padded
+            // the rows. Keep the original indices for KV and host metrics.
+            const bool ordered = device.ready() && device.result.gather;
+            inj.add_embd_row(ordered ? i : (i < int(path.size()) ? path[i] : 0), p, 0, false);
         }
         if (llama_process(draft, LLAMA_PROCESS_TYPE_DECODE, inj.get()) != 0) {
             throw std::runtime_error("DFlash2 accepted path injection failed");

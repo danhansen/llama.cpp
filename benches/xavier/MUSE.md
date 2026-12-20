@@ -43,6 +43,10 @@ LLAMA_DFLASH_TREE=0 python3 benches/xavier/muse_chat.py --model "$MODEL" --batch
 
 For token-only greedy tree verification, including single-path passes and short tails, `LLAMA_DFLASH_TREE_GREEDY=2` cross-checks eligible CPU selections against the regular sampler. Mode 1 uses a unique finite maximum directly. Ties, probabilities, alternate chains, penalties, constrained generation and model suppression fall back. This does not eliminate logit transfers. The default is 0.
 
+`LLAMA_GREEDY_PATH=2` validates device selection against the full sampler for single-client, token-only direct decode and DFlash2 trees. Mode 1 uses the device decisions and only requests full scores on an ambiguous path. The default is 0. This is independent of the CPU shortcut. The first token still uses prompt evaluation. The server reports attempts, actual submissions, completed paths, selected tokens and gathers when the slot is released. Check those counters before comparing performance. A backend without the optional procedure keeps the ordinary path.
+
+The GPU evaluates all eligible target rows, follows draft edges in order and gathers features for a branched pass. Only selected row and token pairs cross back for that target pass. The host commits sampler history, KV membership and token output. The draft proposal is a separate stage.
+
 Use `LLAMA_DFLASH_TREE=0` with a draft for linear DFlash2. The tree requires all 15 draft positions. The setter for the proposal temperature only changes the branching policy. Leave it independent of the target sampling temperature.
 
 ## Single images and longer text contexts
