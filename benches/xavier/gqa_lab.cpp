@@ -62,14 +62,29 @@ void run(ggml_backend_t gpu,sample c,bool profile,int reps,const char *dir) {
     auto bias=[&](int i,int j){
         return c.pattern==2 || c.pattern==3 ? float((i+3*j)%17-8)*.125f : 0.f;
     };
-    auto visible=[&](int i,int j) {
-        // Four branches share a prefix and a root, but not sibling keys.
-        if (c.pattern==4 && j>past && (j-past-1)%4!=(i-1)%4) return false;
-        return i<n && j<=past+i && (!window || j>past+i-window);
+    // Patterns 4 and 5 interleave four paths after a common root. Siblings
+    // occupy distinct slots at the same position in the sliding window.
+    const int paths = c.pattern == 4 || c.pattern == 5 ? 4 : 1;
+    auto visible = [&](int i, int j) {
+        if (i >= n || j > past + i) return false;
+        if (j > past) {
+            const int distance = past + i - j;
+            return distance % paths == 0 && (!window || distance/paths < window);
+        }
+        const int depth = (i + paths - 1)/paths;
+        return !window || past + depth - j < window;
     };
-    for(int i=0;i<padded;i++) for(int j=0;j<kv;j++) {
-        const bool valid=visible(i,j);
-        m[i*kv+physical(j)]=ggml_fp32_to_fp16(valid?bias(i,j):-INFINITY);
+    int64_t pairs = 0;
+    for (int i = 0; i < padded; ++i) {
+        int live = 0;
+        for (int j = 0; j < kv; ++j) {
+            const bool valid = visible(i, j);
+            m[size_t(i)*kv + physical(j)] = ggml_fp32_to_fp16(valid ? bias(i,j) : -INFINITY);
+            live += valid;
+        }
+        const int history = past + 1 + (i + paths - 1)/paths;
+        check(live == (i < n ? std::min(history, window ? window : kv) : 0), "wrong visible path length");
+        pairs += live;
     }
     ggml_backend_tensor_set(q,x.data(),0,x.size()*4);
     ggml_backend_tensor_set(k,a.data(),0,a.size()*2);
@@ -112,32 +127,32 @@ void run(ggml_backend_t gpu,sample c,bool profile,int reps,const char *dir) {
         const int i=trial<4 ? (trial%2?n-1:0) : int(rng()%n);
         const int h=trial<4 ? (trial<2?0:heads-1) : int(rng()%heads);
         const int g=h/(heads/kv_heads);
-        const int lo=window ? std::max(0,past+i-window+1):0;
-        std::vector<double> prob(past+i+1-lo);
-        for(int j=lo;j<=past+i;++j){
+        // Walk ancestors back to the root, then the shared prefix. This
+        // oracle does not reuse the predicate which generated the mask.
+        std::vector<int> keys;
+        const int limit = window ? window : kv;
+        keys.reserve(std::min(limit, past + i + 1));
+        for (int j = past + i; j > past && int(keys.size()) < limit; j -= paths) keys.push_back(j);
+        for (int j = past; j >= 0 && int(keys.size()) < limit; --j) keys.push_back(j);
+        std::reverse(keys.begin(), keys.end());
+        std::vector<double> prob(keys.size());
+        for (size_t r = 0; r < keys.size(); ++r) {
+            const int j = keys[r];
             double dot=0;
             for(int u=0;u<dim;++u) dot+=double(x[(i*heads+h)*dim+u])*ggml_fp16_to_fp32(a[(physical(j)*kv_heads+g)*dim+u]);
-            prob[j-lo]=visible(i,j)?dot*scale+bias(i,j):-INFINITY;
+            prob[r] = dot*scale + bias(i,j);
         }
         const double mx=*std::max_element(prob.begin(),prob.end());
         double sum=0;
         for(double &p:prob) sum+=(p=std::exp(p-mx));
         for(int u=0;u<dim;++u){
             double ref=0;
-            for(int j=lo;j<=past+i;++j) ref+=prob[j-lo]*ggml_fp16_to_fp32(b[(physical(j)*kv_heads+g)*dim+u]);
+            for (size_t r = 0; r < keys.size(); ++r) ref += prob[r]*ggml_fp16_to_fp32(b[(physical(keys[r])*kv_heads+g)*dim+u]);
             ref/=sum;
             const double d=result[(i*heads+h)*dim+u]-ref;
             worst=std::max(worst,std::abs(d));
             err+=d*d;
             norm+=ref*ref;
-        }
-    }
-    int64_t pairs=0;
-    for(int t=0;t<n;++t) {
-        if (c.pattern!=4) {
-            pairs+=std::min(past+t+1,window?window:kv);
-        } else {
-            for(int j=0;j<=past+t;++j) pairs+=visible(t,j);
         }
     }
     const double rel=std::sqrt(err/norm);
@@ -196,6 +211,7 @@ int main(int argc,char ** argv) try {
         cases.push_back({16, 65792, 2048, 2});
         cases.push_back({129, 409600, 2048, 1});
         cases.push_back({16, 409600, 2048, 1});
+        cases.push_back({16, 409856, 2048, 5}); // four branches across a circular wrap
     }
     if(profile) check(cudaProfilerStart()==cudaSuccess,"start capture");
     for (auto s:cases) run(gpu,s,profile,reps,argc==5?argv[4]:nullptr);

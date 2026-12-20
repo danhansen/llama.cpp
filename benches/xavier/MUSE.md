@@ -722,7 +722,7 @@ for scope in full masks; do
 done
 ```
 
-The optional `depths` sweep in `gqa_lab` checks full-history and wrapped masks, branch visibility and padding on both sides of the 32K, 64K and 400K boundaries. It runs a single attention operation at a time with 128 or 129 prompt queries and 16 verification queries. This avoids loading a model. The program checks sampled outputs against a double-precision CPU calculation. Each case also prints a hash of every output. Use the optional output directory to compare complete matrices across variants. Profile in a separate process after timing.
+The optional `depths` sweep in `gqa_lab` checks full-history and wrapped masks, branch visibility and padding on both sides of the 32K, 64K and 400K boundaries. It runs a single attention operation at a time with 128 or 129 prompt queries and 16 verification queries. This avoids loading a model. Patterns 4 and 5 share a root and interleave four branches. Pattern 5 wraps the key slots across the end of the allocation. The sliding window counts positions along the selected branch. The double-precision reference walks the ancestors independently of the generated mask. Each case also prints a hash of every output. Use the optional output directory to compare complete matrices across variants. Profile in a separate process after timing.
 
 ```bash
 mkdir -p gqa-depths
