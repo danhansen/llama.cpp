@@ -18,6 +18,23 @@ bash benches/xavier/build.sh build
 
 Set `CUDA_HOME` to the toolkit directory. Set `NVTX_INCLUDE` to the directory containing `nvtx3` if these headers are installed separately.
 
+### Checking expert dispatch on the host
+
+The host checks exercise GGUF types, strides, alignment, tile capacity and policy masks without allocating GPU memory. Run `build/bin/check_moe_policy` after building the benchmarks. With a CPU-only build, compile just this check from the repository root.
+
+```bash
+cmake --build build --target ggml-base
+c++ -std=c++17 -O2 -Iggml/include benches/xavier/check_moe_policy.cpp \
+    -Lbuild/bin -Wl,-rpath,"$PWD/build/bin" -lggml-base -o build/bin/check_moe_policy
+build/bin/check_moe_policy
+```
+
+### Scheduling routed experts
+
+For fused INT8 gate, up and down products with 32-column tiles, `GGML_CUDA_SM72_MOE_ORDER=4` partitions work by tile width on the GPU. It schedules up to four neighboring wide tiles together to reuse expert weights. The scheduler preserves the route and output indices. The group can shrink to divide the launch grid. Values 1, 2, 4, 8 and 16 enable partitioning. Zero or an unset variable keeps the original order. Use a fresh process for each setting.
+
+Compare hashes for the same routes and weights, then time the whole prompt. In a separate CUDA trace look for one `sm72_split_tiles` launch and four `sm72_imma_moe` launches per eligible chain. Check the GPU time for all five kernels together. The best group depends on the distribution of expert loads.
+
 ## Single-stream server
 
 Set `MODEL` to the first local GGUF file. The grouped expert kernels are opt-in. Set `GGML_CUDA_SM72_MMA=7` to enable the tested expert paths. The draft limit affects proposals only. The target still scores the full vocabulary. To test direct generation omit the draft settings and speculative options.
