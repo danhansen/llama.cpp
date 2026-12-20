@@ -61,6 +61,7 @@ int stream_status(cudaStream_t s) {
 struct Tile {
     nvdev_fence pre{};
     nvdev_fence post[2]{};
+    nvdla_status_notify before{}, after{};
     std::vector<nvdla_mem_handle> addresses;
 };
 
@@ -73,6 +74,11 @@ struct Variant : Unique {
 struct Run : Unique {
     static constexpr uint32_t stripe = 128;
     static constexpr uint32_t pristine = 16384;
+    // A status record occupies 16 bytes. Keep the 512-byte spacing used
+    // by the hybrid path. Reserve one extra slot so a tile never
+    // overwrites the status it needs to read, even in a one-tile launch.
+    static constexpr uint32_t status_base = 24576;
+    static constexpr uint32_t status_stride = 512;
     static constexpr uint32_t base = 65536;
     static constexpr uint32_t stride = 4096;
     Queue queue;
@@ -87,11 +93,17 @@ struct Run : Unique {
     std::vector<Tile> tile;
     std::vector<nvdla_ioctl_submit_task> tasks;
     uint32_t ticket = 0;
+    uint32_t tail = 0;
+    uint32_t status_offset(uint32_t slot) const {
+        return status_base + status_stride * slot;
+    }
 
     Run(dlaModule_t mod, const dlaExecConfig &cfg, Memory &input, Memory &output)
         : queue(cfg.core), control(base + stride * cfg.tiles), sync(queue,control.io),
           x(queue,input.io), y(queue,output.io), tiles(cfg.tiles), tile(tiles), tasks(tiles) {
         static_assert(MAX_NVDLA_TASKS_PER_SUBMIT >= 16);
+        static_assert(pristine + stride <= status_base);
+        static_assert(status_base + status_stride * 64 + 16 <= base);
         require(tiles <= 64 && tiles * stripe + 4 <= pristine, "semaphore extent");
         dlaModuleInfo info{};
         require(dlaModuleGetInfo(mod,&info)==dlaSuccess && info.segments <= MAX_NVDLA_BUFFERS_PER_TASK, "module");
@@ -140,6 +152,9 @@ struct Run : Unique {
             t.post[1].type = NVDEV_FENCE_TYPE_SYNCPT;
             t.post[1].action = NVDEV_FENCE_SIGNAL;
             auto &cmd = tasks[i];
+            t.before.handle = t.after.handle = sync.id();
+            cmd.num_eof_task_status = 1;
+            cmd.eof_task_status = uintptr_t(&t.after);
             cmd.num_prefences = 1;
             cmd.prefences = uintptr_t(&t.pre);
             cmd.num_postfences = 2;
@@ -190,8 +205,19 @@ struct Run : Unique {
             check_cuda(cudaGetLastError(),"restore dependencies");
         }
         control.io.write(s,0,epoch);
+        // Match the observed cuDLA status chain across list and stream
+        // changes. Completion is ordered separately by the semaphore.
+        bool have_previous = ticket != 0;
         ticket = epoch;
-        for (auto &t : tile) {
+        for (unsigned i=0; i<tiles; ++i) {
+            auto &t = tile[i];
+            auto &task = tasks[i];
+            task.num_input_task_status = have_previous ? 1 : 0;
+            task.input_task_status = have_previous ? uintptr_t(&t.before) : 0;
+            t.before.offset = status_offset(tail);
+            tail = tail == tiles ? 0 : tail + 1;
+            t.after.offset = status_offset(tail);
+            have_previous = true;
             t.pre.semaphore_value = ticket;
             t.post[0].semaphore_value = ticket;
             t.post[1] = {};
@@ -227,7 +253,17 @@ struct Run : Unique {
         auto rc = block ? cudaEventSynchronize(joined.event) : cudaEventQuery(joined.event);
         if (rc == cudaErrorNotReady) return dlaErrorNotReady;
         check_cuda(rc,"query completion");
-        require(control.io.observe(tiles*stripe)==ticket, "completion timestamp");
+        require(control.io.observe(tiles*stripe)==ticket, "completion semaphore");
+        // T194 dla_task_status_notifier is 16 bytes, little-endian.
+        // The last halfword holds task status. The engine field at +8
+        // can be nonzero on success. Read only after the joined event.
+        for (const auto &t : tile) {
+            const uint32_t off = t.after.offset;
+            const uint64_t timestamp = uint64_t(control.io.observe(off)) |
+                                       (uint64_t(control.io.observe(off+4)) << 32);
+            const uint32_t status = control.io.observe(off+12) >> 16;
+            require(timestamp && status == 0, "missing or unsuccessful task notification");
+        }
         return dlaSuccess;
     }
 };

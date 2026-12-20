@@ -43,7 +43,12 @@ impl Schedule {
         match self.phase {
             Phase::Idle => Ok(()),
             Phase::Joined(_) => {
-                poll()?;
+                if let Err(error) = poll() {
+                    if error != Error::NotReady {
+                        self.phase = Phase::Failed;
+                    }
+                    return Err(error);
+                }
                 self.phase = Phase::Idle;
                 Ok(())
             }
@@ -78,7 +83,17 @@ impl Schedule {
         // The device uses an unsigned greater-or-equal comparison. Never
         // wrap the ticket into a value satisfied by an old fence.
         let next = self.ticket.checked_add(1).ok_or(Error::State)?;
-        submit(next)?;
+        // The adapter rejects an unsupported or invalid stream before it
+        // queues anything. A CUDA failure can follow a queued reset kernel.
+        // Do not release the control buffer or reuse this ticket then.
+        let previous = self.phase;
+        self.phase = Phase::Failed;
+        if let Err(error) = submit(next) {
+            if matches!(error, Error::InvalidValue | Error::Unsupported) {
+                self.phase = previous;
+            }
+            return Err(error);
+        }
         self.ticket = next;
         self.phase = Phase::Recorded(0);
         Ok(())
@@ -112,7 +127,12 @@ impl Schedule {
         if self.phase != Phase::Recorded(self.config.tiles) {
             return Err(Error::State);
         }
-        wait(self.ticket)?;
+        if let Err(error) = wait(self.ticket) {
+            if !matches!(error, Error::InvalidValue | Error::Unsupported) {
+                self.phase = Phase::Failed;
+            }
+            return Err(error);
+        }
         self.phase = Phase::Joined(stream);
         Ok(())
     }
@@ -208,6 +228,38 @@ mod tests {
         assert_eq!(s.submit(false, |_, _| panic!()), Err(Error::State));
         assert_eq!(s.join(2, |_| panic!()), Err(Error::State));
         assert_eq!(s.retire(|| panic!()), Err(Error::State));
+    }
+    #[test]
+    fn invalid_stream_is_retryable_but_failed_record_is_terminal() {
+        let mut s = Schedule::new(CONFIG).unwrap();
+        for error in [Error::InvalidValue, Error::Unsupported] {
+            assert_eq!(s.record(1, |_| Err(error)), Err(error));
+            assert!(s.can_record(2));
+        }
+        assert_eq!(s.record(2, |_| Err(Error::Cuda)), Err(Error::Cuda));
+        assert!(!s.can_record(2));
+        assert_eq!(s.retire(|| panic!()), Err(Error::State));
+    }
+    #[test]
+    fn join_and_completion_errors_retain_active_memory() {
+        for fail_join in [true, false] {
+            let mut s = Schedule::new(CONFIG).unwrap();
+            s.record(1, |_| Ok(())).unwrap();
+            s.submit(false, |_, _| Ok(())).unwrap();
+            assert_eq!(
+                s.join(2, |_| Err(Error::Unsupported)),
+                Err(Error::Unsupported)
+            );
+            if fail_join {
+                assert_eq!(s.join(2, |_| Err(Error::Cuda)), Err(Error::Cuda));
+            } else {
+                s.join(2, |_| Ok(())).unwrap();
+                assert_eq!(s.retire(|| Err(Error::Device)), Err(Error::Device));
+            }
+            assert_eq!(s.retire(|| panic!()), Err(Error::State));
+            assert!(!s.can_record(2));
+            assert_eq!(s.acquire(2, |_| panic!()), Err(Error::State));
+        }
     }
     #[test]
     fn bad_geometry_and_rollover() {
