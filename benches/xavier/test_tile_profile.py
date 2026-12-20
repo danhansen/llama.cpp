@@ -21,7 +21,10 @@ class TileProfile(unittest.TestCase):
                 (5, 'void sm72_tile_q4<4,5,15,1,1,0,-1>(...)'),
                 (6, 'void sm72_tile_q4<4,5,15,1,1,0,-1,false>(...)'),
                 (7, 'void sm72_tile_q4<4,5,15,1,1,0,-1,(bool)1>(...)'),
-                (8, 'void sm72_dense_pack<256>(...)');
+                (8, 'void sm72_dense_pack<256>(...)'),
+                (9, 'sm72_pair_q4'), (10, 'void sm72_pair_q4<(int)2, (int)6, (int)0>(...)'),
+                (11, 'void sm72_pair_q4<4,4,2>(...)'),
+                (12, 'sm72_split_q4'), (13, 'void sm72_split_q4<13,2,1>(...)');
         """)
 
     def kernel(self, start, end, symbol, stream=1, width=None, threads=32, graph=1):
@@ -45,6 +48,24 @@ class TileProfile(unittest.TestCase):
         self.assertEqual(gate["producer"], "up")
         self.assertEqual(gate["input_pack_ms"], 0)
         self.assertEqual(gate["median_delay_us"], .2)
+
+    def test_pair_and_split(self):
+        for symbol, name, grid, warps, width, tables, producer in (
+                (10, 9, 624, 2, 19968, 2, "pack_pair"),
+                (11, 9, 624, 4, 19968, 2, "pack_pair"),
+                (13, 12, 16, 13, 256, 1, "pack_split")):
+            with self.subTest(symbol=symbol):
+                self.db.execute("delete from CUPTI_ACTIVITY_KIND_KERNEL")
+                self.kernel(200, 300, 4, width=26)
+                self.db.execute("insert into CUPTI_ACTIVITY_KIND_KERNEL values (1,1,500,1500,?,?,?,1,32,?,80,1)",
+                                (name, symbol, grid, warps))
+                row, = summarize(self.db, "generate")
+                self.assertEqual((row["outputs"], row["producer"]), (width, producer))
+                self.assertEqual(row["logical_GB"], tables * width * 6656 * 136 / 256 / 1e9)
+                self.assertEqual(row["input_pack_ms"], .0001)
+                self.kernel(1600, 1700, 7, width=width//64)
+                with self.assertRaises(ValueError):
+                    list(summarize(self.db, "generate"))
 
     def test_invalid_sequence(self):
         for reason in ("unresolved", "threads", "group", "duration", "gate"):

@@ -41,35 +41,54 @@ def projections(db, label):
         if (name == "sm72_dense_pack" and (gy, bx, by) == (4, 32, 4) and gx > 0 and b > a
                 and re.search(r"sm72_dense_pack<\s*(?:\(int\)\s*)?32\s*>", symbol or "")):
             previous[ctx, stream] = ("pack", gx*256, a, b, 0)
-        if name != "sm72_tile_q4":
+        if name not in ("sm72_tile_q4", "sm72_split_q4", "sm72_pair_q4"):
             continue
-        # v1 has seven template parameters. The eighth chooses the gate
-        # epilogue, which consumes the previous projection's pack.
-        params = re.search(r"sm72_tile_q4<([^>]+)>", symbol or "")
+        params = re.search(r"\b"+name+r"<([^>]+)>", symbol or "")
         if not params:
             raise ValueError("missing template parameters")
         values = re.sub(r"\((int|bool)\)|\s", "", params[1]).split(",")
-        if len(values) not in (7, 8) or int(values[0]) != by or bx != 32 or gy != 1 or min(gx, by) <= 0:
+        if int(values[0]) != by or bx != 32 or gy != 1 or min(gx, by) <= 0:
             raise ValueError("unexpected projection geometry")
-        if int(values[2]) != 15:
-            continue   # header-only and partial tables read the original codes
         if b <= a:
             raise ValueError("nonpositive projection duration")
-        flag = values[7] if len(values) == 8 else "false"
-        if flag not in ("0", "1", "true", "false"):
-            raise ValueError("unrecognized epilogue")
-        gate = flag in ("1", "true")
         m = gx * by * 16
+        tables = 1
+        gate = False
+        if name == "sm72_tile_q4":
+            # The optional eighth template parameter selects a gated write.
+            if len(values) not in (7, 8):
+                raise ValueError("unexpected tile parameters")
+            if int(values[2]) != 15:
+                continue   # header-only and partial tables read the original codes
+            flag = values[7] if len(values) == 8 else "false"
+            if flag not in ("0", "1", "true", "false"):
+                raise ValueError("unrecognized epilogue")
+            gate = flag in ("1", "true")
+        elif name == "sm72_split_q4":
+            if len(values) != 3 or not 1 <= by <= 16 or int(values[2]) not in (1, 2, 4):
+                raise ValueError("unexpected split schedule")
+            m = gx * 16
+        else:
+            if len(values) != 3 or by % 2 or int(values[2]) not in (0, 1, 2):
+                raise ValueError("unexpected pair schedule")
+            # In sibling mode each pair of warps shares one output tile.
+            if int(values[2]) == 2:
+                m //= 2
+            tables = 2
         if not prev or prev[0] != ("up" if gate else "pack") or prev[3] > a:
             raise ValueError("missing producer in range")
         kind, k, producer_begin, producer_end, prior_m = prev
         if gate and prior_m != m:
             raise ValueError("gate and up dimensions differ")
-        if not gate:
+        if name == "sm72_tile_q4" and not gate:
             previous[ctx, stream] = ("up", k, a, b, m)
+        elif name == "sm72_split_q4":
+            kind = "pack_split"
+        elif name == "sm72_pair_q4":
+            kind = "pack_pair"
         # One table tile covers 16 output channels by 256 input channels.
         # Four 32-lane uint4 code blocks and eight float4 coefficient vectors.
-        weight_bytes = m//16 * (k//256) * (4*32 + 8) * 16
+        weight_bytes = tables * (m//16) * (k//256) * (4*32 + 8) * 16
         yield (m, k, by, regs, kind), (b-a, 0 if gate else producer_end-producer_begin,
                                       a-producer_end, weight_bytes, int(bool(graph)))
 
