@@ -12,6 +12,6 @@ int xdla_add(void *exec, dlaModule_t module, uint32_t *index);
 int xdla_select(void *exec, cudaStream_t stream, const uint32_t *indices, uint32_t count, int wait);
 int xdla_record(void *exec, cudaStream_t stream, uint32_t ticket, unsigned flags);
 int xdla_submit(void *exec, uint32_t start, uint32_t count);
-int xdla_wait(void *exec, cudaStream_t stream, uint32_t ticket);
+int xdla_wait(void *exec, cudaStream_t stream, uint32_t ticket, uint32_t prefix);
 int xdla_done(void *exec, int block);
 }

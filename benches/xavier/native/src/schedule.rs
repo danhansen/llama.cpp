@@ -22,6 +22,7 @@ enum Phase {
 pub struct Schedule {
     config: Config,
     ticket: u32,
+    prefix: Option<(usize, u32)>,
     phase: Phase,
 }
 
@@ -36,6 +37,7 @@ impl Schedule {
         Ok(Self {
             config,
             ticket: 0,
+            prefix: None,
             phase: Phase::Idle,
         })
     }
@@ -95,6 +97,7 @@ impl Schedule {
             return Err(error);
         }
         self.ticket = next;
+        self.prefix = None;
         self.phase = Phase::Recorded(0);
         Ok(())
     }
@@ -123,9 +126,9 @@ impl Schedule {
         }
         Ok(())
     }
-    pub fn join(&mut self, stream: usize, wait: impl FnOnce(u32) -> Result<()>) -> Result<()> {
-        if self.phase != Phase::Recorded(self.config.tiles) {
-            return Err(Error::State);
+    fn wait_on(&mut self, stream: usize, wait: impl FnOnce(u32) -> Result<()>) -> Result<()> {
+        if self.prefix.is_some_and(|(s, _)| s != stream) {
+            return Err(Error::Busy);
         }
         if let Err(error) = wait(self.ticket) {
             if !matches!(error, Error::InvalidValue | Error::Unsupported) {
@@ -133,6 +136,34 @@ impl Schedule {
             }
             return Err(error);
         }
+        Ok(())
+    }
+    // Keep the launch live. Only the final event, ordered after all prefix
+    // consumers, allows a new producer or safe destruction.
+    pub fn prefix(
+        &mut self,
+        stream: usize,
+        count: u32,
+        wait: impl FnOnce(u32) -> Result<()>,
+    ) -> Result<()> {
+        if count == 0 || count >= self.config.tiles {
+            return Err(Error::InvalidValue);
+        }
+        let Phase::Recorded(submitted) = self.phase else {
+            return Err(Error::State);
+        };
+        if count > submitted || self.prefix.is_some_and(|(_, n)| count <= n) {
+            return Err(Error::State);
+        }
+        self.wait_on(stream, wait)?;
+        self.prefix = Some((stream, count));
+        Ok(())
+    }
+    pub fn join(&mut self, stream: usize, wait: impl FnOnce(u32) -> Result<()>) -> Result<()> {
+        if self.phase != Phase::Recorded(self.config.tiles) {
+            return Err(Error::State);
+        }
+        self.wait_on(stream, wait)?;
         self.phase = Phase::Joined(stream);
         Ok(())
     }
@@ -146,6 +177,38 @@ mod tests {
         tiles: 9,
         group_size: 4,
     };
+    #[test]
+    fn ordered_prefix_is_not_a_join() {
+        let mut s = Schedule::new(CONFIG).unwrap();
+        assert_eq!(s.prefix(2, 1, |_| panic!()), Err(Error::State));
+        s.record(1, |_| Ok(())).unwrap();
+        s.submit(true, |_, _| Ok(())).unwrap();
+        for count in [0, CONFIG.tiles, u32::MAX] {
+            assert_eq!(s.prefix(2, count, |_| panic!()), Err(Error::InvalidValue));
+        }
+        assert_eq!(s.prefix(2, 5, |_| panic!()), Err(Error::State));
+        s.prefix(2, 4, |ticket| {
+            assert_eq!(ticket, 1);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(s.retire(|| panic!()), Err(Error::Busy));
+        assert_eq!(s.prefix(2, 4, |_| panic!()), Err(Error::State));
+        s.submit(false, |_, _| Ok(())).unwrap();
+        assert_eq!(s.prefix(1, 8, |_| panic!()), Err(Error::Busy));
+        s.prefix(2, 8, |_| Ok(())).unwrap();
+        assert_eq!(s.join(1, |_| panic!()), Err(Error::Busy));
+        s.join(2, |_| Ok(())).unwrap();
+        s.record(2, |_| Ok(())).unwrap();
+        s.submit(false, |_, _| Ok(())).unwrap();
+        s.prefix(1, 1, |ticket| {
+            assert_eq!(ticket, 2);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(s.prefix(1, 2, |_| Err(Error::Cuda)), Err(Error::Cuda));
+        assert_eq!(s.join(1, |_| panic!()), Err(Error::State));
+    }
     #[test]
     fn partial_then_drain() {
         let mut s = Schedule::new(CONFIG).unwrap();

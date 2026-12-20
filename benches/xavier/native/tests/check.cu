@@ -62,8 +62,15 @@ int main(int argc,char **argv) try {
             check(dlaExecSubmitNext(e));
             if (tiles>group) {
                 require(dlaStreamWaitExec(consumer,e)==dlaErrorState,"partial wait");
+                check(dlaStreamWaitExecPrefix(consumer,e,group));
+                require(dlaExecQuery(e)==dlaErrorBusy,"prefix must not release slots");
+                const auto ready=group*words/tiles;
+                verify<<<ready/256,256,0,consumer>>>(static_cast<const uint4*>(yp),nullptr,ready,k+1,m.swap,bad);
+                check(cudaGetLastError());
                 check(dlaExecSubmit(e));
             }
+            if (tiles>group)
+                require(dlaStreamWaitExec(producer,e)==dlaErrorBusy,"changed consumer");
             require(dlaExecSubmit(e)==dlaErrorState,"double submit");
             check(dlaStreamWaitExec(consumer,e));
         }

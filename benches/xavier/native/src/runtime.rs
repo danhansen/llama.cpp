@@ -40,7 +40,7 @@ unsafe extern "C" {
     fn xdla_select(exec: Raw, stream: Raw, indices: *const u32, count: u32, wait: c_int) -> c_int;
     fn xdla_record(exec: Raw, stream: Raw, ticket: u32, flags: u32) -> c_int;
     fn xdla_submit(exec: Raw, offset: u32, count: u32) -> c_int;
-    fn xdla_wait(exec: Raw, stream: Raw, ticket: u32) -> c_int;
+    fn xdla_wait(exec: Raw, stream: Raw, ticket: u32, prefix: u32) -> c_int;
     fn xdla_done(exec: Raw, block: c_int) -> c_int;
 }
 
@@ -262,7 +262,7 @@ impl Exec {
             return Err(Error::InvalidValue);
         }
         self.schedule.join(s as usize, |value| {
-            backend(unsafe { xdla_wait(self.queue, s, value) })
+            backend(unsafe { xdla_wait(self.queue, s, value, 0) })
         })
     }
 }
@@ -361,6 +361,18 @@ unsafe extern "C" fn dlaExecSubmit(p: *mut Exec) -> c_int {
 #[unsafe(no_mangle)]
 unsafe extern "C" fn dlaExecSubmitNext(p: *mut Exec) -> c_int {
     status(|| unsafe { exec(p)? }.submit(true))
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn dlaStreamWaitExecPrefix(s: Raw, p: *mut Exec, count: u32) -> c_int {
+    status(|| {
+        if s.is_null() {
+            return Err(Error::InvalidValue);
+        }
+        let q = unsafe { exec(p)? };
+        q.schedule.prefix(s as usize, count, |value| {
+            backend(unsafe { xdla_wait(q.queue, s, value, count) })
+        })
+    })
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn dlaStreamWaitExec(s: Raw, p: *mut Exec) -> c_int {

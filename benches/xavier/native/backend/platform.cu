@@ -246,9 +246,15 @@ struct Run : Unique {
         return dlaSuccess;
     }
 
-    int wait(cudaStream_t s, uint32_t epoch) {
+    int wait(cudaStream_t s, uint32_t epoch, uint32_t prefix) {
         if (int rc = stream_status(s)) return rc;
         require(ticket == epoch,"stale join");
+        // Only the final wait records the event authorizing reuse.
+        if (prefix) {
+            if (prefix>=tiles) return dlaErrorInvalidValue;
+            control.io.wait(s,prefix*stripe,epoch);
+            return dlaSuccess;
+        }
         control.io.wait(s,tiles*stripe,epoch);
         check_cuda(cudaEventRecord(joined.event,s),"enqueue completion");
         return dlaSuccess;
@@ -309,8 +315,8 @@ extern "C" int xdla_record(void *q, cudaStream_t s, uint32_t ticket, unsigned fl
 extern "C" int xdla_submit(void *q,uint32_t start,uint32_t count) {
     return protect([&]{return static_cast<Run *>(q)->submit(start,count);});
 }
-extern "C" int xdla_wait(void *q,cudaStream_t s,uint32_t ticket) {
-    return protect([&]{return static_cast<Run *>(q)->wait(s,ticket);});
+extern "C" int xdla_wait(void *q,cudaStream_t s,uint32_t ticket,uint32_t prefix) {
+    return protect([&]{return static_cast<Run *>(q)->wait(s,ticket,prefix);});
 }
 extern "C" int xdla_done(void *q,int block) {
     return protect([&]{return static_cast<Run *>(q)->done(block != 0);});

@@ -68,6 +68,12 @@ dlaError_t dlaExecGetResetView(dlaResetView *out, dlaExec_t exec);
 dlaError_t dlaExecRecordInput(dlaExec_t exec, cudaStream_t stream, unsigned flags);
 dlaError_t dlaExecSubmitNext(dlaExec_t exec);
 dlaError_t dlaExecSubmit(dlaExec_t exec);  // submit remaining groups
+// While a launch is in flight, wait for outputs [0, count) on stream.
+// The prefix must be submitted and strictly larger than any previous wait.
+// Enqueue prefix consumers on this stream before the next wait. Use the
+// same stream for the mandatory final wait, even after a prefix wait.
+// Only a subsequent successful query or synchronization checks task status.
+dlaError_t dlaStreamWaitExecPrefix(cudaStream_t stream, dlaExec_t exec, uint32_t count);
 dlaError_t dlaStreamWaitExec(cudaStream_t stream, dlaExec_t exec);
 #ifdef __cplusplus
 }
