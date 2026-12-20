@@ -722,6 +722,18 @@ for scope in full masks; do
 done
 ```
 
+The optional `depths` sweep in `gqa_lab` checks full-history and wrapped masks, branch visibility and padding on both sides of the 32K, 64K and 400K boundaries. It runs a single attention operation at a time with 128 or 129 prompt queries and 16 verification queries. This avoids loading a model. The program checks sampled outputs against a double-precision CPU calculation. Each case also prints a hash of every output. Use the optional output directory to compare complete matrices across variants. Profile in a separate process after timing.
+
+```bash
+mkdir -p gqa-depths
+GGML_CUDA_SM72_GQA=4 GGML_CUDA_SM72_WINDOW=1 GGML_CUDA_SM72_VERIFY_WINDOW=1 \
+    build/bin/gqa_lab time 5 depths gqa-depths
+GGML_CUDA_SM72_GQA=4 GGML_CUDA_SM72_WINDOW=1 GGML_CUDA_SM72_VERIFY_WINDOW=1 \
+    nsys profile --trace=cuda,nvtx --cuda-graph-trace=node --sample=none \
+        --cpuctxsw=none --capture-range=cudaProfilerApi --capture-range-end=stop \
+        -o gqa-depths/attention build/bin/gqa_lab profile 1 depths gqa-depths
+```
+
 The occupancy utility takes threads per block, registers per thread, static shared bytes and dynamic shared bytes from a recorded kernel. A 2,048-token projection on this system used 222 registers per thread in a 256-thread block. CUDA's allocator reserves 57,344 registers per block out of 65,536 per SM. That caps resident warps at eight out of 64. Multiple independent accumulations can keep Tensor Cores busy at that occupancy. The [NVIDIA profiling guide](https://docs.nvidia.com/nsight-compute/ProfilingGuide/) describes the distinction between occupancy and throughput.
 
 The forward-ported Xavier driver used here faulted when enabling CUPTI hardware range profiling. The results use separate Nsight Systems launch traces and unprofiled server timings. Avoid hardware-counter capture on the affected driver.

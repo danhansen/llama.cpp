@@ -152,12 +152,12 @@ void run(ggml_backend_t gpu,sample c,bool profile,int reps,const char *dir) {
 }
 
 int main(int argc,char ** argv) try {
-    check(argc==4 || argc==5,"gqa_lab time|profile REPEATS full|screen|masks|verify [OUTPUT_DIR]");
+    check(argc==4 || argc==5,"gqa_lab time|profile REPEATS full|screen|masks|verify|depths [OUTPUT_DIR]");
     const auto cmd=std::string(argv[1]);
     const bool profile=cmd=="profile";
     const int reps=std::stoi(argv[2]);
     const std::string test=argv[3];
-    check((test=="full"||test=="screen"||test=="masks"||test=="verify") && (profile || cmd=="time") && reps>=1 && reps<=31,"bad arguments");
+    check((test=="full"||test=="screen"||test=="masks"||test=="verify"||test=="depths") && (profile || cmd=="time") && reps>=1 && reps<=31,"bad arguments");
     auto gpu=ggml_backend_cuda_init(0);
     check(gpu,"CUDA");
     std::puts("case,n,kv,past,window,hash,relative_l2,worst,min_us,median_us,max_us,causal_tops");
@@ -182,6 +182,20 @@ int main(int argc,char ** argv) try {
         for (auto c : std::vector<sample>{{16,768,33,1},{16,2048,64,2},{16,4096,2048,1},
                  {16,8192,128,3},{16,8192,1,1},{16,4352,2048,4},{16,16384,0,4},
                  {16,32768,2048,2},{16,65536,2048,1},{15,4096,2048},{17,4096,0}}) cases.push_back(c);
+    }
+    if (test == "depths") {
+        // Cross the existing prefill and verification bounds, including a
+        // split in the middle of a mask word. Exercise wraps, padded query
+        // tiles, sibling branches and the next KV pad beyond 400 Ki tokens.
+        cases.clear();
+        for (int kv : {32768, 33024, 65536, 65792, 262144, 409600, 409856}) {
+            cases.push_back({128, kv, 0});
+            cases.push_back({16, kv, 0, 4});
+        }
+        cases.push_back({129, 262144, 2048, 3});
+        cases.push_back({16, 65792, 2048, 2});
+        cases.push_back({129, 409600, 2048, 1});
+        cases.push_back({16, 409600, 2048, 1});
     }
     if(profile) check(cudaProfilerStart()==cudaSuccess,"start capture");
     for (auto s:cases) run(gpu,s,profile,reps,argc==5?argv[4]:nullptr);
