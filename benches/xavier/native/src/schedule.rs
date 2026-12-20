@@ -13,8 +13,9 @@ pub struct Config {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
     Idle,
+    Armed(usize),
     Recorded(u32),
-    Joined,
+    Joined(usize),
     Failed,
 }
 
@@ -41,17 +42,37 @@ impl Schedule {
     pub fn retire(&mut self, poll: impl FnOnce() -> Result<()>) -> Result<()> {
         match self.phase {
             Phase::Idle => Ok(()),
-            Phase::Joined => {
+            Phase::Joined(_) => {
                 poll()?;
                 self.phase = Phase::Idle;
                 Ok(())
             }
-            Phase::Recorded(_) => Err(Error::Busy),
+            Phase::Armed(_) | Phase::Recorded(_) => Err(Error::Busy),
             Phase::Failed => Err(Error::State),
         }
     }
-    pub fn record(&mut self, submit: impl FnOnce(u32) -> Result<()>) -> Result<()> {
-        if self.phase != Phase::Idle {
+    pub fn can_record(&self, stream: usize) -> bool {
+        match self.phase {
+            Phase::Idle => true,
+            Phase::Armed(target) | Phase::Joined(target) => stream == target,
+            _ => false,
+        }
+    }
+    // Ordering a new producer after a pending join uses a GPU event. A
+    // split launch must record the input on the stream which acquired it.
+    pub fn acquire(&mut self, stream: usize, bind: impl FnOnce(bool) -> Result<()>) -> Result<()> {
+        let wait = match self.phase {
+            Phase::Idle => false,
+            Phase::Joined(last) => last != stream,
+            Phase::Failed => return Err(Error::State),
+            _ => return Err(Error::Busy),
+        };
+        bind(wait)?;
+        self.phase = Phase::Armed(stream);
+        Ok(())
+    }
+    pub fn record(&mut self, stream: usize, submit: impl FnOnce(u32) -> Result<()>) -> Result<()> {
+        if !self.can_record(stream) {
             return Err(Error::Busy);
         }
         // The device uses an unsigned greater-or-equal comparison. Never
@@ -87,12 +108,12 @@ impl Schedule {
         }
         Ok(())
     }
-    pub fn join(&mut self, wait: impl FnOnce(u32) -> Result<()>) -> Result<()> {
+    pub fn join(&mut self, stream: usize, wait: impl FnOnce(u32) -> Result<()>) -> Result<()> {
         if self.phase != Phase::Recorded(self.config.tiles) {
             return Err(Error::State);
         }
         wait(self.ticket)?;
-        self.phase = Phase::Joined;
+        self.phase = Phase::Joined(stream);
         Ok(())
     }
 }
@@ -110,7 +131,7 @@ mod tests {
         let mut s = Schedule::new(CONFIG).unwrap();
         let mut seen = vec![];
         assert_eq!(s.submit(false, |_, _| panic!()), Err(Error::State));
-        s.record(|v| {
+        s.record(1, |v| {
             assert_eq!(v, 1);
             Ok(())
         })
@@ -121,7 +142,7 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        assert_eq!(s.join(|_| panic!()), Err(Error::State));
+        assert_eq!(s.join(2, |_| panic!()), Err(Error::State));
         s.submit(false, |a, b| {
             seen.push((a, b));
             Ok(())
@@ -129,16 +150,49 @@ mod tests {
         .unwrap();
         assert_eq!(seen, [(0, 4), (4, 4), (8, 1)]);
         assert_eq!(s.submit(false, |_, _| panic!()), Err(Error::State));
-        s.join(|v| {
+        s.join(2, |v| {
             assert_eq!(v, 1);
             Ok(())
         })
         .unwrap();
         assert_eq!(s.retire(|| Err(Error::NotReady)), Err(Error::NotReady));
-        assert_eq!(s.record(|_| panic!()), Err(Error::Busy));
+        assert_eq!(s.record(1, |_| panic!()), Err(Error::Busy));
         s.retire(|| Ok(())).unwrap();
-        s.record(|v| {
+        s.record(1, |v| {
             assert_eq!(v, 2);
+            Ok(())
+        })
+        .unwrap();
+    }
+    #[test]
+    fn consecutive_launches_and_acquisition() {
+        let mut q = Schedule::new(CONFIG).unwrap();
+        q.acquire(1, |wait| {
+            assert!(!wait);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(q.record(2, |_| panic!()), Err(Error::Busy));
+        q.record(1, |_| Ok(())).unwrap();
+        assert_eq!(q.acquire(1, |_| panic!()), Err(Error::Busy));
+        q.submit(false, |_, _| Ok(())).unwrap();
+        q.join(1, |_| Ok(())).unwrap();
+        assert!(q.can_record(1));
+        q.record(1, |v| {
+            assert_eq!(v, 2);
+            Ok(())
+        })
+        .unwrap();
+        q.submit(false, |_, _| Ok(())).unwrap();
+        q.join(2, |_| Ok(())).unwrap();
+        q.acquire(1, |wait| {
+            assert!(wait);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(q.retire(|| panic!()), Err(Error::Busy));
+        q.record(1, |v| {
+            assert_eq!(v, 3);
             Ok(())
         })
         .unwrap();
@@ -146,13 +200,13 @@ mod tests {
     #[test]
     fn no_resubmit_after_error() {
         let mut s = Schedule::new(CONFIG).unwrap();
-        s.record(|_| Ok(())).unwrap();
+        s.record(1, |_| Ok(())).unwrap();
         assert_eq!(
             s.submit(false, |_, _| Err(Error::Device)),
             Err(Error::Device)
         );
         assert_eq!(s.submit(false, |_, _| panic!()), Err(Error::State));
-        assert_eq!(s.join(|_| panic!()), Err(Error::State));
+        assert_eq!(s.join(2, |_| panic!()), Err(Error::State));
         assert_eq!(s.retire(|| panic!()), Err(Error::State));
     }
     #[test]
@@ -168,6 +222,6 @@ mod tests {
         );
         let mut s = Schedule::new(CONFIG).unwrap();
         s.ticket = u32::MAX;
-        assert_eq!(s.record(|_| panic!()), Err(Error::State));
+        assert_eq!(s.record(1, |_| panic!()), Err(Error::State));
     }
 }

@@ -38,7 +38,8 @@ struct Module {
             for (unsigned i=0; i<32; ++i) std::snprintf(sha+2*i,3,"%02x",info.fingerprint[i]);
             const std::string id=sha;
             if (id=="0bf6c7c96dd2d137abc84c3a6ac702958760f23eee4c18026f9cdb4a580865fc") swap=1;
-            else require(id=="46d21912b0cda9119447f5ed9b8add7a9c187a9727609af0ad2736d6ad2a295c" ||
+            else require(id=="163bd120fd289c13b16a458c586fe06cc2b89ebbba0d11db46b5699c2e5c97b4" ||
+                         id=="46d21912b0cda9119447f5ed9b8add7a9c187a9727609af0ad2736d6ad2a295c" ||
                          id=="8abadb61d8e7eb47a01c74eb784a3bd6ea8b4b4610bbcc4a2755d449245f37bd" ||
                          id=="54bf3a19dbf4b4ed3548a4e3039380b395a37435d99567c3103c55c4d2d416ad",
                          "unrecognized fixture " + id);

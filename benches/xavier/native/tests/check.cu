@@ -4,7 +4,7 @@
 using namespace lab;
 
 int main(int argc,char **argv) try {
-    require(argc==5,"usage: check FILE.dla CORE TILES GROUP_SIZE");
+    require(argc==5 || argc==7,"usage: check FILE.dla CORE TILES GROUP_SIZE [ALTERNATE.dla INCOMPATIBLE.dla]");
     Module m(argv[1]);
     const unsigned core=std::stoul(argv[2]), tiles=std::stoul(argv[3]), group=std::stoul(argv[4]);
     require(core<=1 && tiles>=1 && tiles<=64 && group>=1 && group<=16,"geometry");
@@ -21,6 +21,15 @@ int main(int argc,char **argv) try {
     dlaExec_t e{};
     require(dlaExecCreate(&e,m.handle,&cfg,x,x)==dlaErrorInvalidValue && !e,"aliased allocation");
     check(dlaExecCreate(&e,m.handle,&cfg,x,y));
+    if (argc==7) {
+        Module alt(argv[5]),other(argv[6]);
+        uint32_t id=0;
+        require(m.swap!=alt.swap,"same transformation");
+        require(dlaExecAddModule(&id,e,other.handle)==dlaErrorMismatch,"incompatible module");
+        check(dlaExecAddModule(&id,e,alt.handle));
+        require(id==1,"module index");
+        require(dlaStreamAcquireExec(producer,e,2)==dlaErrorInvalidValue,"out-of-range module");
+    }
     check(dlaModuleUnload(m.handle));
     m.handle=nullptr;
     void *xp{}, *yp{};
@@ -63,6 +72,41 @@ int main(int argc,char **argv) try {
         check(cudaStreamSynchronize(s));
         if (k%2) check(dlaExecQuery(e)); else check(dlaExecSynchronize(e));
     }
+    if (argc==7) {
+        // No readback between launches. Reusing the consumer stream as the
+        // next producer orders writes after all previous output reads.
+        for (unsigned k=0;k<16;++k) {
+            const unsigned id=k%2;
+            check(dlaStreamAcquireExec(producer,e,id));
+            require(dlaExecRecordInput(e,consumer,dlaDefault)==dlaErrorBusy,"different producer");
+            fill<<<words/256,256,0,producer>>>(static_cast<uint4*>(xp),nullptr,words,100+k,
+                                              reset,dlaResetView{});
+            check(cudaGetLastError());
+            check(dlaExecRecordInput(e,producer,dlaResetInProducer));
+            check(dlaExecSubmit(e));
+            check(dlaStreamWaitExec(consumer,e));
+            verify<<<words/256,256,0,consumer>>>(static_cast<const uint4*>(yp),nullptr,words,100+k,
+                                               m.swap^id,bad);
+            check(cudaGetLastError());
+            std::swap(producer,consumer);
+        }
+        check(cudaStreamSynchronize(producer));
+        // Start the next producer on the other stream without an intervening
+        // CPU synchronization. Only the final output is needed in this loop.
+        for (unsigned k=0;k<8;++k) {
+            const unsigned id=k%2;
+            check(dlaStreamAcquireExec(producer,e,id));
+            fill<<<words/256,256,0,producer>>>(static_cast<uint4*>(xp),nullptr,words,200+k,
+                                              dlaResetView{},dlaResetView{});
+            check(cudaGetLastError());
+            check(dlaLaunchAsync(e,producer));
+            std::swap(producer,consumer);
+        }
+        check(dlaExecSynchronize(e));
+        verify<<<words/256,256,0,consumer>>>(static_cast<const uint4*>(yp),nullptr,words,207,m.swap^1u,bad);
+        check(cudaGetLastError());
+        check(cudaStreamSynchronize(consumer));
+    }
     unsigned failures=0;
     check(cudaMemcpy(&failures,bad,sizeof(failures),cudaMemcpyDeviceToHost));
     check(dlaExecDestroy(e));
@@ -70,7 +114,7 @@ int main(int argc,char **argv) try {
     check(cudaStreamDestroy(consumer));
     check(cudaStreamDestroy(producer));
     require(!failures,"mismatched output vectors "+std::to_string(failures));
-    std::printf("PASS core=%u tiles=%u group=%u jobs=%u bytes=%zu\n",core,tiles,group,12*tiles,12*n);
+    std::printf("PASS core=%u tiles=%u group=%u jobs=%u bytes=%zu\n",core,tiles,group,(argc==7?36:12)*tiles,(argc==7?36:12)*n);
     return 0;
 } catch (const std::exception &e) {
     std::fprintf(stderr,"check: %s\n",e.what());

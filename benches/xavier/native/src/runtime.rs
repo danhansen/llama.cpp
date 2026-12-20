@@ -36,6 +36,8 @@ unsafe extern "C" {
         reset: *mut Reset,
     ) -> c_int;
     fn xdla_release(exec: Raw);
+    fn xdla_add(exec: Raw, module: *const c_void, index: *mut u32) -> c_int;
+    fn xdla_select(exec: Raw, stream: Raw, index: u32, wait: c_int) -> c_int;
     fn xdla_record(exec: Raw, stream: Raw, ticket: u32, flags: u32) -> c_int;
     fn xdla_submit(exec: Raw, offset: u32, count: u32) -> c_int;
     fn xdla_wait(exec: Raw, stream: Raw, ticket: u32) -> c_int;
@@ -77,7 +79,36 @@ impl Drop for Memory {
     }
 }
 struct Buffer(Arc<Memory>);
+// Only constants can change. The first module fixes the tensor shapes,
+// memory roles and the exact dependencies restored by the GPU producer.
+#[derive(PartialEq)]
+struct Layout {
+    input: crate::Shape,
+    output: crate::Shape,
+    entries: Vec<(u32, u32, u32, bool)>,
+    dependency: Vec<u8>,
+}
+impl Layout {
+    fn from(m: &crate::Module) -> Result<Self> {
+        let dep = m
+            .segments
+            .iter()
+            .find(|s| s.dependency)
+            .ok_or(Error::Format)?;
+        Ok(Self {
+            input: m.input,
+            output: m.output,
+            entries: m
+                .segments
+                .iter()
+                .map(|s| (s.size, s.domain, s.flags, s.dependency))
+                .collect(),
+            dependency: dep.image.clone(),
+        })
+    }
+}
 struct Exec {
+    layout: Layout,
     queue: Raw,
     schedule: Schedule,
     reset: Reset,
@@ -175,6 +206,7 @@ unsafe extern "C" fn dlaExecCreate(
         {
             return Err(Error::InvalidValue);
         }
+        let layout = Layout::from(&m.module)?;
         let mut reset = Reset::default();
         let mut queue = ptr::null_mut();
         // SAFETY: platform copies all module metadata synchronously. Retain
@@ -190,6 +222,7 @@ unsafe extern "C" fn dlaExecCreate(
             )
         })?;
         let exec = Exec {
+            layout,
             queue,
             schedule,
             reset,
@@ -211,10 +244,13 @@ impl Exec {
         if flags > 1 || s.is_null() {
             return Err(Error::InvalidValue);
         }
-        self.retire(false)
-            .map_err(|e| if e == Error::NotReady { Error::Busy } else { e })?;
-        self.schedule
-            .record(|value| backend(unsafe { xdla_record(self.queue, s, value, flags) }))
+        if !self.schedule.can_record(s as usize) {
+            self.retire(false)
+                .map_err(|e| if e == Error::NotReady { Error::Busy } else { e })?;
+        }
+        self.schedule.record(s as usize, |value| {
+            backend(unsafe { xdla_record(self.queue, s, value, flags) })
+        })
     }
     fn submit(&mut self, one: bool) -> Result<()> {
         self.schedule.submit(one, |a, n| {
@@ -225,8 +261,9 @@ impl Exec {
         if s.is_null() {
             return Err(Error::InvalidValue);
         }
-        self.schedule
-            .join(|value| backend(unsafe { xdla_wait(self.queue, s, value) }))
+        self.schedule.join(s as usize, |value| {
+            backend(unsafe { xdla_wait(self.queue, s, value) })
+        })
     }
 }
 
@@ -234,6 +271,39 @@ impl Exec {
 // It must remain live until ExecDestroy succeeds.
 unsafe fn exec<'a>(p: *mut Exec) -> Result<&'a mut Exec> {
     unsafe { p.as_mut() }.ok_or(Error::InvalidValue)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn dlaExecAddModule(
+    index: *mut u32,
+    p: *mut Exec,
+    module: *const Handle,
+) -> c_int {
+    status(|| {
+        if index.is_null() {
+            return Err(Error::InvalidValue);
+        }
+        // SAFETY: valid handles and disjoint output storage for this call.
+        let q = unsafe { exec(p)? };
+        let m = unsafe { module.as_ref() }.ok_or(Error::InvalidValue)?;
+        q.retire(false)?;
+        if q.layout != Layout::from(&m.module)? {
+            return Err(Error::Mismatch);
+        }
+        backend(unsafe { xdla_add(q.queue, module.cast(), index) })
+    })
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn dlaStreamAcquireExec(s: Raw, p: *mut Exec, index: u32) -> c_int {
+    status(|| {
+        if s.is_null() {
+            return Err(Error::InvalidValue);
+        }
+        let q = unsafe { exec(p)? };
+        q.schedule.acquire(s as usize, |wait| {
+            backend(unsafe { xdla_select(q.queue, s, index, i32::from(wait)) })
+        })
+    })
 }
 
 #[unsafe(no_mangle)]

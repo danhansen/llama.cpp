@@ -46,6 +46,12 @@ dlaError_t dlaExecDestroy(dlaExec_t exec);
 dlaError_t dlaExecQuery(dlaExec_t exec);
 dlaError_t dlaExecSynchronize(dlaExec_t exec);
 
+// Preload compatible constant images before launching. Module zero is the
+// original. Selection never creates a queue or replaces the SRAM scratch.
+// Acquire once before a producer, then record on the same stream.
+dlaError_t dlaExecAddModule(uint32_t *index, dlaExec_t exec, dlaModule_t module);
+dlaError_t dlaStreamAcquireExec(cudaStream_t stream, dlaExec_t exec, uint32_t index);
+
 // Enqueue on a nonblocking CUDA stream. The CPU submits the work. The GPU
 // waits for completion on the stream without a host relay.
 dlaError_t dlaLaunchAsync(dlaExec_t exec, cudaStream_t stream);

@@ -77,3 +77,29 @@ Firmware modifies the dependency graph on every invocation. The default path res
 Each tile has a fresh dependency image and a separate input and output slice. A chain of hardware semaphores orders reuse of scratch on each engine. The producer signals the first semaphore. The consumer waits on the final one. `dlaExecQuery` polls this join and `dlaExecSynchronize` waits for it. Neither covers later user kernels. Order all uses of a buffer before reuse, and synchronize those uses before releasing the final owner. The device pointers are borrowed. A handle passed to `dlaFree` is no longer valid, but a live exec retains the underlying storage.
 
 A failed submission can leave an unknown prefix accepted by the driver. Stop that process on a submission failure. The scheduler refuses to resubmit or release potentially active pins. Successful runs release them on `dlaExecDestroy`. If a join is still pending, synchronize and retry destruction.
+
+### Changing programs on a queue
+
+Create one exec per physical core. Its original program occupies index zero. Add compatible modules before encoding. They can have different constants, including weights and lookup tables. They must use identical tensor shapes, ordered segment geometry, memory roles and dependency templates. Adding a module uploads its constants once. The queue, scratch and input and output allocations stay in place. Release the module with `dlaModuleUnload` after registration if it is no longer required.
+
+```cpp
+uint32_t index{};
+check(dlaExecAddModule(&index, exec, second));
+check(dlaStreamAcquireExec(producer, exec, index));
+produce<<<grid, block, 0, producer>>>(x);
+check(dlaExecRecordInput(exec, producer, dlaDefault));
+check(dlaExecSubmit(exec));
+check(dlaStreamWaitExec(consumer, exec));
+consume<<<grid, block, 0, consumer>>>(y);
+```
+
+Acquire before the producer. A join on another stream inserts a CUDA event dependency on that join. The first subsequent input record must use the acquiring stream. A new record on the previous join stream can also reuse the selected module directly. These dependencies cover only the DLA launch. If a later kernel still reads the previous output, carry its dependency to the next producer with normal CUDA stream ordering or an additional event.
+
+To test program switching locally, generate a second fixture with the same shape and an incompatible two-layer fixture. The last two arguments request extra tests for module selection, ordering and rejection.
+
+```bash
+compile 65536 4 1 B65536-S4-L1.dla
+compile 65536 4 1 B65536-S4-I1.dla identity
+compile 65536 4 2 B65536-S4-L2.dla
+out/check B65536-S4-L1.dla 1 5 2 B65536-S4-I1.dla B65536-S4-L2.dla
+```

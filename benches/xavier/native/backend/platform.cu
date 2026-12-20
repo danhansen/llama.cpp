@@ -64,6 +64,12 @@ struct Tile {
     std::vector<nvdla_mem_handle> addresses;
 };
 
+struct Variant : Unique {
+    std::vector<std::unique_ptr<Buffer>> memory;
+    std::vector<std::unique_ptr<Pin>> pins;
+    std::vector<std::vector<nvdla_mem_handle>> table;
+};
+
 struct Run : Unique {
     static constexpr uint32_t stripe = 128;
     static constexpr uint32_t pristine = 16384;
@@ -77,6 +83,7 @@ struct Run : Unique {
     dlaResetView view{};
     std::vector<std::unique_ptr<Buffer>> memory;
     std::vector<std::unique_ptr<Pin>> pins;
+    std::vector<std::unique_ptr<Variant>> variants;
     std::vector<Tile> tile;
     std::vector<nvdla_ioctl_submit_task> tasks;
     uint32_t ticket = 0;
@@ -141,6 +148,39 @@ struct Run : Unique {
             cmd.address_list = uintptr_t(t.addresses.data());
             cmd.timeout = 30000;
         }
+    }
+
+    int add(dlaModule_t mod, uint32_t *index) {
+        // The Rust layer has matched the fixed layout and dependency bytes.
+        // Install a complete alternate address table, leaving all previous
+        // tables alive until teardown. Only immutable constants get new pins.
+        auto v = std::make_unique<Variant>();
+        for (const auto &t : tile) v->table.push_back(t.addresses);
+        for (unsigned i=0; i<tile[0].addresses.size(); ++i) {
+            dlaSegmentInfo s{};
+            require(dlaModuleGetSegment(mod,i,&s)==dlaSuccess,"variant descriptor");
+            if (s.flags != 3 || s.dependency) continue;
+            require(!s.domain && s.image, "expected DRAM constant");
+            v->memory.emplace_back(std::make_unique<Buffer>(control.client.n,s.bytes));
+            auto &b = *v->memory.back();
+            b.store(s.image,s.bytes);
+            v->pins.emplace_back(std::make_unique<Pin>(queue,b));
+            for (auto &list : v->table) list[i].handle = v->pins.back()->id();
+        }
+        variants.emplace_back(std::move(v));
+        *index = uint32_t(variants.size());
+        return dlaSuccess;
+    }
+
+    int select(cudaStream_t s, uint32_t index, bool wait_previous) {
+        if (index > variants.size()) return dlaErrorInvalidValue;
+        if (int rc = stream_status(s)) return rc;
+        if (wait_previous) check_cuda(cudaStreamWaitEvent(s,joined.event,0),"order successive launches");
+        for (unsigned i=0; i<tiles; ++i) {
+            auto &addresses = index ? variants[index-1]->table[i] : tile[i].addresses;
+            tasks[i].address_list = uintptr_t(addresses.data());
+        }
+        return dlaSuccess;
     }
 
     int record(cudaStream_t s, uint32_t epoch, unsigned flags) {
@@ -216,6 +256,12 @@ extern "C" int xdla_prepare(void **out, dlaModule_t mod, const dlaExecConfig *cf
     });
 }
 extern "C" void xdla_release(void *q) { delete static_cast<Run *>(q); }
+extern "C" int xdla_add(void *q,dlaModule_t module,uint32_t *index) {
+    return protect([&]{return static_cast<Run *>(q)->add(module,index);});
+}
+extern "C" int xdla_select(void *q,cudaStream_t s,uint32_t index,int wait) {
+    return protect([&]{return static_cast<Run *>(q)->select(s,index,wait != 0);});
+}
 extern "C" int xdla_record(void *q, cudaStream_t s, uint32_t ticket, unsigned flags) {
     return protect([&]{return static_cast<Run *>(q)->record(s,ticket,flags);});
 }
