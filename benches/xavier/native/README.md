@@ -84,7 +84,7 @@ Use `dlaStreamWaitExecPrefix(consumer, exec, count)` for the first `count` tiles
 
 ### Changing programs on a queue
 
-Create one exec per physical core. Its original program occupies index zero. Add compatible modules before encoding. They can have different constants, including weights and lookup tables. They must use identical tensor shapes, ordered segment geometry, memory roles and dependency templates. Adding a module uploads its constants once. The queue, scratch and input and output allocations stay in place. Release the module with `dlaModuleUnload` after registration if it is no longer required.
+Create one exec per physical core. Its original program occupies index zero. Add compatible modules before encoding. They can have different constants, including weights and lookup tables. They must use identical tensor shapes, ordered segment geometry, memory roles and dependency templates. Adding a module uploads its constants once. Small, read-only DRAM images with exactly the same bytes in the same segment slot can reuse an earlier pin of that execution. Each index tracks at most 64 entries, 64 KiB per image and 512 KiB of reference bytes in total. Dependency images, scratch, inputs and outputs never use the index. Run the host check with `c++ -std=c++17 -Iinclude -Ibackend tests/small-images.cpp -o target/small-images && ./target/small-images` after building the Rust library. The queue, scratch and input and output allocations stay in place. Release the module with `dlaModuleUnload` after registration if it is no longer required.
 
 ```cpp
 uint32_t index{};

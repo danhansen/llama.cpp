@@ -1,5 +1,6 @@
 // CUDA and Tegra-specific functions for the Rust launch scheduler.
 #include "platform.h"
+#include "small-images.h"
 #include "registered.h"
 #include "dla_reset.cuh"
 #include <array>
@@ -102,6 +103,7 @@ struct Run : Unique {
     std::vector<std::unique_ptr<Buffer>> memory;
     std::vector<std::unique_ptr<Pin>> pins;
     std::vector<std::unique_ptr<Variant>> variants;
+    SmallImages descriptors;
     std::vector<Tile> tile;
     std::vector<nvdla_ioctl_submit_task> tasks;
     uint32_t ticket = 0;
@@ -145,6 +147,7 @@ struct Run : Unique {
                 else if (!s.domain) buf.store(std::vector<uint8_t>(s.bytes,0).data(),s.bytes);
                 pins.emplace_back(std::make_unique<Pin>(queue,buf));
                 address.handle = pins.back()->id();
+                descriptors.remember(i,s,address.handle);
             }
             for (auto &t : tile) {
                 t.addresses.push_back(address);
@@ -183,19 +186,27 @@ struct Run : Unique {
         // Install a complete alternate address table, leaving all previous
         // tables alive until teardown. Only immutable constants get new pins.
         auto v = std::make_unique<Variant>();
+        // Commit borrowed handles only after the variant owns its pins.
+        auto pending = descriptors;
         for (const auto &t : tile) v->table.push_back(t.addresses);
         for (unsigned i=0; i<tile[0].addresses.size(); ++i) {
             dlaSegmentInfo s{};
             require(dlaModuleGetSegment(mod,i,&s)==dlaSuccess,"variant descriptor");
             if (s.flags != 3 || s.dependency) continue;
             require(!s.domain && s.image, "expected DRAM constant");
-            v->memory.emplace_back(std::make_unique<Buffer>(control.client.n,s.bytes));
-            auto &b = *v->memory.back();
-            b.store(s.image,s.bytes);
-            v->pins.emplace_back(std::make_unique<Pin>(queue,b));
-            for (auto &list : v->table) list[i].handle = v->pins.back()->id();
+            auto handle = descriptors.find(i,s);
+            if (!handle) {
+                v->memory.emplace_back(std::make_unique<Buffer>(control.client.n,s.bytes));
+                auto &b = *v->memory.back();
+                b.store(s.image,s.bytes);
+                v->pins.emplace_back(std::make_unique<Pin>(queue,b));
+                handle = v->pins.back()->id();
+                pending.remember(i,s,handle);
+            }
+            for (auto &list : v->table) list[i].handle = handle;
         }
         variants.emplace_back(std::move(v));
+        descriptors = std::move(pending);
         *index = uint32_t(variants.size());
         return dlaSuccess;
     }
