@@ -1,0 +1,64 @@
+"""Check Q4 projection accounting on a synthetic Nsight Systems export."""
+import sqlite3
+import unittest
+
+from tile_profile import summarize
+
+
+class TileProfile(unittest.TestCase):
+    def setUp(self):
+        self.db = sqlite3.connect(":memory:")
+        self.addCleanup(self.db.close)
+        self.db.executescript("""
+            create table StringIds(id integer primary key, value text);
+            create table NVTX_EVENTS(start, end, textId, text);
+            create table CUPTI_ACTIVITY_KIND_KERNEL(
+                contextId, streamId, start, end, shortName, demangledName,
+                gridX, gridY, blockX, blockY, registersPerThread, graphNodeId);
+            insert into NVTX_EVENTS values (100, 6000, 1, null);
+            insert into StringIds values (1, 'generate'), (2, 'sm72_dense_pack'), (3, 'sm72_tile_q4'),
+                (4, 'void sm72_dense_pack<(int)32>(const float4 *, sm72_dense_inputs *, int, int)'),
+                (5, 'void sm72_tile_q4<4,5,15,1,1,0,-1>(...)'),
+                (6, 'void sm72_tile_q4<4,5,15,1,1,0,-1,false>(...)'),
+                (7, 'void sm72_tile_q4<4,5,15,1,1,0,-1,(bool)1>(...)'),
+                (8, 'void sm72_dense_pack<256>(...)');
+        """)
+
+    def kernel(self, start, end, symbol, stream=1, width=None, threads=32, graph=1):
+        pack = symbol in (4, 8)
+        name = None if symbol is None else (2 if pack else 3)
+        x = width if width is not None else (16 if pack else 64)
+        self.db.execute("insert into CUPTI_ACTIVITY_KIND_KERNEL values (1,?,?,?,?,?,?,?,?,?,?,?)",
+                        (stream, start, end, name, symbol, x, 4 if pack else 1, threads, 4, 80, graph))
+
+    def test_shared_pack(self):
+        self.kernel(10, 20, 5)  # outside the interval
+        self.kernel(200, 300, 4)
+        self.kernel(400, 1400, 6)
+        self.kernel(500, 700, 4, stream=2)
+        self.kernel(800, 2000, 5, stream=2, graph=0)
+        self.kernel(1600, 3000, 7)
+        up, gate = summarize(self.db, "generate")
+        self.assertEqual((up["inputs"], up["outputs"], up["launches"], up["in_graph"]), (4096, 4096, 2, 1))
+        self.assertEqual(up["logical_GB"], 2 * 4096 * 4096 * 136 / 256 / 1e9)
+        self.assertEqual(up["input_pack_ms"], .0003)
+        self.assertEqual(gate["producer"], "up")
+        self.assertEqual(gate["input_pack_ms"], 0)
+        self.assertEqual(gate["median_delay_us"], .2)
+
+    def test_invalid_sequence(self):
+        for reason in ("unresolved", "threads", "group", "duration", "gate"):
+            with self.subTest(reason=reason):
+                self.db.execute("delete from CUPTI_ACTIVITY_KIND_KERNEL")
+                self.kernel(200, 300, 8 if reason == "group" else 4, threads=16 if reason == "threads" else 32)
+                if reason == "unresolved":
+                    self.kernel(310, 320, None)
+                self.kernel(400, 400 if reason == "duration" else 500, 6)
+                if reason == "gate":
+                    self.kernel(600, 700, 7, width=1)
+                with self.assertRaises(ValueError):
+                    list(summarize(self.db, "generate"))
+
+
+if __name__ == "__main__":
+    unittest.main()

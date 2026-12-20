@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Measure resident Q4 projection shapes from an exported Nsight Systems range.
+"""Measure full-table Q4 projection shapes from an exported Nsight Systems range.
 
 Use one explicit NVTX interval on a single GPU. The byte count is a logical
 minimum for the lane-ordered weight table. It excludes activations and any
-reloads. The time after a pack is a stream-local delay and other streams
-may be active. It is not a measure of GPU idle time.
+reloads. The same grid covers every live token count in the 16-column
+tile. A stream-local delay can overlap work in other streams.
 """
 import argparse
 import csv
@@ -25,31 +25,36 @@ def projections(db, label):
     if len(intervals) != 1:
         raise ValueError("select one unique complete NVTX range")
     start, end = intervals[0]
+    # Keep unnamed launches in the timeline. They still separate a pack
+    # from a later projection on the same stream.
     rows = db.execute("""
         select k.contextId, k.streamId, k.start, k.end, s.value, d.value,
                k.gridX, k.gridY, k.blockX, k.blockY, k.registersPerThread, k.graphNodeId
-        from CUPTI_ACTIVITY_KIND_KERNEL k join StringIds s on s.id=k.shortName
-        join StringIds d on d.id=k.demangledName
+        from CUPTI_ACTIVITY_KIND_KERNEL k left join StringIds s on s.id=k.shortName
+        left join StringIds d on d.id=k.demangledName
         where k.start>=? and k.end<=? order by k.start,k.end
     """, (start, end))
     previous = {}
     for ctx, stream, a, b, name, symbol, gx, gy, bx, by, regs, graph in rows:
         prev = previous.get((ctx, stream))
         previous[ctx, stream] = None
-        if name == "sm72_dense_pack" and gy == 4:
+        if (name == "sm72_dense_pack" and (gy, bx, by) == (4, 32, 4) and gx > 0 and b > a
+                and re.search(r"sm72_dense_pack<\s*(?:\(int\)\s*)?32\s*>", symbol or "")):
             previous[ctx, stream] = ("pack", gx*256, a, b, 0)
         if name != "sm72_tile_q4":
             continue
         # v1 has seven template parameters. The eighth chooses the gate
         # epilogue, which consumes the previous projection's pack.
-        params = re.search(r"sm72_tile_q4<([^>]+)>", symbol)
+        params = re.search(r"sm72_tile_q4<([^>]+)>", symbol or "")
         if not params:
             raise ValueError("missing template parameters")
         values = re.sub(r"\((int|bool)\)|\s", "", params[1]).split(",")
-        if len(values) not in (7, 8) or int(values[0]) != by or bx != 32 or gy != 1:
+        if len(values) not in (7, 8) or int(values[0]) != by or bx != 32 or gy != 1 or min(gx, by) <= 0:
             raise ValueError("unexpected projection geometry")
         if int(values[2]) != 15:
             continue   # header-only and partial tables read the original codes
+        if b <= a:
+            raise ValueError("nonpositive projection duration")
         flag = values[7] if len(values) == 8 else "false"
         if flag not in ("0", "1", "true", "false"):
             raise ValueError("unrecognized epilogue")
