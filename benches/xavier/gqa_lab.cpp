@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -23,6 +24,59 @@ constexpr int heads=32, kv_heads=2, dim=128;
 
 void check(bool ok, const char *s) {
     if(!ok) throw std::runtime_error(s);
+}
+
+// Run the same quantized row update as a real cache, outside the timed
+// graph. Decode the stored bytes on the CPU before the double reference.
+// At a half-way tie a fast reciprocal can change the rounded code by one.
+void put_cache(ggml_backend_t gpu, ggml_tensor * t, std::vector<ggml_fp16_t> & values) {
+    if (t->type == GGML_TYPE_F16) {
+        ggml_backend_tensor_set(t, values.data(), 0, values.size()*sizeof(ggml_fp16_t));
+        return;
+    }
+    check(t->type == GGML_TYPE_Q4_1 && ggml_is_contiguous(t), "cache format");
+    auto * ctx = ggml_init({4<<20, nullptr, true});
+    check(ctx, "cache context");
+    const int64_t rows = t->ne[2], width = t->ne[0]*t->ne[1];
+    auto * source = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, width, rows);
+    auto * index = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, rows);
+    auto * update = ggml_set_rows(ctx, ggml_reshape_2d(ctx, t, width, rows), source, index);
+    check(ggml_backend_supports_op(gpu, update), "CUDA Q4_1 row store");
+    auto * graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, update);
+    auto buffer = ggml_backend_alloc_ctx_tensors(ctx, gpu);
+    check(buffer, "cache input buffer");
+    std::vector<float> input(values.size());
+    std::vector<int64_t> ids(rows);
+    for (int64_t i = 0; i < rows; ++i) ids[i] = i;
+    ggml_fp16_to_fp32_row(values.data(), input.data(), input.size());
+    ggml_backend_tensor_set(source, input.data(), 0, ggml_nbytes(source));
+    ggml_backend_tensor_set(index, ids.data(), 0, ggml_nbytes(index));
+    check(ggml_backend_graph_compute_async(gpu, graph) == GGML_STATUS_SUCCESS, "cache upload");
+    ggml_backend_synchronize(gpu);
+    std::vector<uint8_t> data(ggml_nbytes(t));
+    ggml_backend_tensor_get(t, data.data(), 0, data.size());
+    ggml_backend_buffer_free(buffer);
+    ggml_free(ctx);
+
+    check(data.size() == values.size()/32*20, "packed length");
+    for (size_t i = 0; i < values.size(); i += 32) {
+        const uint8_t * block = data.data() + (i/32)*20;
+        ggml_fp16_t dm[2];
+        std::memcpy(dm, block, sizeof(dm));
+        const auto bounds = std::minmax_element(input.data()+i, input.data()+i+32);
+        const float low = *bounds.first;
+        const float scale = (*bounds.second-low)/15.f;
+        check(dm[0] == ggml_fp32_to_fp16(scale) && dm[1] == ggml_fp32_to_fp16(low), "scale or minimum");
+        const float d = ggml_fp16_to_fp32(dm[0]);
+        for (int j = 0; j < 32; ++j) {
+            const int code = (block[4 + j%16] >> (j/16*4)) & 15;
+            const float ideal = scale == 0 ? 0 : (input[i+j]-low)/scale;
+            check(std::abs(code-ideal) < .50001f, "packed code");
+            input[i+j] = d*code + low;
+        }
+    }
+    ggml_fp32_to_fp16_row(input.data(), values.data(), input.size());
 }
 
 enum class inputs { random, unit, large, alternating };
@@ -37,8 +91,10 @@ bool run(ggml_backend_t gpu,sample c,bool profile,int reps,const char *dir) {
     auto *ctx=ggml_init({4<<20,nullptr,true});
     check(ctx,"GGML context");
     auto *q=ggml_new_tensor_3d(ctx,GGML_TYPE_F32,dim,heads,n);
-    auto *k=ggml_new_tensor_3d(ctx,GGML_TYPE_F16,dim,kv_heads,kv);
-    auto *v=ggml_new_tensor_3d(ctx,GGML_TYPE_F16,dim,kv_heads,kv);
+    const char * packed = std::getenv("XAVIER_GQA_LAB_Q4_1");
+    const auto type = packed && std::strcmp(packed, "1") == 0 ? GGML_TYPE_Q4_1 : GGML_TYPE_F16;
+    auto *k=ggml_new_tensor_3d(ctx,type,dim,kv_heads,kv);
+    auto *v=ggml_new_tensor_3d(ctx,type,dim,kv_heads,kv);
     auto *mask=ggml_new_tensor_2d(ctx,GGML_TYPE_F16,kv,padded);
     auto perm=[&](ggml_tensor *t){return ggml_permute(ctx,t,0,2,1,3);};
     const float scale=1.f/std::sqrt(float(dim));
@@ -102,8 +158,8 @@ bool run(ggml_backend_t gpu,sample c,bool profile,int reps,const char *dir) {
         pairs += live;
     }
     ggml_backend_tensor_set(q,x.data(),0,x.size()*4);
-    ggml_backend_tensor_set(k,a.data(),0,a.size()*2);
-    ggml_backend_tensor_set(v,b.data(),0,b.size()*2);
+    put_cache(gpu, k, a);
+    put_cache(gpu, v, b);
     ggml_backend_tensor_set(mask,m.data(),0,m.size()*2);
     const auto name="gqa_"+std::to_string(n)+"_"+std::to_string(kv)+"_"+std::to_string(window)+
         (c.pattern?"_pattern"+std::to_string(c.pattern):"") + (uniform ? "_uniform" : "") +
@@ -136,7 +192,7 @@ bool run(ggml_backend_t gpu,sample c,bool profile,int reps,const char *dir) {
     for (size_t i = 0; i < result.size(); ++i) {
         const float val = result[i];
         if (uniform) {
-            const double target = c.mode == inputs::alternating && i%2 ? -magnitude : magnitude;
+            const double target = ggml_fp16_to_fp32(b[i%dim]);
             const double d = std::isfinite(val) ? std::abs(double(val) - target) : INFINITY;
             err += d*d;
             norm += target*target;
