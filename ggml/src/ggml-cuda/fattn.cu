@@ -1353,7 +1353,7 @@ static bool sm72_fattn_partials(ggml_backend_cuda_context & ctx, ggml_tensor * d
     const int rows = q->ne[1];
     const int groups = k->ne[2];
     const int kv = k->ne[1];
-    const int splits = (kv + limit - 1) / limit;
+    const int splits = 1 + (kv - 1) / limit;
     // One 4x16 output tile carries two metadata vectors and 128 floats per
     // query head and split. Reuse the workspace between query batches.
     constexpr size_t per_block = 4*16*(2 + 128/2);
