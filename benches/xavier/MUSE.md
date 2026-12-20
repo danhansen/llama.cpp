@@ -808,6 +808,8 @@ This isolates the boundary after the output projection. Use the host wall times 
 
 Changing inputs on captured graphs exercise exact per-row decisions, tie handling after the soft cap, non-finite scores, terminal edges, padding, and out-of-place and in-place feature selection. An invalid selected row requires fallback before any feature write.
 
+Pass `--raw` to both probe commands to time the alternative reduction layouts on already transformed scores. This covers one through 32 rows at six selected widths, with and without 33,280-column feature gathering. The in-place tests restore device state outside the measured interval and the named profile range for each replay. Transposing the partial maxima makes adjacent lanes read adjacent records. A separate variant splits the reduction over two lanes for up to 16 rows.
+
 ### Projection switches
 
 For narrow projections, `GGML_CUDA_SM72_VERIFY_SPLIT_K=1` distributes the 256-weight blocks among 13 warps and retires their contributions in order. It applies to packed group-32 projections with at most 256 outputs, 13–32 blocks and 4–16 input rows. Each CTA uses 1 KiB of shared memory per block. Verify the `sm72_split_q4` grid has one CTA per 16 outputs.

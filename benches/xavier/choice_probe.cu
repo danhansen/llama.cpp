@@ -124,13 +124,14 @@ static decisions host_path(const tree & plan, const float * scores, int cols, bo
 }
 
 enum class variant {
-    host, separate, split, cooperative, raw
+    host, separate, split, cooperative, raw, raw_grid
 };
 
 static const char * label(variant v) {
     switch (v) {
         case variant::host:        return "host";
         case variant::raw:         return "raw";
+        case variant::raw_grid:    return "raw_grid";
         case variant::separate:    return "separate";
         case variant::split:       return "split";
         case variant::cooperative: return "cooperative";
@@ -167,11 +168,12 @@ struct study {
         separate_cap<<<(n+255)/256, 256, 0, stream>>>(scores.ptr, n, cap.inverse_cap, cap.cap);
     }
 
-    template<int Threads>
-    int occupancy() const {
+    template<int Threads, mapping Order>
+    int occupancy(bool raw) const {
         int blocks = 0;
         CUDA_TRY(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-                &blocks, choice_cooperative<true, Threads>, Threads, 0));
+                &blocks, raw ? choice_cooperative<false, Threads, Order> : choice_cooperative<true, Threads>,
+                Threads, 0));
         return blocks * dev.multiProcessorCount;
     }
 
@@ -258,7 +260,7 @@ struct study {
         ++checked;
     }
 
-    template<int Threads>
+    template<int Threads, mapping Order>
     void run(variant v, tree plan, int cols, int width, int groups, bool inplace) {
         const dim3 grid(groups, plan.rows);
         const int n = cols * plan.rows;
@@ -278,17 +280,18 @@ struct study {
             }
         } else if (v == variant::split || v == variant::raw) {
             if (v == variant::raw) {
-                choice_scan<false, Threads><<<grid, Threads, 0, stream>>>(x.ptr, cols, cap, summaries.ptr);
+                choice_scan<false, Threads, Order><<<grid, Threads, 0, stream>>>(x.ptr, cols, cap, summaries.ptr);
             } else {
                 choice_scan<true, Threads><<<grid, Threads, 0, stream>>>(x.ptr, cols, cap, summaries.ptr);
             }
             const int blocks = width ? (width+127)/128 : 1;
-            choice_finish<128><<<blocks, 128, 0, stream>>>(summaries.ptr, groups, plan, path.ptr, src.ptr, output, width);
+            choice_finish<128, Order><<<blocks, 128, 0, stream>>>(summaries.ptr, groups, plan, path.ptr, src.ptr, output, width);
         } else {
             transform op = cap;
             void * args[] = { &x.ptr, &cols, &op, &summaries.ptr, &plan, &path.ptr, &src.ptr, &output, &width };
-            CUDA_TRY(cudaLaunchCooperativeKernel((void *) choice_cooperative<true, Threads>,
-                                                  grid, dim3(Threads), args, 0, stream));
+            auto kernel = v == variant::raw_grid ? choice_cooperative<false, Threads, Order> :
+                                                   choice_cooperative<true, Threads>;
+            CUDA_TRY(cudaLaunchCooperativeKernel((void *) kernel, grid, dim3(Threads), args, 0, stream));
         }
         CUDA_TRY(cudaMemcpyAsync(answer.ptr, path.ptr, plan.rows*sizeof(int2), cudaMemcpyDeviceToHost, stream));
     }
@@ -303,15 +306,17 @@ struct study {
         }
     }
 
-    template<int Threads>
+    template<int Threads, mapping Order = mapping::rows>
     void measure(variant v, int rows, int cols, int width, int length, bool profile, bool test_only = false,
                  bool inplace = false, int group_limit = 0) {
-        const int resident = occupancy<Threads>();
-        if (v == variant::cooperative && (!dev.cooperativeLaunch || rows > resident)) {
+        const bool raw = v == variant::raw || v == variant::raw_grid;
+        const bool grid = v == variant::cooperative || v == variant::raw_grid;
+        const int resident = occupancy<Threads, Order>(raw);
+        if (grid && (!dev.cooperativeLaunch || rows > resident)) {
             fprintf(stderr, "skip cooperative launch rows=%d resident=%d\n", rows, resident);
             return;
         }
-        const int groups = v == variant::cooperative ? std::min(capacity, resident/rows) :
+        const int groups = grid ? std::min(capacity, resident/rows) :
                 group_limit ? group_limit : std::min(capacity, 512/rows);
         require(groups > 0 && groups <= capacity, "groups");
         tree plan = make_plan(rows, cols, length);
@@ -325,7 +330,7 @@ struct study {
         cudaGraph_t graph;
         cudaGraphExec_t exec;
         CUDA_TRY(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-        run<Threads>(v, plan, cols, width, groups, inplace);
+        run<Threads, Order>(v, plan, cols, width, groups, inplace);
         CUDA_TRY(cudaStreamEndCapture(stream, &graph));
         CUDA_TRY(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
         auto replay = [&] {
@@ -339,37 +344,91 @@ struct study {
             for (int test = test_only ? 0 : 1; test < (test_only ? 13 : 3); ++test) {
                 fill(plan, cols, width, length, test);
                 replay();
-                compare(plan, cols, width, inplace, v == variant::raw);
+                compare(plan, cols, width, inplace, raw);
             }
         }
         if (!test_only) {
             fill(plan, cols, width, length, 0);
+            if (inplace && width) {
+                CUDA_TRY(cudaMemcpyAsync(dst.ptr, src.ptr, state.size()*4, cudaMemcpyDeviceToDevice, stream));
+            }
             complete();
+            auto restore = [&] {
+                if (inplace && width) {
+                    CUDA_TRY(cudaMemcpyAsync(src.ptr, dst.ptr, state.size()*4, cudaMemcpyDeviceToDevice, stream));
+                    complete();
+                }
+            };
             for (int i = 0; i < 3; ++i) {
+                restore();
                 replay();
             }
-            const std::string name = std::string(label(v)) + "_" + std::to_string(rows) + "_" +
+            std::string method = label(v);
+            if (raw) {
+                method += Order == mapping::rows ? "_rows" : Order == mapping::striped ? "_striped" : "_paired";
+            }
+            const std::string name = method + (raw ? "_"+std::to_string(width) : "") + "_" + std::to_string(rows) + "_" +
                     std::to_string(length) + "_" + std::to_string(Threads) + "_" + std::to_string(groups);
             std::vector<double> elapsed;
-            if (profile) {
+            if (profile && !raw) {
                 nvtxRangePushA(name.c_str());
             }
             for (int i = 0; i < (profile ? 7 : 35); ++i) {
+                // Restore the original feature rows outside both the wall
+                // timing and the per-replay profiling range.
+                restore();
+                if (profile && raw) nvtxRangePushA(name.c_str());
                 const auto a = clock_type::now();
                 replay();
                 const auto b = clock_type::now();
+                if (profile && raw) nvtxRangePop();
                 elapsed.push_back(std::chrono::duration<double, std::micro>(b-a).count());
             }
-            if (profile) {
+            if (profile && !raw) {
                 nvtxRangePop();
             }
-            compare(plan, cols, width, false);
+            compare(plan, cols, width, inplace, raw);
             std::sort(elapsed.begin(), elapsed.end());
-            printf("%s,%d,%d,%d,%d,%d,%d,%d,%zu,%.4f,%.4f\n", label(v), rows, cols, width, length,
+            printf("%s,%d,%d,%d,%d,%d,%d,%d,%zu,%.4f,%.4f\n", method.c_str(), rows, cols, width, length,
                     Threads, groups, resident, elapsed.size(), elapsed[elapsed.size()/2], elapsed[elapsed.size()*9/10]);
         }
         CUDA_TRY(cudaGraphExecDestroy(exec));
         CUDA_TRY(cudaGraphDestroy(graph));
+    }
+
+    template<mapping Order>
+    void routes(int rows, bool profile, bool checks) {
+        const int length = (rows+1)/2;
+        if (checks) {
+            for (variant v : {variant::raw, variant::raw_grid}) {
+                measure<128, Order>(v, rows, 12309, 519, length, false, true, true);
+                measure<128, Order>(v, rows, 12308, 0, rows, false, true, true);
+            }
+            return;
+        }
+        for (int width : {0, features}) {
+            for (int groups : {8, 32, 128}) {
+                measure<128, Order>(variant::raw, rows, vocab, width, length, profile, false, true, groups);
+            }
+            measure<256, Order>(variant::raw_grid, rows, vocab, width, length, profile, false, true);
+        }
+    }
+
+    void raw_study(bool profile) {
+        puts("method,rows,cols,width,length,threads,groups,resident,replays,median_us,p90_us");
+        if (profile) CUDA_TRY(cudaProfilerStart());
+        for (int rows : {1,3,8,16,31,32}) {
+            if (!profile) {
+                routes<mapping::rows>(rows, false, true);
+                routes<mapping::striped>(rows, false, true);
+                routes<mapping::paired>(rows, false, true);
+            }
+            routes<mapping::rows>(rows, profile, false);
+            routes<mapping::striped>(rows, profile, false);
+            routes<mapping::paired>(rows, profile, false);
+        }
+        if (profile) CUDA_TRY(cudaProfilerStop());
+        fprintf(stderr, "verified=%d cooperative=%d\n", checked, int(dev.cooperativeLaunch));
     }
 
     void execute(bool profile) {
@@ -416,8 +475,14 @@ struct study {
 
 int main(int argc, char ** argv) {
     try {
-        require(argc == 2 && (std::string(argv[1]) == "time" || std::string(argv[1]) == "profile"), "time or profile");
-        study{}.execute(std::string(argv[1]) == "profile");
+        require((argc == 2 || (argc == 3 && std::string(argv[2]) == "--raw")) &&
+                (std::string(argv[1]) == "time" || std::string(argv[1]) == "profile"), "time or profile [--raw]");
+        const bool profile = std::string(argv[1]) == "profile";
+        if (argc == 3) {
+            study{}.raw_study(profile);
+        } else {
+            study{}.execute(profile);
+        }
         return 0;
     } catch (const std::exception & e) {
         fprintf(stderr, "choice benchmark error: %s\n", e.what());

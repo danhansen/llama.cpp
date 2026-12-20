@@ -11,6 +11,10 @@ namespace sm72_choice {
 constexpr int max_rows = 32;
 constexpr unsigned full = 0xffffffffu;
 
+// The second pass reads one decision column per lane. Striped summaries
+// keep the reads contiguous. Paired lanes split the column when it fits.
+enum class mapping { rows, striped, paired };
+
 struct tree {
     int rows;
     int parent[max_rows]; // smaller row, or -1 to disable an edge (including EOS)
@@ -59,7 +63,7 @@ __device__ __forceinline__ pick warp_reduce(pick p) {
     return p;
 }
 
-template<bool ApplyCap, int Threads>
+template<bool ApplyCap, int Threads, mapping Order>
 __device__ __forceinline__ void scan(const float * logits, int cols, int groups, transform op, pick * summary) {
     static_assert(Threads >= 32 && Threads <= 1024 && Threads % 32 == 0);
     __shared__ pick winners[Threads / 32];
@@ -95,27 +99,36 @@ __device__ __forceinline__ void scan(const float * logits, int cols, int groups,
     if (tid < 32) {
         best = warp_reduce(lane < Threads / 32 ? winners[lane] : pick{ 0, -1 });
         if (!lane) {
-            summary[row * groups + blockIdx.x] = best;
+            const int dst = Order == mapping::rows ? row * groups + blockIdx.x : blockIdx.x * gridDim.y + row;
+            summary[dst] = best;
         }
     }
 }
 
-template<bool ApplyCap, int Threads>
+template<bool ApplyCap, int Threads, mapping Order = mapping::rows>
 static __global__ void choice_scan(const float * logits, int cols, transform op, pick * summary) {
-    scan<ApplyCap, Threads>(logits, cols, gridDim.x, op, summary);
+    scan<ApplyCap, Threads, Order>(logits, cols, gridDim.x, op, summary);
 }
 
 // The first warp reduces the small table and traverses the tree. Each lane
 // owns one output position. A miss anywhere on the chosen path cancels the
 // entire operation before either features or sampler state can be changed.
+template<mapping Order>
 __device__ __forceinline__ int2 walk(const pick * summary, int groups, const tree & plan) {
     const int lane = threadIdx.x;
     const bool live = lane < plan.rows;
     pick best = { 0, -1 };
-    if (live) {
-        for (int i = 0; i < groups; ++i) {
-            best = merge(best, summary[lane * groups + i]);
+    const bool paired = Order == mapping::paired && plan.rows <= 16;
+    const int row_lane = paired ? lane & 15 : lane;
+    if (row_lane < plan.rows) {
+        for (int i = paired ? lane >> 4 : 0; i < groups; i += paired ? 2 : 1) {
+            const int slot = Order == mapping::rows ? row_lane * groups + i : i * plan.rows + row_lane;
+            best = merge(best, summary[slot]);
         }
+    }
+    if (paired) {
+        const pick other = { __shfl_xor_sync(full, best.key, 16), __shfl_xor_sync(full, best.id, 16) };
+        best = merge(best, other);
     }
     const int parent = plan.parent[lane];
     const int edge   = plan.token[lane];
@@ -135,13 +148,13 @@ __device__ __forceinline__ int2 walk(const pick * summary, int groups, const tre
     return item;
 }
 
-template<int Threads>
+template<int Threads, mapping Order>
 __device__ __forceinline__ void finish(const pick * summary, int groups, const tree & plan, int2 * result,
                                       const float * src, float * dst, int width) {
     __shared__ int path[max_rows];
     const int block = blockIdx.y * gridDim.x + blockIdx.x;
     if (threadIdx.x < 32) {
-        const int2 item = walk(summary, groups, plan);
+        const int2 item = walk<Order>(summary, groups, plan);
         if (block == 0 && threadIdx.x < plan.rows) {
             result[threadIdx.x] = item;
         }
@@ -168,20 +181,20 @@ __device__ __forceinline__ void finish(const pick * summary, int groups, const t
 
 // Ordinary kernel boundary instead of a grid barrier. Optionally gather
 // features in the same launch as path selection, with no upload of row IDs.
-template<int Threads>
+template<int Threads, mapping Order = mapping::rows>
 static __global__ void choice_finish(const pick * summary, int groups, tree plan, int2 * result,
                                      const float * src, float * dst, int width) {
-    finish<Threads>(summary, groups, plan, result, src, dst, width);
+    finish<Threads, Order>(summary, groups, plan, result, src, dst, width);
 }
 
 // Launch only after checking cooperative launch support and occupancy for
 // this specialization. There are no software spin barriers.
-template<bool ApplyCap, int Threads>
+template<bool ApplyCap, int Threads, mapping Order = mapping::rows>
 static __global__ void choice_cooperative(const float * logits, int cols, transform op, pick * summary,
                                           tree plan, int2 * result, const float * src, float * dst, int width) {
-    scan<ApplyCap, Threads>(logits, cols, gridDim.x, op, summary);
+    scan<ApplyCap, Threads, Order>(logits, cols, gridDim.x, op, summary);
     cooperative_groups::this_grid().sync();
-    finish<Threads>(summary, gridDim.x, plan, result, src, dst, width);
+    finish<Threads, Order>(summary, gridDim.x, plan, result, src, dst, width);
 }
 
 } // namespace sm72_choice
