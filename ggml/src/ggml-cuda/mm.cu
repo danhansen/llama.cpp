@@ -2194,6 +2194,15 @@ bool sm72_verify_pair(ggml_backend_cuda_context & ctx, const ggml_tensor * up,
     ggml_cuda_pool_alloc<sm72_dense_inputs> packed(ctx.pool(), blocks);
     sm72_dense_pack<32><<<dim3(blocks, 4), dim3(32, 4), 0, stream>>>(
         static_cast<const float4 *>(x->data), packed.get(), blocks, n);
+    static const bool paired = ggml_cuda_env_flag("GGML_CUDA_SM72_VERIFY_PAIR");
+    if (paired) {
+        // Both tables use the same tile geometry. One warp keeps the
+        // two 16x16 accumulators live and stores only the final product.
+        sm72_pair_q4<2, 6, 0><<<m/32, dim3(32, 2), 0, stream>>>(
+            static_cast<const uint4 *>(a->data), static_cast<const uint4 *>(b->data), packed.get(), dst, blocks, m, n);
+        CUDA_CHECK(cudaGetLastError());
+        return true;
+    }
     sm72_tile_q4<4, 5, 15, 1, 1, 0, -1><<<m/64, dim3(32, 4), 0, stream>>>(
         static_cast<const block_q4_K *>(a->data), static_cast<const uint4 *>(a->data), packed.get(), dst, blocks, m, n);
     sm72_tile_q4<4, 5, 15, 1, 1, 0, -1, true><<<m/64, dim3(32, 4), 0, stream>>>(

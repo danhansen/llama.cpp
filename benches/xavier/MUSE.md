@@ -780,7 +780,7 @@ The forward-ported Xavier driver used here faulted when enabling CUPTI hardware 
 
 For narrow projections, `GGML_CUDA_SM72_VERIFY_SPLIT_K=1` distributes the 256-weight blocks among 13 warps and retires their contributions in order. It applies to packed group-32 projections with at most 256 outputs, 13–32 blocks and 4–16 input rows. Each CTA uses 1 KiB of shared memory per block. Verify the `sm72_split_q4` grid has one CTA per 16 outputs.
 
-Use a fresh process for each setting. `GGML_CUDA_SM72_VERIFY_SWIGLU=1` opts into sharing a group-32 activation pack between two resident Q4_K feed-forward projections at 4 to 16 rows. The second projection applies SiLU and multiplies by the first result. Graph eligibility, weight layout and the activation policy still have to match. The toggle is independent of the cuBLASLt prefill setting.
+Use a fresh process for each setting. `GGML_CUDA_SM72_VERIFY_SWIGLU=1` opts into sharing a group-32 activation pack between two resident Q4_K feed-forward projections at 4 to 16 rows. The second projection applies SiLU and multiplies by the first result. Graph eligibility, weight layout and the activation policy still have to match. The toggle is independent of the cuBLASLt prefill setting. Add `GGML_CUDA_SM72_VERIFY_PAIR=1` to keep both projections in registers and write only the final product. A qualifying pair then has one `sm72_dense_pack` and one `sm72_pair_q4` launch. In both modes the global KV cache can independently use FP16 or Q4_1.
 
 Use an Nsight Systems SQLite export with CUDA graph node tracing and an NVTX interval around generation. Substitute the exact interval name. Time the request without tracing first. Check output token IDs and target and draft pass counts against the separate replay.
 

@@ -7,7 +7,18 @@
 #include "layout_ref.cuh"
 #include "verify_q4.cuh"
 #include "tile_q4.cuh"
-#include "pair_q4.cuh"
+// The standalone probe has no CUDA backend dependency. Keep its scalar
+// SiLU consistent with unary.cuh and compare to a separate pointwise pass.
+__device__ __forceinline__ float ggml_cuda_op_silu_single(float x) {
+    return x / (1.0f + expf(-x));
+}
+
+static __global__ void pair_reference(float * up, const float * gate, int count) {
+    const int i = 256*blockIdx.x + threadIdx.x;
+    if (i < count) {
+        up[i] = (gate[i] / (1.0f + expf(-gate[i]))) * up[i];
+    }
+}
 
 #include "../../ggml/src/ggml-cuda/sm72-verify.cuh"
 
