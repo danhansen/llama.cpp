@@ -1,6 +1,7 @@
 #include "llama-kv-cache.h"
 #include "llama-model.h"
 #include "llama-text-hint.h"
+#include "models/qwen4exp-ple.h"
 
 #include <algorithm>
 #include <numeric>
@@ -54,6 +55,28 @@ int main() {
     llama_backend_init();
 
     {
+        // Two heads per n-gram, with 64-bit multipliers that wrap on multiplication.
+        llama_hparams hp = {};
+        hp.ple_ngram_size = 4;
+        hp.ple_heads_per_ngram = 2;
+        hp.ple_n_heads = 6;
+        hp.ple_eos_token_id = 42;
+        hp.ple_head_vocab_sizes = {7, 11, 13, 17, 19, 23};
+        hp.ple_head_offsets = {0, 7, 18, 31, 48, 67};
+        hp.ple_layer_multipliers = {0xf000000000000067ULL, 0x400000001dULL, 0x33000000001ULL, 0x700000000000023ULL};
+
+        auto check = [&](llama_token token, std::array<llama_token, 3> prev, std::array<int32_t, 6> expected) {
+            std::array<int32_t, 6> rows;
+            qwen4exp_ple_rows(hp, token, prev.data(), rows.data());
+            GGML_ASSERT(rows == expected);
+        };
+        check(18, {5, 9, 3},                {5, 13, 22, 39, 52, 70});
+        check(18, {5, 42, 3},               {5, 13, 30, 35, 49, 75});
+        check(18, {5, LLAMA_TOKEN_NULL, 3}, {5, 13, 30, 35, 49, 75});
+        check(42, {5, 9, 3},                {0, 16, 27, 42, 64, 71});
+    }
+
+    {
         // Only the lazily mapped table can benefit from prompt lookahead.
         std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_QWEN4EXP, llama_model_default_params()));
         init_model(*model, 1);
@@ -78,6 +101,9 @@ int main() {
         const llama_token text[] = {1, 2, 3, 4};
         GGML_ASSERT(sm72_hint_text(model.get(), text, 4, 1) == 0);
         GGML_ASSERT(sm72_hint_text(model.get(), text, 4, 2) == 4);
+        hp.ple_head_offsets[1] = 8;
+        GGML_ASSERT(!sm72_can_hint_text(model.get()));
+        hp.ple_head_offsets[1] = 7;
         model->can_prefetch.clear();
         GGML_ASSERT(sm72_hint_text(model.get(), text, 4, 2) == 0);
     }

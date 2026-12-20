@@ -1,4 +1,5 @@
 #include "models.h"
+#include "qwen4exp-ple.h"
 #include "llama-impl.h"
 #include "llama-text-hint.h"
 #include "llama-memory-hybrid-idx.h"
@@ -1722,32 +1723,35 @@ public:
 // A completion can race the preceding set_input on another thread.
 // Keep at most two row lists. The foreground graph always computes its
 // own indices and only consumes an advisory hint on a full match.
-namespace sm72_completed_hints {
+namespace qwen4exp_hints {
 struct event {
     uintptr_t table = 0;
     std::vector<int32_t> rows;
 };
+
 static std::mutex guard;
 static event completed[2];
-static unsigned slot=0;
-static void publish(const ggml_tensor *t,std::vector<int32_t> &&ids) {
+static unsigned slot = 0;
+
+static void publish(const ggml_tensor * table, std::vector<int32_t> && rows) {
     std::lock_guard<std::mutex> lock(guard);
-    auto &e=completed[slot++%2];
-    e.table=reinterpret_cast<uintptr_t>(t->data);
-    e.rows=std::move(ids);
+    auto & e = completed[slot++ % 2];
+    e.table = reinterpret_cast<uintptr_t>(table->data);
+    e.rows = std::move(rows);
 }
-static bool consume(const ggml_tensor *t,const std::vector<int32_t> &ids) {
+
+static bool consume(const ggml_tensor * table, const std::vector<int32_t> & rows) {
     std::lock_guard<std::mutex> lock(guard);
-    for (auto &e:completed) {
-        if(e.table==reinterpret_cast<uintptr_t>(t->data) && e.rows==ids) {
-            e.table=0;
+    for (auto & e : completed) {
+        if (e.table == reinterpret_cast<uintptr_t>(table->data) && e.rows == rows) {
+            e.table = 0;
             e.rows.clear();
             return true;
         }
     }
     return false;
 }
-}
+} // namespace qwen4exp_hints
 
 bool sm72_can_hint_text(const llama_model * model) noexcept {
     if (!model || model->arch != LLM_ARCH_QWEN4EXP) {
@@ -1756,9 +1760,21 @@ bool sm72_can_hint_text(const llama_model * model) noexcept {
 
     const auto & h = model->hparams;
     const auto * ple = model->per_layer_tok_embd;
-    return ple && model->can_prefetch.count(ple) && ple->data && ple->buffer &&
-           ggml_backend_buffer_is_host(ple->buffer) && h.ple_n_heads > 0 && h.ple_ngram_size >= 2 &&
-           (h.ple_ngram_size - 1)*h.ple_heads_per_ngram == h.ple_n_heads;
+    if (!ple || !model->can_prefetch.count(ple) || !ple->data || !ple->buffer ||
+        !ggml_backend_buffer_is_host(ple->buffer) || !ggml_is_matrix(ple) ||
+        h.ple_n_heads == 0 || h.ple_n_heads > LLAMA_MAX_PLE_HEADS ||
+        h.ple_ngram_size < 2 || h.ple_ngram_size > LLAMA_MAX_PLE_NGRAM ||
+        uint64_t(h.ple_ngram_size - 1)*h.ple_heads_per_ngram != h.ple_n_heads) {
+        return false;
+    }
+    for (uint32_t head = 0; head < h.ple_n_heads; ++head) {
+        const int64_t count = h.ple_head_vocab_sizes[head];
+        const int64_t end = h.ple_head_offsets[head] + count;
+        if (!count || end > ple->ne[1] || end > INT32_MAX) {
+            return false;
+        }
+    }
+    return true;
 }
 
 // A hint is advisory. The graph computes the actual rows from live KV state.
@@ -1769,45 +1785,33 @@ int sm72_hint_text(const llama_model * model, const llama_token * tokens, int si
     }
     const auto & h = model->hparams;
     const auto * ple = model->per_layer_tok_embd;
-    if (first + 1 < int(h.ple_ngram_size)) {
+    const int n_prev = int(h.ple_ngram_size) - 1;
+    if (first < n_prev) {
         return 0;
     }
     try {
-        std::vector<int32_t> idx;
-        idx.reserve((size-first)*h.ple_n_heads);
-        const int eos=(int)h.ple_eos_token_id;
-        for(int i=first;i<size;++i) {
-            if(tokens[i]<0)return 0;
-            uint64_t mixed=uint64_t(tokens[i])*h.ple_layer_multipliers[0];
-            bool cut=false;
-            for(uint32_t j=1;j<h.ple_ngram_size;++j){
-                const int t=tokens[i-j];
-                cut=cut||t<0||t==eos;
-                mixed^=uint64_t(cut?eos:t)*h.ple_layer_multipliers[j];
-                for(uint32_t g=0;g<h.ple_heads_per_ngram;++g){
-                    const int head=(j-1)*h.ple_heads_per_ngram+g;
-                    if(!h.ple_head_vocab_sizes[head])return 0;
-                    const uint64_t row=mixed%h.ple_head_vocab_sizes[head]+h.ple_head_offsets[head];
-                    if(row>=uint64_t(ple->ne[1]) || row>INT32_MAX)return 0;
-                    idx.push_back((int32_t)row);
-                }
+        std::vector<int32_t> idx((size - first)*h.ple_n_heads);
+        for (int i = first; i < size; ++i) {
+            if (tokens[i] < 0) {
+                return 0;
             }
+            qwen4exp_ple_rows(h, tokens[i], tokens + i - n_prev, idx.data() + (i - first)*h.ple_n_heads);
         }
-        // The mapping is immutable for the whole server call. Hints alone
-        // can return before reads complete. Touch the ends of each short row
-        // on this worker to complete any pending faults outside the model path.
-        llama_prefetch_rows(ple,idx.data(),idx.size());
-        const size_t bytes=ggml_row_size(ple->type,ple->ne[0]);
-        const auto *p=(const volatile unsigned char *)ple->data;
-        for(int32_t row:idx){
-            const size_t pos=size_t(row)*ple->nb[1];
-            (void)p[pos];
-            (void)p[pos+bytes-1];
+        // Touch the ends of each row to finish any pending page faults.
+        llama_prefetch_rows(ple, idx.data(), idx.size());
+        const size_t bytes = ggml_row_size(ple->type, ple->ne[0]);
+        const auto * data = static_cast<const volatile unsigned char *>(ple->data);
+        for (int32_t row : idx) {
+            const size_t pos = size_t(row)*ple->nb[1];
+            (void) data[pos];
+            (void) data[pos + bytes - 1];
         }
-        const int count=int(idx.size());
-        if(size-first>=128) sm72_completed_hints::publish(ple,std::move(idx));
+        const int count = int(idx.size());
+        if (size - first >= 128) {
+            qwen4exp_hints::publish(ple, std::move(idx));
+        }
         return count;
-    } catch(...) {
+    } catch (...) {
         return 0;
     }
 }
@@ -1827,11 +1831,8 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
     };
 
     const int64_t n_tokens = ubatch->n_tokens;
-    const int64_t n_gram   = hparams.ple_ngram_size;
     const int64_t n_heads  = hparams.ple_n_heads;
-    const int64_t per_gram = hparams.ple_heads_per_ngram;
-    const int64_t eos      = hparams.ple_eos_token_id;
-    const int64_t n_prev   = n_gram - 1;
+    const int64_t n_prev   = hparams.ple_ngram_size - 1;
 
     std::vector<int32_t> idx(n_heads * n_tokens);
 
@@ -1858,43 +1859,19 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
     }
 
     for (int64_t i = 0; i < n_tokens; ++i) {
-        // an EOS in the window resets everything at or before it
-        // a missing predecessor (before the sequence start, or no cached cell) reads as EOS
-        // the EOS of the token itself does not cut its own context, as in the reference
-        std::vector<int64_t> ctx(n_gram);
-        ctx[0] = tok_of(i);
-        bool cut = false;
-        for (int64_t s = 1; s < n_gram; ++s) {
-            // predecessor s positions back; prev[] is oldest-first, missing entries are LLAMA_TOKEN_NULL
-            const llama_token t = cut ? LLAMA_TOKEN_NULL : prev[i*n_prev + (n_prev - s)];
-            cut = cut || t < 0 || t == eos;
-            ctx[s] = cut ? eos : t;
-        }
-
-        for (int64_t n = 2; n <= n_gram; ++n) {
-            uint64_t mixed = (uint64_t) ctx[0] * hparams.ple_layer_multipliers[0];
-            for (int64_t j = 1; j < n; ++j) {
-                mixed ^= (uint64_t) ctx[j] * hparams.ple_layer_multipliers[j];
-            }
-            const int64_t base = (n - 2) * per_gram;
-            for (int64_t g = 0; g < per_gram; ++g) {
-                const int64_t h_i = base + g;
-                idx[i * n_heads + h_i] =
-                    (int32_t) (mixed % hparams.ple_head_vocab_sizes[h_i] + hparams.ple_head_offsets[h_i]);
-            }
-        }
+        qwen4exp_ple_rows(hparams, tok_of(i), prev.data() + i*n_prev, idx.data() + i*n_heads);
     }
 
-    {
-        ggml_tensor * ple = model.per_layer_tok_embd;
-
-        const bool prefetch = model.can_prefetch.count(ple);
-        if (prefetch) {
-            const int64_t t=n_tokens>=128?ggml_time_us():0;
-            const bool ready=t && sm72_completed_hints::consume(ple,idx);
-            if(!ready) llama_prefetch_rows(ple, idx.data(), idx.size());
-            if(t)LLAMA_LOG_INFO("SM72 synchronous PLE hints tokens=%d rows=%zu us=%lld ready=%d\n",
-                                 int(n_tokens),idx.size(),(long long)(ggml_time_us()-t),int(ready));
+    const auto * ple = model.per_layer_tok_embd;
+    if (model.can_prefetch.count(ple)) {
+        const int64_t begin = n_tokens >= 128 ? ggml_time_us() : 0;
+        const bool ready = begin && qwen4exp_hints::consume(ple, idx);
+        if (!ready) {
+            llama_prefetch_rows(ple, idx.data(), idx.size());
+        }
+        if (begin) {
+            LLAMA_LOG_INFO("SM72 synchronous PLE hints tokens=%d rows=%zu us=%lld ready=%d\n",
+                           int(n_tokens), idx.size(), (long long) (ggml_time_us() - begin), int(ready));
         }
     }
 
