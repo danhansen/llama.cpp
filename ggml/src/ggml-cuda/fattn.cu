@@ -1355,9 +1355,29 @@ struct args {
     const float *q;
     const half *k,*v;
     float *out;
-    int n,h; // unmasked, self-attention, flattened [batch, token, head, channel]
+    int n,h; // self-attention, flattened [batch, token, head, channel]
     float scale;
+    const half * mask;
+    size_t mask_stride;
+    int * tiles;
 };
+
+// Shared across all heads and batches. Skip a block only after checking
+// every valid query and key for -inf. Keep finite additive biases.
+static __global__ void classify96(const half * mask, size_t stride, int n, int * tiles) {
+    const int first = blockIdx.x*32;
+    const int qi = blockIdx.y*64 + threadIdx.x;
+    int some = 0;
+    if (qi < n) {
+        const half * p = mask + size_t(qi)*stride + first;
+#pragma unroll
+        for (int j = 0; j < 32; ++j) {
+            if (first+j < n && __half2float(p[j]) != -CUDART_INF_F) some = 1;
+        }
+    }
+    const int any = __syncthreads_or(some);
+    if (threadIdx.x == 0) tiles[blockIdx.y*gridDim.x+blockIdx.x] = any;
+}
 
 // Eight low columns of an MMA score tile are split across lanes by bit 1.
 // Swap the middle two half2 values to obtain four columns on the same row.
@@ -1366,8 +1386,9 @@ static __device__ __forceinline__ uint2 transpose(unsigned x, unsigned y, int la
     return (lane&2)?make_uint2(z,y):make_uint2(x,z);
 }
 
-template<int NW,int NK>
+template<int NW,int NK, bool Edge>
 static __global__ void __launch_bounds__(NW*32) attend96(args a) {
+    static_assert(!Edge || (NW == 4 && NK == 32), "mask tile extent");
     static_assert(NK==32 || NK==64,"key tile");
     constexpr int parts=NK/16, rows=16*NW;
     // Padded K rows avoid shared-bank conflicts in the column-major input.
@@ -1385,18 +1406,22 @@ static __global__ void __launch_bounds__(NW*32) attend96(args a) {
     const int outcol=(lane&4)*2+(lane&2);
     const int vcol=(lane&4)/4;
     const int dst4=(lane>>4)&1;
-    const float logscale=a.scale*1.4426950408889634f;
+    const float logscale=(Edge && a.mask ? 1.f : a.scale)*1.4426950408889634f;
     // A warp owns sixteen full query vectors. Replicate across the two
     // four-lane groups processing distinct key columns.
     uint2 query[24];
 #pragma unroll
     for(int j=0;j<24;j++){
-        const auto p=reinterpret_cast<const float4 *>(a.q+base+(q0+qin)*stride)[j];
+        const auto p=Edge && q0+qin>=a.n ? make_float4(0,0,0,0) :
+            reinterpret_cast<const float4 *>(a.q+base+(q0+qin)*stride)[j];
         query[j]=make_uint2(pair(p.x,p.y),pair(p.z,p.w));
     }
     frag out[6]={};
     float mx[2]={-CUDART_INF_F,-CUDART_INF_F}, sum[2]={0,0};
     for(int first=0;first<a.n;first+=NK){
+        if constexpr (Edge) {
+            if (a.tiles && !a.tiles[blockIdx.x*((a.n+NK-1)/NK)+first/NK]) continue;
+        }
         __syncthreads();
 #pragma unroll
         for(int j=0;j<(NK*12+32*NW-1)/(32*NW);++j){
@@ -1404,8 +1429,8 @@ static __global__ void __launch_bounds__(NW*32) attend96(args a) {
             if(r<NK*12){
                 int i=r/12,d=r%12;
                 int pos=base+(first+i)*stride+d*8;
-                uint4 k=*reinterpret_cast<const uint4 *>(a.k+pos);
-                uint4 v=*reinterpret_cast<const uint4 *>(a.v+pos);
+                uint4 k=Edge && first+i>=a.n ? make_uint4(0,0,0,0) : *reinterpret_cast<const uint4 *>(a.k+pos);
+                uint4 v=Edge && first+i>=a.n ? make_uint4(0,0,0,0) : *reinterpret_cast<const uint4 *>(a.v+pos);
                 sm_k[i][d]=k;
                 sm_v[i][d^(i&2)]=v;
             }
@@ -1427,6 +1452,18 @@ static __global__ void __launch_bounds__(NW*32) attend96(args a) {
 #pragma unroll
             for(int i=0;i<8;++i){
                 int row=(i&2)>>1;
+                if constexpr (Edge) {
+                    const int qi=q0+qout+2*row;
+                    // Each key half is selected by accumulator bit 2.
+                    // Within that half, bits 1 and 2 of the lane choose
+                    // the pair. PV uses a different output mapping.
+                    const int ki=first+16*j+2*(i&4)+(lane&6)+(i&1);
+                    if (ki>=a.n || qi>=a.n) {
+                        scores[j].x[i]=-CUDART_INF_F;
+                    } else if (a.mask) {
+                        scores[j].x[i]=scores[j].x[i]*a.scale+__half2float(a.mask[size_t(qi)*a.mask_stride+ki]);
+                    }
+                }
                 next[row]=fmaxf(next[row],scores[j].x[i]);
             }
         }
@@ -1435,7 +1472,8 @@ static __global__ void __launch_bounds__(NW*32) attend96(args a) {
         for(int i=0;i<2;i++){
             next[i]=fmaxf(next[i],__shfl_xor_sync(0xffffffffu,next[i],2));
             next[i]=fmaxf(next[i],__shfl_xor_sync(0xffffffffu,next[i],4));
-            fix[i]=exp2_sm((mx[i]-next[i])*logscale);
+            // A query can have no visible key in several early blocks.
+            fix[i]=Edge && next[i]==-CUDART_INF_F ? 1.f : exp2_sm((mx[i]-next[i])*logscale);
             sum[i]*=fix[i];
             mx[i]=next[i];
         }
@@ -1451,7 +1489,8 @@ static __global__ void __launch_bounds__(NW*32) attend96(args a) {
                 float probs[4];
 #pragma unroll
                 for(int i=0;i<4;i++){
-                    probs[i]=exp2_sm((scores[j].x[4*b+i]-mx[i>>1])*logscale);
+                    probs[i]=Edge && mx[i>>1]==-CUDART_INF_F ? 0.f :
+                        exp2_sm((scores[j].x[4*b+i]-mx[i>>1])*logscale);
                     sum[i>>1]+=probs[i];
                 }
                 const auto own=transpose(pair(probs[0],probs[1]),pair(probs[2],probs[3]),lane);
@@ -1474,13 +1513,14 @@ static __global__ void __launch_bounds__(NW*32) attend96(args a) {
     for(int i=0;i<2;++i){
         sum[i]+=__shfl_xor_sync(0xffffffffu,sum[i],2);
         sum[i]+=__shfl_xor_sync(0xffffffffu,sum[i],4);
-        sum[i]=1.f/sum[i];
+        sum[i]=Edge && sum[i]==0.f ? 0.f : 1.f/sum[i];
     }
 #pragma unroll
     for(int f=0;f<6;f++){
 #pragma unroll
         for(int j=0;j<8;j+=2){
             const int r=(j&2)>>1;
+            if (Edge && q0+qout+2*r>=a.n) continue;
             float *p=a.out+base+(q0+qout+2*r)*stride+16*f+outcol+(j&4);
             *reinterpret_cast<float2 *>(p)=make_float2(out[f].x[j]*sum[r],out[f].x[j+1]*sum[r]);
         }
@@ -1489,7 +1529,7 @@ static __global__ void __launch_bounds__(NW*32) attend96(args a) {
 
 template<int NW,int NK>
 static void launch(args a,int batch,cudaStream_t stream){
-    attend96<NW,NK><<<dim3(a.n/(16*NW),a.h,batch),NW*32,0,stream>>>(a);
+    attend96<NW,NK,false><<<dim3(a.n/(16*NW),a.h,batch),NW*32,0,stream>>>(a);
 }
 }
 #endif
@@ -1507,14 +1547,16 @@ static bool sm72_mha96(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
             ggml_get_op_params_f32(dst,1) != 0.0f || ggml_get_op_params_f32(dst,2) != 0.0f) return false;
     if (mask && (mask->type != GGML_TYPE_F16 || mask->ne[0] != k->ne[1] ||
             mask->ne[1] < q->ne[1] || mask->ne[2] != 1 || mask->ne[3] != 1)) return false;
-    for (auto * t : {q,k,v,mask}) {
-        if (!t) continue;
+    for (auto * t : {q,k,v}) {
         if (uintptr_t(t->data)%16) return false;
         for (int i = 1; i < 4; ++i) if (t->nb[i]%16) return false;
     }
 #if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     static const int use_fp32 = std::getenv("GGML_CUDA_SM72_MHA96_ACC") ? std::atoi(std::getenv("GGML_CUDA_SM72_MHA96_ACC")) : 0;
-    if (use_fp32 == 1 && !mask && q->ne[1] % 64 == 0 && q->ne[1] > 0 && q->ne[2] > 0 && q->ne[3] > 0 &&
+    const bool edge = mask || q->ne[1] % 64 != 0;
+    const bool mask_ok = !mask || (mask->nb[0] == sizeof(half) && mask->nb[1] >= sizeof(half)*size_t(mask->ne[0]) &&
+                          !((uintptr_t(mask->data) | mask->nb[1]) & 1));
+    if (((use_fp32 == 1 && !edge) || (use_fp32 == 2 && mask_ok)) && q->ne[1] > 0 && q->ne[2] > 0 && q->ne[3] > 0 &&
             dst->type == GGML_TYPE_F32 && ggml_is_contiguous(dst) &&
             dst->ne[0] == 96 && dst->ne[1] == q->ne[2] && dst->ne[2] == q->ne[1] &&
             dst->ne[3] == q->ne[3] && uintptr_t(dst->data) % 16 == 0 &&
@@ -1530,13 +1572,27 @@ static bool sm72_mha96(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         if (dense) {
             xavier_mha96::args a{static_cast<const float *>(q->data),static_cast<const half *>(k->data),
                 static_cast<const half *>(v->data),static_cast<float *>(dst->data),int(q->ne[1]),
-                int(q->ne[2]),ggml_get_op_params_f32(dst,0)};
-            xavier_mha96::launch<4,32>(a,int(q->ne[3]),ctx.stream());
+                int(q->ne[2]),ggml_get_op_params_f32(dst,0),nullptr,0,nullptr};
+            if (edge) {
+                ggml_cuda_pool_alloc<int> tiles(ctx.pool());
+                const int rows=(a.n+63)/64, cols=(a.n+31)/32;
+                if (mask) {
+                    a.mask=static_cast<const half *>(mask->data);
+                    a.mask_stride=mask->nb[1]/sizeof(half);
+                    a.tiles=tiles.alloc(rows*cols);
+                    xavier_mha96::classify96<<<dim3(cols,rows),64,0,ctx.stream()>>>(a.mask,a.mask_stride,a.n,a.tiles);
+                    CUDA_CHECK(cudaGetLastError());
+                }
+                xavier_mha96::attend96<4,32,true><<<dim3(rows,a.h,q->ne[3]),128,0,ctx.stream()>>>(a);
+            } else {
+                xavier_mha96::launch<4,32>(a,int(q->ne[3]),ctx.stream());
+            }
             CUDA_CHECK(cudaGetLastError());
             return true;
         }
     }
 #endif
+    if (mask && ((uintptr_t(mask->data) | mask->nb[1] | mask->nb[2] | mask->nb[3]) & 15)) return false;
     if (width == 32) sm72_mha96_launch<32>(ctx, dst);
     else             sm72_mha96_launch<64>(ctx, dst);
     return true;
