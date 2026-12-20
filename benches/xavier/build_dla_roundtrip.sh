@@ -14,6 +14,7 @@ if [[ -n ${NVSCI_INCLUDE:-} ]]; then
 fi
 "${NVCC:-$cuda/bin/nvcc}" "${flags[@]}" "$src/dla_roundtrip.cu" "${libs[@]}" -o "$out/roundtrip"
 "${NVCC:-$cuda/bin/nvcc}" "${flags[@]}" "$src/dla_register.cu" "${libs[@]}" -o "$out/register"
+"${NVCC:-$cuda/bin/nvcc}" "${flags[@]}" "$src/dla_precision.cu" "${libs[@]}" -o "$out/precision"
 if [[ -n ${TENSORRT_INCLUDE:-} ]]; then
     "$cxx" -O2 -std=c++17 -I"$cuda/include" -isystem "$TENSORRT_INCLUDE" \
         "$src/dla_roundtrip_build.cpp" -L"${TENSORRT_LIB:?Set TENSORRT_LIB with TENSORRT_INCLUDE}" \
