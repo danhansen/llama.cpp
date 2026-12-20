@@ -1769,6 +1769,10 @@ private:
                 if (verifier.leaves) {
                     SRV_INF("DFlash2 tree: branched passes = %d, leaves = %d, accepted alternatives = %d\n",
                             verifier.rounds, verifier.forks, verifier.alternates);
+                    if (verifier.greedy_mode) {
+                        SRV_INF("DFlash2 greedy mode=%d hits=%" PRId64 " misses=%" PRId64 " scan_us=%" PRId64 "\n",
+                                verifier.greedy_mode, verifier.greedy_hits, verifier.greedy_misses, verifier.greedy_us);
+                    }
                     verifier.release(ctx_tgt);
                 }
                 queue_tasks.pop_deferred_task(id_slot);

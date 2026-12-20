@@ -41,6 +41,8 @@ For single-token decoding, omit the draft and disable the branch option. The swi
 LLAMA_DFLASH_TREE=0 python3 benches/xavier/muse_chat.py --model "$MODEL" --batch 2048 --timings --chat
 ```
 
+For token-only greedy tree verification, `LLAMA_DFLASH_TREE_GREEDY=2` cross-checks eligible CPU selections against the regular sampler. Mode 1 uses a unique finite maximum directly. Ties, probabilities, alternate chains, penalties, constrained generation and model suppression fall back. This does not eliminate logit transfers. The default is 0.
+
 Use `LLAMA_DFLASH_TREE=0` with a draft for linear DFlash2. The tree requires all 15 draft positions. The setter for the proposal temperature only changes the branching policy. Leave it independent of the target sampling temperature.
 
 ## Single images and longer text contexts

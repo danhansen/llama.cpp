@@ -6,6 +6,7 @@
 #include "dflash-tree.h"
 #include "common.h"
 #include "sampling.h"
+#include "sampling-unique.h"
 #include "speculative.h"
 
 #include <cstdlib>
@@ -20,6 +21,10 @@ struct server_dflash_tree {
     bool media = false;
     int high = 1;
     int rounds = 0;
+    int greedy_mode = 0;
+    int64_t greedy_hits = 0;
+    int64_t greedy_misses = 0;
+    int64_t greedy_us = 0;
     int forks = 0;
     int alternates = 0;
     int stride = 0;
@@ -77,6 +82,9 @@ struct server_dflash_tree {
                                         "device features, p-min 0, non-probabilistic drafts and "
                                         "no context shift with a projector");
         }
+        const double greedy = option("LLAMA_DFLASH_TREE_GREEDY", 0, 0, 2);
+        greedy_mode = int(greedy);
+        if (greedy_mode != greedy) throw std::invalid_argument("LLAMA_DFLASH_TREE_GREEDY must be an integer");
         leaves = count;
         reuse = !p.ctx_shift;
         width = d.n_max + 1;
@@ -168,7 +176,10 @@ struct server_dflash_tree {
             }
         }
         if (clear) high = 1;
-        if (finish) rounds = forks = alternates = 0;
+        if (finish) {
+            rounds = forks = alternates = 0;
+            greedy_hits = greedy_misses = greedy_us = 0;
+        }
         plan = {};
     }
 
@@ -181,7 +192,26 @@ struct server_dflash_tree {
         while (row >= 0) {
             if (plan.rows[row].rank > 0) ++alternates;
             path.push_back(row);
-            const auto id = common_sampler_sample(sampler, target, indices.at(row));
+            const int idx = indices.at(row);
+            llama_token id = LLAMA_TOKEN_NULL;
+            if (greedy_mode) {
+                llama_synchronize(target);
+                const auto then = ggml_time_us();
+                id = common_sampler_try_unique_greedy(sampler, target, idx);
+                greedy_us += ggml_time_us() - then;
+                if (id == LLAMA_TOKEN_NULL) {
+                    ++greedy_misses;
+                } else {
+                    ++greedy_hits;
+                }
+            }
+            if (id == LLAMA_TOKEN_NULL || greedy_mode == 2) {
+                const auto reference = common_sampler_sample(sampler, target, idx);
+                if (id != LLAMA_TOKEN_NULL && id != reference) {
+                    throw std::runtime_error("DFlash2 greedy choice differs from sampler");
+                }
+                id = reference;
+            }
             common_sampler_accept(sampler, id, true);
             result.push_back(id);
             if (llama_vocab_is_eog(dict, id)) break;

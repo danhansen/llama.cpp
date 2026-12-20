@@ -1,4 +1,5 @@
 #include "sampling.h"
+#include "sampling-unique.h"
 
 #include "common.h"
 #include "fit.h"
@@ -609,6 +610,30 @@ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl) {
     }
 
     return gsmpl->chain;
+}
+
+llama_token common_sampler_try_unique_greedy(common_sampler * smpl, llama_context * ctx, int idx) {
+    if (smpl->grmr || smpl->rbudget || !common_greedy::eligible(smpl->params)) {
+        return LLAMA_TOKEN_NULL;
+    }
+    const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
+    int32_t n_suppress = 0;
+    llama_vocab_get_suppress_tokens(vocab, &n_suppress);
+    if (n_suppress || llama_get_sampled_token_ith(ctx, idx) != LLAMA_TOKEN_NULL ||
+            llama_get_sampled_logits_ith(ctx, idx) || llama_get_sampled_probs_ith(ctx, idx)) {
+        return LLAMA_TOKEN_NULL;
+    }
+    const auto * logits = llama_get_logits_ith(ctx, idx);
+    if (!logits) {
+        return LLAMA_TOKEN_NULL;
+    }
+    const auto tm = smpl->tm();
+    const auto id = common_greedy::unique_max(logits, llama_vocab_n_tokens(vocab));
+    if (id != LLAMA_TOKEN_NULL) {
+        smpl->cur.clear();
+        smpl->cur_p = { nullptr, 0, -1, false };
+    }
+    return id;
 }
 
 llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first) {
