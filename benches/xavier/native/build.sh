@@ -18,3 +18,7 @@ if [[ -n ${NVTX_INCLUDE:-} ]]; then flags+=(-DDLA_NVTX -I"$NVTX_INCLUDE"); fi
 "$nvcc" "${flags[@]}" -I"$uapi" -c backend/platform.cu -o out/platform.o
 libs=(out/platform.o "$DLA_RUST_LIB" "-L$cuda/lib64/stubs" -lcuda -ldl -lpthread -lm)
 "$nvcc" "${flags[@]}" tests/check.cu "${libs[@]}" -o out/check
+if [[ ${DLA_COMPARE:-0} == 1 ]]; then
+    : "${NVTX_INCLUDE:?set NVTX_INCLUDE for the scheduling comparison}"
+    "$nvcc" "${flags[@]}" tests/compare.cu "${libs[@]}" -lcudla -Xcompiler -pthread -o out/compare
+fi

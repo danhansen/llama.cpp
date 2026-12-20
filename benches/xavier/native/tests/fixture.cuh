@@ -24,11 +24,12 @@ struct Module {
     dlaModule_t handle{};
     dlaModuleInfo info{};
     unsigned swap = 0;
+    std::vector<uint8_t> blob;
     explicit Module(const char *path) {
         std::ifstream f(path,std::ios::binary|std::ios::ate);
         auto n = f.tellg();
         require(n > 0 && n <= (128<<10),"fixture size");
-        std::vector<uint8_t> blob(static_cast<size_t>(n));
+        blob.resize(static_cast<size_t>(n));
         f.seekg(0);
         require(bool(f.read(reinterpret_cast<char *>(blob.data()),n)),"fixture read");
         check(dlaModuleLoadData(&handle,blob.data(),blob.size(),nullptr));
