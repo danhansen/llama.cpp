@@ -1159,6 +1159,8 @@ static __global__ void __launch_bounds__(128, Residency) sm72_resident_batch(
 #endif
 }
 
+#include "sm72-verify.cuh"
+
 void sm72_verify_prepare(const ggml_tensor * w, uint4 * dst, int * status, bool packed, cudaStream_t stream) {
     const int blocks=int(w->ne[0]/256), m=int(w->ne[1]);
     const auto * src=static_cast<const block_q4_K *>(w->data);
@@ -1178,6 +1180,14 @@ static bool sm72_verify_mat(const ggml_tensor * w, const sm72_dense_inputs * x, 
     if (!data) return false;
     const auto * src=static_cast<const block_q4_K *>(w->data);
     if (packed) {
+        // One CTA per 16 outputs for small grids. Keep up to 32 KiB of
+        // block contributions in shared memory and sum in original order.
+        static const bool split_k = ggml_cuda_env_flag("GGML_CUDA_SM72_VERIFY_SPLIT_K");
+        if (split_k && m <= 256 && blocks >= 13 && blocks <= 32 && n >= 4) {
+            sm72_split_q4<13, 2, 1><<<m/16, dim3(32, 13), blocks*256*sizeof(float), stream>>>(
+                data, x, y, blocks, m, n);
+            return true;
+        }
         sm72_tile_q4<4,5,15,1,1,0,-1><<<m/64,dim3(32,4),0,stream>>>(src,data,x,y,blocks,m,n);
     } else {
         sm72_tile_q4<4,4,0,1,1,0,1><<<m/64,dim3(32,4),0,stream>>>(src,data,x,y,blocks,m,n);
