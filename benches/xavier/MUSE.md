@@ -730,6 +730,12 @@ Set `GGML_CUDA_SM72_LONG_WINDOW=1` in a separate process to extend the selected 
 
 To try staging keys and values together in the four-query prefill kernel, set `GGML_CUDA_SM72_STAGE_KV=1`. This optional variant loads two independent full tiles into shared memory before the score computation. It keeps one barrier after both loads and one before overwriting the tiles. Total static and dynamic shared storage is 48,224 bytes per block. Compare it to the same window policy with staging disabled. Check the output matrices and the separate profiler capture before comparing latency. This switch leaves the 16-query verifier unchanged.
 
+Use `GGML_CUDA_SM72_VERIFY_STAGE_KV=1` for the corresponding 16-query verifier experiment. The two staging switches are independent.
+
+With `GGML_CUDA_SM72_GQA=4`, try `GGML_CUDA_SM72_PARTIAL_KV=8192` to limit the number of keys in each FP16 value reduction. The limit must be a multiple of 256 from 1,024 through 16,384. It applies only when there are more keys than the limit. The output of each partition carries its own maximum and denominator into the FP32 stream-K reduction. Query tiles share a reusable workspace of at most 96 MiB. Unsupported dimensions or workspace requirements fall back to the existing dispatch. Zero leaves this experiment disabled.
+
+Run the uniform test with and without the limit. The test includes large values, signed channels and short visible windows at high capacity. A passing constant-value test does not bound the error on arbitrary attention distributions. Always compare the random, masked and end-to-end tests too.
+
 ```bash
 mkdir -p gqa-depths
 GGML_CUDA_SM72_GQA=4 GGML_CUDA_SM72_WINDOW=1 GGML_CUDA_SM72_VERIFY_WINDOW=1 \
