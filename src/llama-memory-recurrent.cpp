@@ -19,6 +19,15 @@
 #define LLAMA_SM72_REPLAY_DEFAULT 0
 #endif
 
+static constexpr bool valid_replay_capacity(int64_t n) {
+    return n == 0 || (n >= 3 && n <= 32);
+}
+
+// The pending bank must fit one complete verification group and the
+// CUDA kernel supports at most 32 updates, including restored history.
+static_assert(valid_replay_capacity(LLAMA_SM72_REPLAY_DEFAULT),
+              "LLAMA_SM72_REPLAY_DEFAULT must be 0 or 3 through 32");
+
 uint32_t llama_replay::capacity(const llama_hparams & hp) {
     if (hp.n_embd_head_kda != 0 || hp.ssm_d_state != 128 || hp.ssm_dt_rank == 0 ||
         hp.ssm_n_group == 0 || hp.ssm_dt_rank % hp.ssm_n_group != 0 ||
@@ -30,7 +39,7 @@ uint32_t llama_replay::capacity(const llama_hparams & hp) {
         if (!value) return LLAMA_SM72_REPLAY_DEFAULT;
         char * end = nullptr;
         const long n = std::strtol(value, &end, 10);
-        if (end == value || *end || (n && (n < 3 || n > 32))) {
+        if (end == value || *end || !valid_replay_capacity(n)) {
             throw std::runtime_error("LLAMA_SM72_REPLAY must be 0 or 3 through 32");
         }
         return uint32_t(n);
