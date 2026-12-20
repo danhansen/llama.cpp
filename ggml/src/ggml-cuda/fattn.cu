@@ -1753,23 +1753,8 @@ static void sm72_gqa_launch(ggml_backend_cuda_context & ctx,ggml_tensor * dst) {
     launch_fattn<128,Queries,Heads,half2,half2>(ctx,dst,kernel,4,scratch,64,true,true,true,false,32,false);
 }
 
-static bool sm72_gqa128(ggml_backend_cuda_context & ctx,ggml_tensor * dst) {
-#if defined(__CUDA_ARCH_LIST__)
-    static const int tile = ggml_cuda_env_int("GGML_CUDA_SM72_GQA", 0);
-    static const int limit = ggml_cuda_env_int("GGML_CUDA_SM72_GQA_MIN", 4);
-    const ggml_tensor * q=dst->src[0], * k=dst->src[1], * v=dst->src[2], * mask=dst->src[3];
-    if (!tile || !sm72_compiled(ggml_cuda_info().devices[ctx.device].cc) ||
-        q->ne[1]<limit || q->ne[0]!=128 || k->ne[0]!=128 || v->ne[0]!=128 ||
-        k->ne[2]!=v->ne[2] || k->ne[1]!=v->ne[1] || q->ne[2]!=16*k->ne[2] ||
-        k->ne[3]!=1 || v->ne[3]!=1 || q->ne[3]!=1 || q->type!=GGML_TYPE_F32 ||
-        k->type!=GGML_TYPE_F16 || v->type!=GGML_TYPE_F16 || !mask || mask->type!=GGML_TYPE_F16 ||
-        mask->ne[2]!=1 || mask->ne[3]!=1 || mask->ne[1]<q->ne[1] || k->ne[1]%FATTN_KQ_STRIDE ||
-        k->ne[1]!=mask->ne[0] || dst->type!=GGML_TYPE_F32 || !ggml_is_contiguous(dst) ||
-        dst->src[4] || dst->src[5] || ggml_flash_attn_ext_has_bias(dst) || ggml_get_op_params_f32(dst,1)!=0.f ||
-        ggml_get_op_params_f32(dst,2)!=0.f) return false;
-    for (const auto * t : {q,k,v,mask}) {
-        if (t->nb[0]!=ggml_type_size(t->type) || ((uintptr_t(t->data)|t->nb[1]|t->nb[2]|t->nb[3])&15)) return false;
-    }
+static bool sm72_gqa128_compute(ggml_backend_cuda_context & ctx, ggml_tensor * dst, int tile) {
+    const ggml_tensor * q = dst->src[0], * k = dst->src[1], * v = dst->src[2], * mask = dst->src[3];
     static const bool window = ggml_cuda_env_flag("GGML_CUDA_SM72_WINDOW");
     static const bool verify_window = ggml_cuda_env_flag("GGML_CUDA_SM72_VERIFY_WINDOW");
     static const bool extended = ggml_cuda_env_flag("GGML_CUDA_SM72_LONG_WINDOW");
@@ -1849,6 +1834,70 @@ static bool sm72_gqa128(ggml_backend_cuda_context & ctx,ggml_tensor * dst) {
         case 5: sm72_gqa_launch<8,8>(ctx,dst); return true;
         case 6: sm72_gqa_launch<16,4>(ctx,dst); return true;
     }
+    return false;
+}
+
+static bool sm72_gqa128(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+#if defined(__CUDA_ARCH_LIST__)
+    static const int tile = ggml_cuda_env_int("GGML_CUDA_SM72_GQA", 0);
+    static const int limit = ggml_cuda_env_int("GGML_CUDA_SM72_GQA_MIN", 4);
+    const ggml_tensor * q=dst->src[0], * k=dst->src[1], * v=dst->src[2], * mask=dst->src[3];
+    const bool packed = k->type == GGML_TYPE_Q4_1 && v->type == GGML_TYPE_Q4_1;
+    if (!tile || !sm72_compiled(ggml_cuda_info().devices[ctx.device].cc) ||
+        q->ne[1]<limit || q->ne[0]!=128 || k->ne[0]!=128 || v->ne[0]!=128 ||
+        k->ne[2]!=v->ne[2] || k->ne[1]!=v->ne[1] || q->ne[2]!=16*k->ne[2] ||
+        k->ne[3]!=1 || v->ne[3]!=1 || q->ne[3]!=1 || q->type!=GGML_TYPE_F32 ||
+        (!packed && (k->type!=GGML_TYPE_F16 || v->type!=GGML_TYPE_F16)) || !mask || mask->type!=GGML_TYPE_F16 ||
+        mask->ne[2]!=1 || mask->ne[3]!=1 || mask->ne[1]<q->ne[1] || k->ne[1]%FATTN_KQ_STRIDE ||
+        k->ne[1]!=mask->ne[0] || dst->type!=GGML_TYPE_F32 || !ggml_is_contiguous(dst) ||
+        dst->src[4] || dst->src[5] || ggml_flash_attn_ext_has_bias(dst) || ggml_get_op_params_f32(dst,1)!=0.f ||
+        ggml_get_op_params_f32(dst,2)!=0.f) return false;
+    for (const auto * t : {q,k,v,mask}) {
+        if (t->nb[0]!=ggml_type_size(t->type) || ((uintptr_t(t->data)|t->nb[1]|t->nb[2]|t->nb[3])&15)) return false;
+    }
+    if (!packed) {
+        return sm72_gqa128_compute(ctx, dst, tile);
+    }
+
+    // The native packed cache is [head dimension, KV heads, tokens].
+    // Its attention view swaps the head and token axes. A prefix of a
+    // bigger buffer is allowed. Do not assume other views are dense.
+    static const int route = ggml_cuda_env_int("GGML_CUDA_SM72_Q4_KV", 0);
+    if (route != 1 || tile != 4 || k->ne[1] <= 0 || k->ne[2] <= 0 ||
+            k->ne[1] > sm72_window_long_kv || k->ne[2] > 64) {
+        return false;
+    }
+    for (const auto * t : { k, v }) {
+        if (t->nb[2] != 4*sizeof(block_q4_1) || t->nb[1] != t->nb[2]*t->ne[2]) {
+            return false;
+        }
+    }
+
+    // Expand once per layer. The buffer stays alive until after all
+    // query batches and stream-K fixup kernels have been enqueued.
+    const int64_t elements = ggml_nelements(k);
+    const auto convert = ggml_get_to_fp16_cuda(GGML_TYPE_Q4_1);
+    constexpr int64_t max_expansion = 512ll*1024*1024;
+    if (!convert || elements > max_expansion/(2*int64_t(sizeof(half)))) {
+        return false;
+    }
+    ggml_cuda_pool_alloc<half> data(ctx.pool(), 2*elements);
+    ggml_tensor view = *dst;
+    ggml_tensor kv[2] = { *k, *v };
+    for (int i = 0; i < 2; ++i) {
+        auto & t = kv[i];
+        half * decoded = data.ptr + i*elements;
+        convert(t.data, decoded, elements, ctx.stream());
+        CUDA_CHECK(cudaGetLastError());
+        t.data = decoded;
+        t.type = GGML_TYPE_F16;
+        t.nb[0] = sizeof(half);
+        t.nb[2] = t.ne[0]*t.nb[0];
+        t.nb[1] = t.ne[2]*t.nb[2];
+        t.nb[3] = t.ne[1]*t.nb[1];
+        view.src[i+1] = &t;
+    }
+    return sm72_gqa128_compute(ctx, &view, tile);
 #else
     GGML_UNUSED_VARS(ctx,dst);
 #endif
