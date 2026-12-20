@@ -1210,7 +1210,12 @@ struct flash_attn_load_tile_impl<32, Warps, 64, 128, Stride, false, Check, false
         const int chunk = lane % 4;
 #pragma unroll
         for (int i = 2*threadIdx.y + threadIdx.x/16; i < 64; i += 2*Warps) {
-            half2 pairs[4] = {};
+            // Keep each four-channel store a distinct aligned unit.
+            // With a subrange of a half2 array CUDA 12.6 for SM72 can
+            // drop the last pair from the second eight-byte copy.
+            struct alignas(8) quartet { half2 first, second; };
+            static_assert(sizeof(quartet) == 8);
+            quartet low = {}, high = {};
             if (!Check || i < count) {
                 const int row = Indirect && indices ? max(indices[first+i], 0) : first+i;
                 const block_q4_1 & block = kv[int64_t(row)*stride + lane/4];
@@ -1218,17 +1223,17 @@ struct flash_attn_load_tile_impl<32, Warps, 64, 128, Stride, false, Check, false
                 const half2 d = __low2half2(dm);
                 const half2 m = __high2half2(dm);
                 uint32_t word;
-                memcpy(&word, block.qs + 4*chunk, sizeof(word));
+                ggml_cuda_memcpy_1<4>(&word, block.qs + 4*chunk);
                 const uint32_t lo = word & 0x0f0f0f0fu;
                 const uint32_t hi = (word >> 4) & 0x0f0f0f0fu;
-                pairs[0] = sm72_q4_pair<0x4140>(lo, d, m);
-                pairs[1] = sm72_q4_pair<0x4342>(lo, d, m);
-                pairs[2] = sm72_q4_pair<0x4140>(hi, d, m);
-                pairs[3] = sm72_q4_pair<0x4342>(hi, d, m);
+                low.first  = sm72_q4_pair<0x4140>(lo, d, m);
+                low.second = sm72_q4_pair<0x4342>(lo, d, m);
+                high.first = sm72_q4_pair<0x4140>(hi, d, m);
+                high.second = sm72_q4_pair<0x4342>(hi, d, m);
             }
             half2 * dst = tile + i*Stride + (lane/4)*16 + chunk*2;
-            memcpy(dst,     pairs,   2*sizeof(half2));
-            memcpy(dst + 8, pairs+2, 2*sizeof(half2));
+            ggml_cuda_memcpy_1<8>(dst,     &low);
+            ggml_cuda_memcpy_1<8>(dst + 8, &high);
         }
     }
 };
