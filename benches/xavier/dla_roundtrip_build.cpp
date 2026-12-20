@@ -17,7 +17,8 @@ struct Logger final : ILogger {
 };
 static void need(bool v,const char *what){if(!v)throw std::runtime_error(what);}
 int main(int argc,char **argv) try {
-    need(argc==5,"usage: compile bytes sram_KiB layers output.dla");
+    const bool identity=argc==6 && std::string(argv[5])=="identity";
+    need(argc==5 || identity,"usage: compile bytes sram_KiB layers output.dla [identity]");
     const int bytes=std::stoi(argv[1]),sram=std::stoi(argv[2]),layers=std::stoi(argv[3]);
     need(bytes>=1024 && bytes<=32*1024*1024 && !(bytes%1024),"size");
     need(sram>=4 && sram<=4096 && !(sram&(sram-1)),"sram");
@@ -45,7 +46,7 @@ int main(int argc,char **argv) try {
     need(x && x->setDynamicRange(-1.f,1.f),"input");
     x->setAllowedFormats(1U<<unsigned(TensorFormat::kCHW32));
     std::array<float,32*32> weights{};
-    for(int c=0;c<32;++c)weights[c*32+(c^16)]=1.f;
+    for(int c=0;c<32;++c)weights[c*32+(identity?c:(c^16))]=1.f;
     for(int l=0;l<layers;++l){
         Weights kernel{DataType::kFLOAT,weights.data(),int64_t(weights.size())};
         auto *op=net->addConvolutionNd(*x,32,DimsHW{1,1},kernel,Weights{DataType::kFLOAT,nullptr,0});
