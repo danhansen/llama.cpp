@@ -5,7 +5,12 @@
 #if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
 // Providers are local to the inference thread. The phase stays an integer for ABI compatibility.
-// Queries have no side effects. Submit and join must return the queried row count.
+// A text query only proposes a split. The GPU may reject the plan before
+// submit. An accepted plan receives submit and join even for a zero suffix,
+// so a provider can stage work for a later projection on the same branch.
+// A positive vision query can already enqueue packing. Zero declines the
+// vision split and receives no other calls. Submit and join must return
+// the queried row count on both paths.
 enum sm72_split_phase {
     SM72_SPLIT_QUERY  = 0,
     SM72_SPLIT_SUBMIT = 1,

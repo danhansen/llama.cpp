@@ -38,6 +38,10 @@ The optional `sm72_projection_register` hook runs on the calling thread of the S
 
 For a corrected dense matrix with a contiguous destination, phase 0 may return any supported suffix length, including the entire output width. It must leave the queue and buffers untouched. Phase 1 commits the plan and phase 2 joins it. All phases must agree on the number of rows. A partial suffix retains the full output pitch. A complete projection has no remaining GPU matrix, so the two commit calls are adjacent.
 
+Treat a text query as tentative. The GPU selects an algorithm after the query and can fall back without calling the provider again. Advance the provider state only on submit. A zero suffix can still receive submit and join if the GPU plan succeeds. This lets an earlier node start an independent operation without giving up any of its own rows.
+
+The vision callback has a different convention. It returns the width of the GPU prefix. Zero declines the split immediately. A positive query commits the split and can begin preparing the provider input on the supplied stream before the GPU projections start.
+
 One useful case is an independent projection submitted earlier while the GPU processes another branch of the graph. Keep the result in separate storage until the destination becomes live. Validate the exact producer, input, stream, output and position within the layer sequence before joining. A shared shape alone is insufficient. The consumer must observe the result on the supplied CUDA stream.
 
 ### Folding a pending projection into a sigmoid product
