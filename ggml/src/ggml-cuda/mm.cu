@@ -1198,6 +1198,11 @@ bool sm72_resident_supported(const ggml_tensor * y, int cc) {
         ggml_cuda_op_mul_mat_use_fwht(y)) return false;
     static const int vector = ggml_cuda_env_int("GGML_CUDA_SM72_RESIDENT_VECTOR", 0);
     if (vector && x->ne[1]>=1 && x->ne[1]<=3 && !sm72_dense_supported(w,x,y,cc)) {
+        // A lowered LT8_MIN lets cuBLASLt run before MMVQ even for a
+        // single token. Only the two-word COL32 converter reads packed rows.
+        if (x->ne[1] >= cut && policy != 2 && sm72_lt_supports(w, x, y, cc, policy)) {
+            return false;
+        }
         return w->type==GGML_TYPE_Q4_K && x->type==GGML_TYPE_F32 && y->type==GGML_TYPE_F32 &&
                ggml_is_matrix(w) && ggml_is_matrix(x) && ggml_is_matrix(y) &&
                ggml_is_contiguous(w) && ggml_is_contiguous(x) && ggml_is_contiguous(y) &&

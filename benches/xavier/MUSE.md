@@ -210,6 +210,8 @@ for mib in 1 120; do
 done
 ```
 
+For a dispatch regression check, run `check_stream` with `--resident` in fresh processes with `GGML_CUDA_SM72_VERIFY_MIB=0` and `GGML_CUDA_SM72_LT8_MIN=1`. For each `GGML_CUDA_SM72_LT8` mode from 1 through 4, compare the output files with `GGML_CUDA_SM72_RESIDENT_MIB=0` and `120` using `cmp`. This low threshold lets cuBLASLt run before the vector kernel on one to three tokens. Only mode 2 can read the packed layout. Compare within each mode since modes can differ in arithmetic.
+
 The narrow path prepares a matrix once, outside graph capture. Vector mode 1 reuses prepared data for the last one to three rows. Mode 2 can also prepare weights at one row. The 17–128 row path and the wider two-word COL32 converter can consume the same layout. The backend restores the original bytes for incompatible operations and readback. Mutation disables reuse. Direct access to a raw CUDA weight pointer, concurrent modification, sharded weights and multiple devices are outside this test. Use backend accessors for all reads and writes. Unset `GGML_CUDA_SM72_RESIDENT_MIB`, `GGML_CUDA_SM72_RESIDENT_VECTOR`, `GGML_CUDA_SM72_VERIFY_MIB`, `GGML_CUDA_SM72_VERIFY_KIND` and `GGML_CUDA_SM72_VERIFY_WINDOW` for a fresh Balanced control.
 
 The window switch targets 16-query grouped attention with `GGML_CUDA_SM72_GQA=4`. It retains the split reduction, skips entire tiles of negative infinity in the FP16 mask, and preserves partial masks and finite biases. The tree target allocates 26,624 sliding cache cells for a 2,048-token local window. The draft and single-path configurations have a smaller allocation. Skipping masked keys matters more as this cache fills.
