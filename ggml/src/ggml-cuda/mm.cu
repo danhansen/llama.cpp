@@ -1674,7 +1674,7 @@ static __global__ void sm72_residual_output(
         const int * __restrict__ src, float4 * __restrict__ dst,
         const float2 * __restrict__ sg, const float * __restrict__ xg,
         const char4 * __restrict__ weights, const sm72_tail_entry * __restrict__ tail,
-        const int * __restrict__ counts, int m, int valid) {
+        const int * __restrict__ counts, int m, int valid, int stride) {
     const int t = threadIdx.x, row = blockIdx.x*128, token = blockIdx.y*8;
     __shared__ int tile[128][9];
     const int offset = ((token/32)*m + row + t/2)*32 + token%32 + (t%2)*4;
@@ -1703,7 +1703,7 @@ static __global__ void sm72_residual_output(
     }
 #pragma unroll
     for (int j = 0; j < 4; ++j) v[j] *= sg[row+col+j].x;
-    dst[r*(m/4)+(row+col)/4] = make_float4(v[0],v[1],v[2],v[3]);
+    dst[r*(stride/4)+(row+col)/4] = make_float4(v[0],v[1],v[2],v[3]);
 }
 
 static __global__ void sm72_lt_output(const int * __restrict__ src, float * __restrict__ out,
@@ -1957,10 +1957,23 @@ extern "C" __attribute__((visibility("default"))) void sm72_swiglu_register(sm72
     sm72_swiglu_hook = cb;
 }
 
+// The corrected dense projection has no gate. Preserve the output pitch
+// while the GPU materializes and computes only the leading rows.
+static thread_local sm72_swiglu_cb sm72_projection_hook = nullptr;
+extern "C" __attribute__((visibility("default"))) void sm72_projection_register(sm72_swiglu_cb cb) {
+    sm72_projection_hook = cb;
+}
+
 template<bool Alternate,int Words>
 static bool sm72_lt_run(ggml_backend_cuda_context & ctx,const ggml_tensor * w,const ggml_tensor * x,ggml_tensor * y, const ggml_tensor * gate=nullptr) {
     const int k=w->ne[0],stride=w->ne[1],valid=x->ne[1],n=((valid+31)/32)*32;
-    auto hook = !Alternate && gate && ggml_cuda_info().devices[ctx.device].cc == 720 ? sm72_swiglu_hook : nullptr;
+    static const int mask = getenv("GGML_CUDA_SM72_LT8_OUTLIERS") ? atoi(getenv("GGML_CUDA_SM72_LT8_OUTLIERS")) : 0;
+    static const int sigma = getenv("GGML_CUDA_SM72_LT8_SIGMA") ? atoi(getenv("GGML_CUDA_SM72_LT8_SIGMA")) : 0;
+    const int bucket = k > 8192 ? 1 : k <= 4096 ? 2 : 4;
+    const bool carry = (mask & bucket) && !Alternate && !gate && !(uintptr_t(y->data) & 15) &&
+                       k >= 2048 && k <= 20480;
+    auto hook = !Alternate && ggml_cuda_info().devices[ctx.device].cc == 720 ?
+            (gate ? sm72_swiglu_hook : carry && ggml_is_contiguous(y) ? sm72_projection_hook : nullptr) : nullptr;
     if (hook) {
         cudaStreamCaptureStatus status;
         CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &status));
@@ -2017,11 +2030,6 @@ static bool sm72_lt_run(ggml_backend_cuda_context & ctx,const ggml_tensor * w,co
         ggml_cuda_pool_alloc<float2> wg(ctx.pool(),m);
         // The scratch is valid only in this graph evaluation, and only
         // when the producer wrote the requested number of packed rows.
-        static const int mask = getenv("GGML_CUDA_SM72_LT8_OUTLIERS") ? atoi(getenv("GGML_CUDA_SM72_LT8_OUTLIERS")) : 0;
-        static const int sigma = getenv("GGML_CUDA_SM72_LT8_SIGMA") ? atoi(getenv("GGML_CUDA_SM72_LT8_SIGMA")) : 0;
-        const int bucket = k > 8192 ? 1 : k <= 4096 ? 2 : 4;
-        const bool carry = (mask & bucket) && !Alternate && !gate && !(uintptr_t(y->data) & 15) &&
-                           k >= 2048 && k <= 20480;
         const auto * ordinary = Alternate ? nullptr : static_cast<const unsigned *>(
                 ggml_cuda_convert_lookup(ctx, x, GGML_TYPE_I8));
         // Write the second view lazily. The lookup enforces producer
@@ -2092,7 +2100,7 @@ static bool sm72_lt_run(ggml_backend_cuda_context & ctx,const ggml_tensor * w,co
         } else if (carry) {
             sm72_residual_output<<<dim3(m/128,n/8),256,0,stream>>>(
                 z.get(),static_cast<float4 *>(y->data),up_gain,gains,
-                reinterpret_cast<const char4 *>(extra.get()),entries,sizes,m,valid);
+                reinterpret_cast<const char4 *>(extra.get()),entries,sizes,m,valid,stride);
         } else if constexpr (Alternate) {
             sm72_lt_output_nt<<<dim3(m/32,n/8),dim3(32,8),0,stream>>>(
                 z.get(),static_cast<float *>(y->data),up_gain,gains,m,n,valid);
