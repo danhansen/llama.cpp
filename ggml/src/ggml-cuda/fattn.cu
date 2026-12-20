@@ -1931,22 +1931,36 @@ static bool sm72_gqa128(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         return true;
     }
 
-    // Expand once per layer. The buffer stays alive until after all
-    // query batches and stream-K fixup kernels have been enqueued.
     const int64_t elements = ggml_nelements(k);
     const auto convert = ggml_get_to_fp16_cuda(GGML_TYPE_Q4_1);
     constexpr int64_t max_expansion = 512ll*1024*1024;
     if (!convert || elements > max_expansion/(2*int64_t(sizeof(half)))) {
         return false;
     }
-    ggml_cuda_pool_alloc<half> data(ctx.pool(), 2*elements);
+
+    // The TILE allocator already reserves expansion space after the output.
+    // Check the actual buffer type before reusing it. A destination view or
+    // a different allocation policy still needs temporary stream storage.
+    const auto extra = ggml_cuda_flash_attn_ext_get_f16_extra_data(dst, true, true);
+    const bool shared = k->data == v->data; // identical strides checked above
+    const bool reserved = dst->buffer && !dst->view_src && (extra.K != extra.V || shared) &&
+            extra.end - uintptr_t(dst->data) <= ggml_backend_buffer_get_alloc_size(dst->buffer, dst);
+    ggml_cuda_pool_alloc<half> fallback;
+    if (!reserved) {
+        fallback.alloc(ctx.pool(), shared ? elements : 2*elements);
+    }
+
     ggml_tensor view = *dst;
     ggml_tensor kv[2] = { *k, *v };
     for (int i = 0; i < 2; ++i) {
         auto & t = kv[i];
-        half * decoded = data.ptr + i*elements;
-        convert(t.data, decoded, elements, ctx.stream());
-        CUDA_CHECK(cudaGetLastError());
+        const bool separate = i == 1 && !shared;
+        half * decoded = reserved ? reinterpret_cast<half *>(separate ? extra.V : extra.K)
+                                  : fallback.ptr + (separate ? elements : 0);
+        if (i == 0 || separate) {
+            convert(t.data, decoded, elements, ctx.stream());
+            CUDA_CHECK(cudaGetLastError());
+        }
         t.data = decoded;
         t.type = GGML_TYPE_F16;
         t.nb[0] = sizeof(half);
