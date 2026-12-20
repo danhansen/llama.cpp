@@ -132,6 +132,18 @@ struct common_sampler {
         llama_sampler_reset(chain);
     }
 
+    // Filters such as XTC can advance the candidate pointer. The selected
+    // index is relative to this view, not the full logits allocation.
+    void copy_candidates(const llama_token_data_array & src) {
+        if (src.size > 0) {
+            cur.assign(src.data, src.data + src.size);
+        } else {
+            cur.clear();
+        }
+        cur_p = src;
+        cur_p.data = cur.empty() ? nullptr : cur.data();
+    }
+
     void set_logits(struct llama_context * ctx, int idx) {
         const float *       sampled_probs  = llama_get_sampled_probs_ith     (ctx, idx);
         const float *       sampled_logits = llama_get_sampled_logits_ith    (ctx, idx);
@@ -525,16 +537,18 @@ void common_sampler_reset(struct common_sampler * gsmpl) {
 }
 
 struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
-    return new common_sampler {
+    common_sampler_ptr result(new common_sampler {
         /* .params  = */ gsmpl->params,
         /* .grmr    = */ llama_sampler_clone(gsmpl->grmr),
         /* .rbudget = */ llama_sampler_clone(gsmpl->rbudget),
         /* .chain   = */ llama_sampler_clone(gsmpl->chain),
         /* .prev    = */ gsmpl->prev,
-        /* .cur     = */ gsmpl->cur,
-        /* .cur_p   = */ gsmpl->cur_p,
+        /* .cur     = */ {},
+        /* .cur_p   = */ {},
         /* .rng     = */ gsmpl->rng,
-    };
+    });
+    result->copy_candidates(gsmpl->cur_p);
+    return result.release();
 }
 
 void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
@@ -551,9 +565,7 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
 
     dst->params     = src->params;
     dst->prev       = src->prev;
-    dst->cur        = src->cur;
-    dst->cur_p      = src->cur_p;
-    dst->cur_p.data = src->cur_p.data ? dst->cur.data() : nullptr; // re-point to dst's buffer
+    dst->copy_candidates(src->cur_p);
     dst->rng        = src->rng;
     dst->t_total_us = src->t_total_us;
 }

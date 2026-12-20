@@ -106,6 +106,35 @@ static void test_sampler_state() {
     common_sampler_accept(penalized.get(), 4, true);
     GGML_ASSERT(common_sampler_try_unique_greedy(penalized.get(), ctx.get(), 0) == LLAMA_TOKEN_NULL);
     GGML_ASSERT(common_sampler_sample(penalized.get(), ctx.get(), 0) == 8);
+
+    // XTC removes token 4 by advancing the candidate pointer, leaving
+    // tokens 8 and 10. Snapshot this view before the next sampling call.
+    p.penalty_repeat = 1.0f;
+    p.xtc_probability = 1.0f;
+    p.xtc_threshold = 0.3f;
+    common_sampler_ptr source(common_sampler_init(model.get(), p));
+    GGML_ASSERT(common_sampler_try_unique_greedy(source.get(), ctx.get(), 0) == LLAMA_TOKEN_NULL);
+    const auto filtered = common_sampler_sample(source.get(), ctx.get(), 0);
+    GGML_ASSERT(filtered == 8);
+    common_sampler_accept(source.get(), filtered, true);
+    const auto * view = common_sampler_get_candidates(source.get(), false);
+    GGML_ASSERT(view->size == 2 && view->selected >= 0);
+    const auto selected = view->selected;
+    common_sampler_ptr cloned(common_sampler_clone(source.get()));
+    common_sampler_ptr copied(common_sampler_init(model.get(), p));
+    common_sampler_copy(source.get(), copied.get());
+    for (auto * sampler : { cloned.get(), copied.get() }) {
+        GGML_ASSERT(common_sampler_get_candidates(sampler, false)->data != view->data);
+    }
+    logits[4] = 1.9f;
+    GGML_ASSERT(common_sampler_sample(source.get(), ctx.get(), 0) != filtered);
+    source.reset();
+    for (auto * sampler : { cloned.get(), copied.get() }) {
+        const auto * saved = common_sampler_get_candidates(sampler, false);
+        GGML_ASSERT(common_sampler_last(sampler) == filtered);
+        GGML_ASSERT(saved->size == 2 && saved->selected == selected);
+        GGML_ASSERT(saved->data[selected].id == filtered && saved->data[1].id == 10);
+    }
 }
 
 int main(void) {
