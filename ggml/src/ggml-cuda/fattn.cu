@@ -1261,9 +1261,10 @@ static __global__ void __launch_bounds__(128, 2) flash_attn_ext_f16_window(
 
 // Match the two stream-K metadata regions and numerator layouts. The
 // last partition writes the real output, so clip its final query tile.
+template<int Rows>
 static __device__ __forceinline__ void sm72_empty_partial(
         float2 * out, float2 * meta, int slot, int jt, int rows, int head, int heads, bool last) {
-    constexpr int columns = 4*16;
+    constexpr int columns = Rows*16;
     constexpr int pairs = 128/2;
     const int tid = 32*threadIdx.y + threadIdx.x;
     if (tid < columns) {
@@ -1271,8 +1272,8 @@ static __device__ __forceinline__ void sm72_empty_partial(
     }
     float2 * partial = meta + (2*gridDim.x + slot*pairs)*columns;
 #pragma unroll 1
-    for (int c = tid/pairs; c < columns; c += 128/pairs) {
-        const int row = 4*jt + c/16;
+    for (int c = tid/pairs; c < columns; c += 32*Rows/pairs) {
+        const int row = Rows*jt + c/16;
         if (last && row >= rows) {
             break;
         }
@@ -1284,15 +1285,16 @@ static __device__ __forceinline__ void sm72_empty_partial(
 // The original 16-query path keeps its two equal stream-K halves. When
 // explicitly requested, reuse the same tile for bounded key partitions
 // and an arbitrary number of query tiles and KV heads.
-template<int MaxKV, bool StageKV = false, bool Bounded = false>
-static __global__ void __launch_bounds__(128, 2) flash_attn_ext_f16_verify(
+template<int MaxKV, bool StageKV = false, bool Bounded = false, int Rows = 4>
+static __global__ void __launch_bounds__(32*Rows, 8/Rows) flash_attn_ext_f16_verify(
         const float2 * __restrict__ q, const half2 * __restrict__ k, const half2 * __restrict__ v,
         const half * __restrict__ mask, float2 * __restrict__ out, float2 * __restrict__ meta, uint3 nq, int kv,
         int sq1, int sq2, int sk1, int sk2, int sv1, int sv2, int sm1, float scale, int parts, int groups, bool split_major, bool skip_empty) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 720
+    static_assert(Rows == 4 || (Bounded && Rows == 8));
     const int splits = Bounded ? parts : 2;
     const int heads = Bounded ? groups*16 : 32;
-    const int tiles = Bounded ? (int(nq.z) + 3)/4 : 4;
+    const int tiles = Bounded ? (int(nq.z) + Rows-1)/Rows : 4;
     // Put neighbouring queries on the same range of keys to share K/V
     // cache lines. The metadata slot stays tile-major in either order.
     const bool transpose = Bounded && split_major;
@@ -1324,11 +1326,11 @@ static __global__ void __launch_bounds__(128, 2) flash_attn_ext_f16_verify(
     __shared__ uint32_t nonzero[MaxKV / 256];
     unsigned int seen = 0;
     // The split can fall halfway through a group of four 64-key tiles.
-    for (int b = start/4 + warp; b < (stop+3)/4; b += 4) {
+    for (int b = start/4 + warp; b < (stop+3)/4; b += Rows) {
         unsigned any = 0, change = 0;
 #pragma unroll
-        for (int r = 0; r < 4; ++r) {
-            const int row = Bounded ? min(jt*4+r, int(nq.z)-1) : jt*4+r;
+        for (int r = 0; r < Rows; ++r) {
+            const int row = Bounded ? min(jt*Rows+r, int(nq.z)-1) : jt*Rows+r;
             const uint4 m = reinterpret_cast<const uint4 *>(mask + int64_t(row)*sm1)[b*32+lane];
             constexpr unsigned neg = 0xfc00fc00u;
             change |= m.x | m.y | m.z | m.w;
@@ -1346,19 +1348,19 @@ static __global__ void __launch_bounds__(128, 2) flash_attn_ext_f16_verify(
     // only when every entry of every valid row is exactly half -infinity.
     if (Bounded && skip_empty) {
         if (!__syncthreads_or(seen != 0)) {
-            sm72_empty_partial(out, meta, slot, jt, int(nq.z), head, heads, split+1 == splits);
+            sm72_empty_partial<Rows>(out, meta, slot, jt, int(nq.z), head, heads, split+1 == splits);
             return;
         }
     } else {
         __syncthreads();
     }
     if (split+1 == splits) {
-        flash_attn_ext_f16_process_tile<128, 128, 4, 16, 4, false, false, false, false, true, false, half2, half2, StageKV>(
+        flash_attn_ext_f16_process_tile<128, 128, Rows, 16, Rows, false, false, false, false, true, false, half2, half2, StageKV>(
             q + head*sq2, k + group*sk2, v + group*sv2, mask, nullptr, nullptr, out + head*64, meta,
             scale, 1.f, 0.f, nq, heads, 16, kv, sq1, sq2, sk1, sv1, sm1, fattn_bias_indexed{}, jt, 0,
             start, stop, kv/64, live, nonzero, slot);
     } else {
-        flash_attn_ext_f16_process_tile<128, 128, 4, 16, 4, false, false, false, false, false, true, half2, half2, StageKV>(
+        flash_attn_ext_f16_process_tile<128, 128, Rows, 16, Rows, false, false, false, false, false, true, half2, half2, StageKV>(
             q + head*sq2, k + group*sk2, v + group*sv2, mask, nullptr, nullptr, out + head*64, meta,
             scale, 1.f, 0.f, nq, heads, 16, kv, sq1, sq2, sk1, sv1, sm1, fattn_bias_indexed{}, jt, 0,
             start, stop, kv/64, live, nonzero, slot);
@@ -1371,6 +1373,7 @@ static __global__ void __launch_bounds__(128, 2) flash_attn_ext_f16_verify(
 // The existing stream-K fixup rescales both sums in FP32 before division.
 static constexpr int sm72_partial_kv_max = 16384;
 
+template<int Rows>
 static bool sm72_fattn_partials(ggml_backend_cuda_context & ctx, ggml_tensor * dst, int limit, bool stage_kv) {
     const ggml_tensor * q = dst->src[0], * k = dst->src[1], * v = dst->src[2], * mask = dst->src[3];
     if (limit < 1024 || limit > sm72_partial_kv_max || limit % 256 != 0 ||
@@ -1386,27 +1389,35 @@ static bool sm72_fattn_partials(ggml_backend_cuda_context & ctx, ggml_tensor * d
     const int groups = k->ne[2];
     const int kv = k->ne[1];
     const int splits = 1 + (kv - 1) / limit;
-    // One 4x16 output tile carries two metadata vectors and 128 floats per
+    // Each grouped output tile carries two metadata vectors and 128 floats per
     // query head and split. Reuse the workspace between query batches.
-    constexpr size_t per_block = 4*16*(2 + 128/2);
+    constexpr size_t per_block = Rows*16*(2 + 128/2);
     constexpr size_t capacity = (96u << 20)/sizeof(float2);
-    const int tiles = std::min<size_t>((rows + 3)/4, capacity/(per_block*groups*splits));
+    const int tiles = std::min<size_t>((rows + Rows-1)/Rows, capacity/(per_block*groups*splits));
     if (tiles == 0) {
         return false;
     }
     ggml_cuda_pool_alloc<float2> meta(ctx.pool(), per_block*tiles*groups*splits);
     float scale;
     memcpy(&scale, dst->op_params, sizeof(scale));
-    auto kernel = stage_kv ? flash_attn_ext_f16_verify<sm72_partial_kv_max, true, true> :
-                             flash_attn_ext_f16_verify<sm72_partial_kv_max, false, true>;
-    const size_t scratch = stage_kv ? sm72_window_pair_scratch : sm72_window_scratch;
-    for (int first = 0; first < rows; first += 4*tiles) {
-        const int count = std::min(rows - first, 4*tiles);
-        const int nq = (count + 3)/4;
+    auto kernel = stage_kv ? flash_attn_ext_f16_verify<sm72_partial_kv_max, true, true, Rows> :
+                             flash_attn_ext_f16_verify<sm72_partial_kv_max, false, true, Rows>;
+    // Two warps per 32 query heads. With eight rows, combine the two
+    // warp sums in strips of 32 half2 values to fit within 48 KiB.
+    constexpr auto cfg = ggml_cuda_fattn_mma_get_config_volta(128, 128, Rows*16);
+    static_assert(cfg.nthreads == Rows*32 && cfg.nbatch_fa == 64 && cfg.Q_in_reg);
+    constexpr size_t combine = Rows*32*(cfg.nbatch_combine + 4)*sizeof(half2);
+    constexpr size_t paired = 2*64*68*sizeof(half2) + Rows*72*sizeof(half);
+    static_assert(std::max(combine, paired) + 2*(sm72_partial_kv_max/256)*sizeof(uint32_t) <= 48*1024);
+    static_assert(combine >= 64*68*sizeof(half2) + Rows*72*sizeof(half));
+    const size_t scratch = stage_kv ? std::max(combine, paired) : combine;
+    for (int first = 0; first < rows; first += Rows*tiles) {
+        const int count = std::min(rows - first, Rows*tiles);
+        const int nq = (count + Rows-1)/Rows;
         const int outputs = nq*groups;
         const int blocks = outputs*splits;
         auto * out = static_cast<float2 *>(dst->data) + first*groups*16*64;
-        kernel<<<blocks, dim3(32, 4), scratch, ctx.stream()>>>(
+        kernel<<<blocks, dim3(32, Rows), scratch, ctx.stream()>>>(
             static_cast<const float2 *>(q->data) + first*(q->nb[1]/sizeof(float2)),
             static_cast<const half2 *>(k->data), static_cast<const half2 *>(v->data),
             static_cast<const half *>(mask->data) + first*(mask->nb[1]/sizeof(half)),
@@ -1414,7 +1425,7 @@ static bool sm72_fattn_partials(ggml_backend_cuda_context & ctx, ggml_tensor * d
             q->nb[1]/sizeof(float2), q->nb[2]/sizeof(float2), k->nb[1]/sizeof(half2), k->nb[2]/sizeof(half2),
             v->nb[1]/sizeof(half2), v->nb[2]/sizeof(half2), mask->nb[1]/sizeof(half), scale, splits, groups, split_major, skip_empty);
         CUDA_CHECK(cudaGetLastError());
-        flash_attn_stream_k_fixup_uniform<128, 4, 16><<<dim3(outputs, 4, 16), 128, 0, ctx.stream()>>>(
+        flash_attn_stream_k_fixup_uniform<128, Rows, 16><<<dim3(outputs, Rows, 16), 128, 0, ctx.stream()>>>(
             reinterpret_cast<float *>(out), meta.ptr, count, 16*groups, groups, blocks, 16, splits,
             init_fastdiv_values(outputs), init_fastdiv_values(nq), init_fastdiv_values(nq));
         CUDA_CHECK(cudaGetLastError());
@@ -1765,9 +1776,18 @@ static bool sm72_gqa128(ggml_backend_cuda_context & ctx,ggml_tensor * dst) {
     static const int partial_kv = ggml_cuda_env_int("GGML_CUDA_SM72_PARTIAL_KV", 0);
     static const bool stage_verify = ggml_cuda_env_flag("GGML_CUDA_SM72_VERIFY_STAGE_KV");
     static const bool stage_kv = ggml_cuda_env_flag("GGML_CUDA_SM72_STAGE_KV");
-    if (tile == 4 && partial_kv > 0 &&
-        sm72_fattn_partials(ctx, dst, partial_kv, q->ne[1] == 16 ? stage_verify : stage_kv)) {
-        return true;
+    if (tile == 4 && partial_kv > 0) {
+        static const bool wide_batch = ggml_cuda_env_flag("GGML_CUDA_SM72_WIDE_BATCH_KV");
+        static const bool wide_verify = ggml_cuda_env_flag("GGML_CUDA_SM72_WIDE_VERIFY_KV");
+        const bool verifying = q->ne[1] == 16;
+        const bool wide = verifying ? wide_verify : wide_batch && q->ne[1] >= 8;
+        const bool stage = verifying ? stage_verify : stage_kv;
+        if (wide && sm72_fattn_partials<8>(ctx, dst, partial_kv, stage)) {
+            return true;
+        }
+        if (sm72_fattn_partials<4>(ctx, dst, partial_kv, stage)) {
+            return true;
+        }
     }
     if (tile == 4 && verify_window && q->ne[1] == 16 && k->ne[2] == 2 &&
         ggml_cuda_info().devices[ctx.device].nsm == 8 &&
