@@ -1307,6 +1307,193 @@ static void sm72_mha96_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     launch_fattn<96,Columns,1,half2,half2>(ctx, dst, kernel, 4, scratch, 64, true, true, true, false, 32, false);
 }
 
+#if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// Dense self-attention for 96-wide vision heads. Per warp, two
+// groups of eight queries and two groups of eight keys form a 16x16 tile.
+// FP32 accumulators for both matrix products and online softmax.
+// Only the matrix inputs are rounded to half.
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+#include <math_constants.h>
+
+namespace xavier_mha96 {
+struct frag {
+    float x[8];
+};
+static __device__ __forceinline__ void dot_qk(frag &v, uint2 a, uint2 b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 720
+    asm("mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3,%4,%5,%6,%7},{%8,%9},{%10,%11},{%0,%1,%2,%3,%4,%5,%6,%7};"
+        : "+f"(v.x[0]), "+f"(v.x[1]), "+f"(v.x[2]), "+f"(v.x[3]),
+          "+f"(v.x[4]), "+f"(v.x[5]), "+f"(v.x[6]), "+f"(v.x[7])
+        : "r"(a.x),"r"(a.y),"r"(b.x),"r"(b.y));
+#endif
+}
+static __device__ __forceinline__ void dot_pv(frag &v, uint2 a, uint2 b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 720
+    asm("mma.sync.aligned.m8n8k4.row.row.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3,%4,%5,%6,%7},{%8,%9},{%10,%11},{%0,%1,%2,%3,%4,%5,%6,%7};"
+        : "+f"(v.x[0]), "+f"(v.x[1]), "+f"(v.x[2]), "+f"(v.x[3]),
+          "+f"(v.x[4]), "+f"(v.x[5]), "+f"(v.x[6]), "+f"(v.x[7])
+        : "r"(a.x),"r"(a.y),"r"(b.x),"r"(b.y));
+#endif
+}
+
+static __device__ __forceinline__ unsigned pair(float x,float y) {
+    const half2 v=__floats2half2_rn(x,y);
+    unsigned result;
+    memcpy(&result,&v,sizeof(result));
+    return result;
+}
+static __device__ __forceinline__ float exp2_sm(float v) {
+    float r;
+    asm("ex2.approx.ftz.f32 %0,%1;" : "=f"(r): "f"(v));
+    return r;
+}
+
+struct args {
+    const float *q;
+    const half *k,*v;
+    float *out;
+    int n,h; // unmasked, self-attention, flattened [batch, token, head, channel]
+    float scale;
+};
+
+// Eight low columns of an MMA score tile are split across lanes by bit 1.
+// Swap the middle two half2 values to obtain four columns on the same row.
+static __device__ __forceinline__ uint2 transpose(unsigned x, unsigned y, int lane) {
+    unsigned z=__shfl_xor_sync(0xffffffffu,(lane&2)?x:y,2);
+    return (lane&2)?make_uint2(z,y):make_uint2(x,z);
+}
+
+template<int NW,int NK>
+static __global__ void __launch_bounds__(NW*32) attend96(args a) {
+    static_assert(NK==32 || NK==64,"key tile");
+    constexpr int parts=NK/16, rows=16*NW;
+    // Padded K rows avoid shared-bank conflicts in the column-major input.
+    // V is permuted in 16-byte groups so four consecutive tokens at a fixed
+    // output channel map to disjoint pairs of banks.
+    __shared__ uint4 sm_k[NK][13];
+    __shared__ uint4 sm_v[NK][12];
+    const int lane=threadIdx.x&31, warp=threadIdx.x>>5;
+    const int stride=a.h*96;
+    const int base=(blockIdx.z*a.n)*stride+blockIdx.y*96;
+    const int q0=blockIdx.x*rows+warp*16;
+    const int qin=(lane&3)+(lane&8)+((lane&16)>>2);
+    const int qout=qin&~2;
+    const int key=(lane&7)+((lane&16)>>1);
+    const int outcol=(lane&4)*2+(lane&2);
+    const int vcol=(lane&4)/4;
+    const int dst4=(lane>>4)&1;
+    const float logscale=a.scale*1.4426950408889634f;
+    // A warp owns sixteen full query vectors. Replicate across the two
+    // four-lane groups processing distinct key columns.
+    uint2 query[24];
+#pragma unroll
+    for(int j=0;j<24;j++){
+        const auto p=reinterpret_cast<const float4 *>(a.q+base+(q0+qin)*stride)[j];
+        query[j]=make_uint2(pair(p.x,p.y),pair(p.z,p.w));
+    }
+    frag out[6]={};
+    float mx[2]={-CUDART_INF_F,-CUDART_INF_F}, sum[2]={0,0};
+    for(int first=0;first<a.n;first+=NK){
+        __syncthreads();
+#pragma unroll
+        for(int j=0;j<(NK*12+32*NW-1)/(32*NW);++j){
+            int r=threadIdx.x+j*32*NW;
+            if(r<NK*12){
+                int i=r/12,d=r%12;
+                int pos=base+(first+i)*stride+d*8;
+                uint4 k=*reinterpret_cast<const uint4 *>(a.k+pos);
+                uint4 v=*reinterpret_cast<const uint4 *>(a.v+pos);
+                sm_k[i][d]=k;
+                sm_v[i][d^(i&2)]=v;
+            }
+        }
+        __syncthreads();
+        frag scores[parts]={};
+#pragma unroll
+        for(int k=0;k<12;++k){
+#pragma unroll
+            for(int j=0;j<parts;++j){
+                auto t=sm_k[16*j+key][k];
+                dot_qk(scores[j],query[2*k],make_uint2(t.x,t.y));
+                dot_qk(scores[j],query[2*k+1],make_uint2(t.z,t.w));
+            }
+        }
+        float next[2]={mx[0],mx[1]};
+#pragma unroll
+        for(int j=0;j<parts;++j){
+#pragma unroll
+            for(int i=0;i<8;++i){
+                int row=(i&2)>>1;
+                next[row]=fmaxf(next[row],scores[j].x[i]);
+            }
+        }
+        float fix[2];
+#pragma unroll
+        for(int i=0;i<2;i++){
+            next[i]=fmaxf(next[i],__shfl_xor_sync(0xffffffffu,next[i],2));
+            next[i]=fmaxf(next[i],__shfl_xor_sync(0xffffffffu,next[i],4));
+            fix[i]=exp2_sm((mx[i]-next[i])*logscale);
+            sum[i]*=fix[i];
+            mx[i]=next[i];
+        }
+#pragma unroll
+        for(int f=0;f<6;f++){
+#pragma unroll
+            for(int j=0;j<8;j++)out[f].x[j]*=fix[(j&2)>>1];
+        }
+#pragma unroll
+        for(int j=0;j<parts;++j){
+#pragma unroll
+            for(int b=0;b<2;++b){
+                float probs[4];
+#pragma unroll
+                for(int i=0;i<4;i++){
+                    probs[i]=exp2_sm((scores[j].x[4*b+i]-mx[i>>1])*logscale);
+                    sum[i>>1]+=probs[i];
+                }
+                const auto own=transpose(pair(probs[0],probs[1]),pair(probs[2],probs[3]),lane);
+#pragma unroll
+                for(int bx=0;bx<2;++bx){
+                    const int src=(lane&~4)|(bx<<2);
+                    const uint2 rows4=make_uint2(__shfl_sync(0xffffffffu,own.x,src),__shfl_sync(0xffffffffu,own.y,src));
+                    const int i=j*16+b*8+bx*4+(lane&3);
+#pragma unroll
+                    for(int f=0;f<6;++f){
+                        const int d=(2*f+vcol)^(lane&2);
+                        const uint2 v=reinterpret_cast<const uint2 *>(&sm_v[i][d])[dst4];
+                        dot_pv(out[f],rows4,v);
+                    }
+                }
+            }
+        }
+    }
+#pragma unroll
+    for(int i=0;i<2;++i){
+        sum[i]+=__shfl_xor_sync(0xffffffffu,sum[i],2);
+        sum[i]+=__shfl_xor_sync(0xffffffffu,sum[i],4);
+        sum[i]=1.f/sum[i];
+    }
+#pragma unroll
+    for(int f=0;f<6;f++){
+#pragma unroll
+        for(int j=0;j<8;j+=2){
+            const int r=(j&2)>>1;
+            float *p=a.out+base+(q0+qout+2*r)*stride+16*f+outcol+(j&4);
+            *reinterpret_cast<float2 *>(p)=make_float2(out[f].x[j]*sum[r],out[f].x[j+1]*sum[r]);
+        }
+    }
+}
+
+template<int NW,int NK>
+static void launch(args a,int batch,cudaStream_t stream){
+    attend96<NW,NK><<<dim3(a.n/(16*NW),a.h,batch),NW*32,0,stream>>>(a);
+}
+}
+#endif
+
 static bool sm72_mha96(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 #if defined(__CUDA_ARCH_LIST__)
     static const int width = std::getenv("GGML_CUDA_SM72_MHA96") ? std::atoi(std::getenv("GGML_CUDA_SM72_MHA96")) : 0;
@@ -1325,6 +1512,31 @@ static bool sm72_mha96(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         if (uintptr_t(t->data)%16) return false;
         for (int i = 1; i < 4; ++i) if (t->nb[i]%16) return false;
     }
+#if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    static const int use_fp32 = std::getenv("GGML_CUDA_SM72_MHA96_ACC") ? std::atoi(std::getenv("GGML_CUDA_SM72_MHA96_ACC")) : 0;
+    if (use_fp32 == 1 && !mask && q->ne[1] % 64 == 0 && q->ne[1] > 0 && q->ne[2] > 0 && q->ne[3] > 0 &&
+            dst->type == GGML_TYPE_F32 && ggml_is_contiguous(dst) &&
+            dst->ne[0] == 96 && dst->ne[1] == q->ne[2] && dst->ne[2] == q->ne[1] &&
+            dst->ne[3] == q->ne[3] && uintptr_t(dst->data) % 16 == 0 &&
+            ggml_get_op_params_f32(dst,0) > 0.0f && std::isfinite(ggml_get_op_params_f32(dst,0))) {
+        // The output is dense [batch,token,head,96]. All three inputs are
+        // contiguous in the same storage order before the head permutation.
+        bool dense = true;
+        for (const auto * t : {q, k, v}) {
+            const size_t elem = ggml_type_size(t->type);
+            dense = dense && t->nb[0] == elem && t->nb[2] == 96*elem &&
+                    t->nb[1] == size_t(t->ne[2])*96*elem && t->nb[3] == size_t(t->ne[1])*t->nb[1];
+        }
+        if (dense) {
+            xavier_mha96::args a{static_cast<const float *>(q->data),static_cast<const half *>(k->data),
+                static_cast<const half *>(v->data),static_cast<float *>(dst->data),int(q->ne[1]),
+                int(q->ne[2]),ggml_get_op_params_f32(dst,0)};
+            xavier_mha96::launch<4,32>(a,int(q->ne[3]),ctx.stream());
+            CUDA_CHECK(cudaGetLastError());
+            return true;
+        }
+    }
+#endif
     if (width == 32) sm72_mha96_launch<32>(ctx, dst);
     else             sm72_mha96_launch<64>(ctx, dst);
     return true;
