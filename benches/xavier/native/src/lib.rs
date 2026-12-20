@@ -5,7 +5,9 @@ compile_error!("The Xavier loader requires a 64-bit host.");
 mod ffi;
 mod flat;
 mod plan;
+mod projection;
 pub use plan::{MAX_FILE, Module, Segment, Shape};
+pub use projection::Int8Projection;
 
 #[repr(i32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

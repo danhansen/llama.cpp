@@ -157,6 +157,42 @@ extern "C" fn dlaGetErrorString(status: c_int) -> *const c_char {
     .as_ptr()
 }
 
+#[unsafe(no_mangle)]
+unsafe extern "C" fn dlaPackInt8Projection(
+    weights: *const f32,
+    inputs: u32,
+    outputs: u32,
+    clip: f32,
+    filters: *mut i8,
+    multipliers: *mut i16,
+    gains: *mut f32,
+    shift: *mut u32,
+) -> c_int {
+    status(|| {
+        let size = crate::projection::projection_len(inputs as usize, outputs as usize)?;
+        if weights.is_null()
+            || filters.is_null()
+            || multipliers.is_null()
+            || gains.is_null()
+            || shift.is_null()
+        {
+            return Err(Error::InvalidValue);
+        }
+        // SAFETY: the caller owns a readable matrix of the checked shape.
+        let rows = unsafe { slice::from_raw_parts(weights, size) };
+        let image = crate::Int8Projection::pack(rows, inputs as usize, clip)?;
+        // SAFETY: the caller provides aligned, disjoint output buffers with
+        // the sizes in dla_module.h. Commit only after validating all rows.
+        unsafe {
+            ptr::copy_nonoverlapping(image.filters.as_ptr(), filters, size);
+            ptr::copy_nonoverlapping(image.multipliers.as_ptr(), multipliers, outputs as usize);
+            ptr::copy_nonoverlapping(image.gains.as_ptr(), gains, outputs as usize);
+            shift.write(image.shift);
+        }
+        Ok(())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

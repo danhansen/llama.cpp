@@ -39,6 +39,16 @@ typedef struct dlaSegmentInfo {
     const uint8_t *image;
 } dlaSegmentInfo;
 
+// Offline 1x1 filter preparation. Inputs and outputs are channel counts,
+// respectively multiples of 64 and 32, each at most 8192. Weights contain
+// outputs contiguous rows of inputs FP32 values. Supply disjoint, aligned
+// buffers for inputs*outputs signed filter bytes, outputs multipliers,
+// outputs gains, and one shift. Outputs remain unchanged on error.
+// No module is modified. The caller must match the program's scale policy.
+dlaError_t dlaPackInt8Projection(const float *weights, uint32_t inputs, uint32_t outputs,
+                                float clip, int8_t *filters, int16_t *multipliers,
+                                float *gains, uint32_t *shift);
+
 // The source buffer can be released on return. A module does not open any
 // devices. Load only trusted programs built for this firmware. Optionally
 // supply a 32-byte fingerprint from a known working module.

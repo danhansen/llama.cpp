@@ -2,6 +2,21 @@
 
 This subdirectory builds on its own. It has no ggml or model dependency. The Rust module reader targets the fixed-pitch INT8 CHW32 programs used by the Xavier benchmarks. It materializes the submitted address list in task order and exposes a C interface in [dla_module.h](include/dla_module.h).
 
+## Preparing filter constants offline
+
+The [CPU packer](src/projection.rs) accepts a row-major FP32 matrix and a positive output range. `Int8Projection::pack` and `dlaPackInt8Projection` use the same implementation. This is a narrow 1×1 direct-convolution path for complete groups of 32 output rows and 64 input channels. It follows the [NVDLA weight mapping](https://nvdla.org/hw/format.html#weight-format). The per-row normalization, positive signed multipliers and common shift describe the scaling policy used here. Check them against the program you have compiled.
+
+For each row, the packer divides by the row L2 norm, determines the INT8 step from the largest absolute normalized weight, and multiplies by the reciprocal of the step before rounding to nearest even. Keep those FP32 operations in order. The multiplier converts an integer dot product to the chosen normalized output range. After the programmed shift, rounding and saturation, restore the result by multiplying the signed output by the returned row gain and the input vector's peak magnitude. For a sliced dot product, restore each partial before adding them.
+
+Zero rows, non-finite values, incomplete blocks and unrepresentable scale factors are rejected. The packer has no dependency on the runtime feature and opens no device. It leaves the program, dependency image and bindings alone. A successful pack says nothing about whether a particular program consumes these constants. Compare the filters, multipliers, shift, gains, shapes and outputs with a trusted reference before using a new configuration.
+
+```bash
+cargo test --locked --test projection
+cargo build --release --locked --lib
+cc -std=c11 -Iinclude tests/projection.c target/release/libtegra_dla.a -ldl -lm -pthread -o target/projection
+target/projection
+```
+
 ## Reading a module
 
 Use a 64-bit host with Rust 1.88 or later. For example, with a trusted locally compiled `B65536-S4-L1.dla` produced by the [round-trip builder](../dla_roundtrip_build.cpp), run the following commands from this directory.
