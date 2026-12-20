@@ -9,6 +9,8 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const MAX_FILE: usize = 128 << 20;
+/// The pristine reset image and each writable copy have this capacity.
+const MAX_DEPENDENCY: usize = 8 << 10;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(C)]
@@ -82,7 +84,9 @@ fn objects(root: Table<'_>) -> Result<BTreeMap<&[u8], &[u8]>> {
             }
             match (key, sub) {
                 (b"task-0-addr0", 1) => check(data.len() == 64)?,
-                (b"task-0-dep_graph", 2) => check(data.len() <= 4096 && data.len() % 16 == 0)?,
+                (b"task-0-dep_graph", 2) => {
+                    check(data.len() <= MAX_DEPENDENCY && data.len() % 16 == 0)?
+                }
                 (b"task-0-ib", 6) | (b"task-0-db", 7) => (),
                 _ => return Err(Error::Unsupported),
             }

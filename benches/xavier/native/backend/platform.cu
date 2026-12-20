@@ -80,7 +80,9 @@ struct Run : Unique {
     static constexpr uint32_t status_base = 24576;
     static constexpr uint32_t status_stride = 512;
     static constexpr uint32_t base = 65536;
-    static constexpr uint32_t stride = 4096;
+    // The reset image ends at the start of the status ring. Give each
+    // writable copy the same extent. Reset only the actual vector count.
+    static constexpr uint32_t stride = 8192;
     Queue queue;
     Memory control;
     Pin sync, x, y;

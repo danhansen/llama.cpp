@@ -62,6 +62,7 @@ struct Change {
     misplaced: bool,
     stale_pitch: bool,
     sram: bool,
+    dependency_bytes: Option<u64>,
 }
 fn sample(opts: Change) -> Vec<u8> {
     let mut b = Writer(b"\0\0\0\0NVDA".to_vec());
@@ -75,7 +76,8 @@ fn sample(opts: Change) -> Vec<u8> {
     );
     b.list(t[5], &[0], 2);
     let names = ["task-0-addr0", "task-0-dep_graph", "task-0-ib", "task-0-db"];
-    let sizes = [4096, 64, 128, 32, 16, 65536, 65536, 4096];
+    let dependency = opts.dependency_bytes.unwrap_or(128);
+    let sizes = [4096, 64, dependency, 32, 16, 65536, 65536, 4096];
     let mem = b.list(root[2], &[1; 8], 4);
     let addr = b.list(root[3], &[1; 8], 4);
     let obj = b.list(root[5], &[1; 4], 4);
@@ -209,4 +211,23 @@ fn unsupported_layouts() {
     assert_eq!(Module::parse(&data).unwrap_err(), Error::Format);
     data[4] = b'?';
     assert_eq!(Module::parse(&data).unwrap_err(), Error::Format);
+}
+
+#[test]
+fn reset_extent_tracks_per_tile_storage() {
+    for n in [0, 16, 4096, 4544, 8191, 8192, 8208] {
+        let data = sample(Change {
+            dependency_bytes: Some(n),
+            ..Change::default()
+        });
+        let result = Module::parse(&data);
+        if n == 0 || n % 16 != 0 || n > 8192 {
+            assert_eq!(result.unwrap_err(), Error::Format);
+        } else {
+            let parsed = result.unwrap();
+            let reset = parsed.segments.iter().find(|s| s.dependency).unwrap();
+            assert_eq!(reset.image.len(), n as usize);
+            assert_eq!(reset.size as u64, n);
+        }
+    }
 }
