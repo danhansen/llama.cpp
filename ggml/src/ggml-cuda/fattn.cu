@@ -1262,7 +1262,7 @@ static __global__ void __launch_bounds__(128, 2) flash_attn_ext_f16_window(
 // Keep the 8 output tiles and 2-way stream-K split of the SM72 baseline.
 // In particular, never move a live key across a partial-softmax boundary.
 // Only elide complete -inf tiles, or an addition of an all-+0 mask.
-template<int MaxKV>
+template<int MaxKV, bool StageKV = false>
 static __global__ void __launch_bounds__(128, 2) flash_attn_ext_f16_verify(
         const float2 * __restrict__ q, const half2 * __restrict__ k, const half2 * __restrict__ v,
         const half * __restrict__ mask, float2 * __restrict__ out, float2 * __restrict__ meta, uint3 nq, int kv,
@@ -1299,12 +1299,12 @@ static __global__ void __launch_bounds__(128, 2) flash_attn_ext_f16_verify(
     // Always execute the final tile of each half, even in an empty
     // partial, so that the original stream-K reduction sees both inputs.
     if (split) {
-        flash_attn_ext_f16_process_tile<128, 128, 4, 16, 4, false, false, false, false, true, false, half2, half2>(
+        flash_attn_ext_f16_process_tile<128, 128, 4, 16, 4, false, false, false, false, true, false, half2, half2, StageKV>(
             q + head*sq2, k + group*sk2, v + group*sv2, mask, nullptr, nullptr, out + head*64, meta,
             scale, 1.f, 0.f, nq, 32, 16, kv, sq1, sq2, sk1, sv1, sm1, fattn_bias_indexed{}, jt, 0,
             start, stop, kv/64, live, nonzero);
     } else {
-        flash_attn_ext_f16_process_tile<128, 128, 4, 16, 4, false, false, false, false, false, true, half2, half2>(
+        flash_attn_ext_f16_process_tile<128, 128, 4, 16, 4, false, false, false, false, false, true, half2, half2, StageKV>(
             q + head*sq2, k + group*sk2, v + group*sv2, mask, nullptr, nullptr, out + head*64, meta,
             scale, 1.f, 0.f, nq, 32, 16, kv, sq1, sq2, sk1, sv1, sm1, fattn_bias_indexed{}, jt, 0,
             start, stop, kv/64, live, nonzero);
@@ -1662,7 +1662,12 @@ static bool sm72_gqa128(ggml_backend_cuda_context & ctx,ggml_tensor * dst) {
         memcpy(&scale, dst->op_params, sizeof(scale));
         auto kernel = k->ne[1] <= sm72_window_verify_kv ?
             flash_attn_ext_f16_verify<sm72_window_verify_kv> : flash_attn_ext_f16_verify<sm72_window_long_kv>;
-        kernel<<<16, dim3(32, 4), sm72_window_scratch, ctx.stream()>>>(
+        static const bool stage_verify = ggml_cuda_env_flag("GGML_CUDA_SM72_VERIFY_STAGE_KV");
+        if (stage_verify) {
+            kernel = flash_attn_ext_f16_verify<sm72_window_long_kv, true>;
+        }
+        const size_t scratch = stage_verify ? sm72_window_pair_scratch : sm72_window_scratch;
+        kernel<<<16, dim3(32, 4), scratch, ctx.stream()>>>(
             static_cast<const float2 *>(q->data), static_cast<const half2 *>(k->data),
             static_cast<const half2 *>(v->data), static_cast<const half *>(mask->data),
             static_cast<float2 *>(dst->data), meta.ptr, init_fastdiv_values(16), k->ne[1],
