@@ -26,9 +26,9 @@ void check(bool ok, const char *s) {
 }
 
 struct sample { int n,kv,window; int pattern = 0; };
-void run(ggml_backend_t gpu,sample c,bool profile,int reps,const char *dir) {
+bool run(ggml_backend_t gpu,sample c,bool profile,int reps,const char *dir,bool uniform=false) {
     const int n=c.n,kv=c.kv,window=c.window;
-    const int past=kv-n-((kv-n>=64)?37:0);
+    const int past=kv-n-((!uniform && kv-n>=64)?37:0);
     const int padded=((n+31)/32)*32;
     auto *ctx=ggml_init({4<<20,nullptr,true});
     check(ctx,"GGML context");
@@ -49,9 +49,15 @@ void run(ggml_backend_t gpu,sample c,bool profile,int reps,const char *dir) {
     std::vector<float> x(dim*heads*n),result(dim*heads*n);
     std::vector<ggml_fp16_t> a(dim*kv_heads*kv),b(dim*kv_heads*kv),m(size_t(padded)*kv);
     auto value=[&](){return (int(rng()%2049)-1024)/512.f;};
-    for(auto &w:x) w=value();
-    for(auto &w:a) w=ggml_fp32_to_fp16(value());
-    for(auto &w:b) w=ggml_fp32_to_fp16(value());
+    if (uniform) {
+        // Zero Q and K make every live score equal. With constant unit V,
+        // all outputs must be one even when softmax is split across CTAs.
+        std::fill(b.begin(), b.end(), ggml_fp32_to_fp16(1.f));
+    } else {
+        for(auto &w:x) w=value();
+        for(auto &w:a) w=ggml_fp32_to_fp16(value());
+        for(auto &w:b) w=ggml_fp32_to_fp16(value());
+    }
     // A circular KV store can leave a very large masked gap between
     // two live regions. Use power-of-two kv for the odd-stride cases.
     auto physical=[&](int j) {
@@ -91,7 +97,7 @@ void run(ggml_backend_t gpu,sample c,bool profile,int reps,const char *dir) {
     ggml_backend_tensor_set(v,b.data(),0,b.size()*2);
     ggml_backend_tensor_set(mask,m.data(),0,m.size()*2);
     const auto name="gqa_"+std::to_string(n)+"_"+std::to_string(kv)+"_"+std::to_string(window)+
-        (c.pattern?"_pattern"+std::to_string(c.pattern):"");
+        (c.pattern?"_pattern"+std::to_string(c.pattern):"") + (uniform ? "_uniform" : "");
     auto execute=[&](){
         check(ggml_backend_graph_compute_async(gpu,graph)==GGML_STATUS_SUCCESS,"Attention failed");
         ggml_backend_synchronize(gpu);
@@ -116,14 +122,22 @@ void run(ggml_backend_t gpu,sample c,bool profile,int reps,const char *dir) {
         check(std::fclose(f)==0 && written==result.size(),"matrix export");
     }
     uint64_t digest=14695981039346656037ULL;
+    double err=0,norm=0,worst=0;
     for (float val:result) {
-        check(std::isfinite(val),"Output was not finite");
+        if (uniform) {
+            const double d = std::isfinite(val) ? std::abs(double(val) - 1.0) : INFINITY;
+            err += d*d;
+            norm += 1.0;
+            worst = std::max(worst, d);
+        } else {
+            check(std::isfinite(val),"Output was not finite");
+        }
         uint32_t bits;
         std::memcpy(&bits,&val,sizeof(bits));
         digest=(digest^bits)*1099511628211ULL;
     }
-    double err=0,norm=0,worst=0;
-    for(int trial=0;trial<16;++trial) {
+    const int trials = uniform ? 0 : 16;
+    for(int trial=0;trial<trials;++trial) {
         const int i=trial<4 ? (trial%2?n-1:0) : int(rng()%n);
         const int h=trial<4 ? (trial<2?0:heads-1) : int(rng()%heads);
         const int g=h/(heads/kv_heads);
@@ -171,19 +185,22 @@ void run(ggml_backend_t gpu,sample c,bool profile,int reps,const char *dir) {
     std::printf("%s,%d,%d,%d,%d,%016llx,%.8g,%.8g,%.4f,%.4f,%.4f,%.6f\n",name.c_str(),n,kv,past,window,
                 (unsigned long long)digest,rel,worst,dt.front(),us,dt.back(),4.*pairs*heads*dim/(us*1e6));
     std::fflush(stdout);
-    check(rel<.025 && worst<.04,"Mismatch with CPU attention");
+    const bool matched = rel < .025 && worst < .04;
     ggml_backend_buffer_free(buf);
     ggml_free(ctx);
+    if (!uniform) check(matched,"Mismatch with CPU attention");
+    return matched;
 }
 }
 
 int main(int argc,char ** argv) try {
-    check(argc==4 || argc==5,"gqa_lab time|profile REPEATS full|screen|masks|verify|depths [OUTPUT_DIR]");
+    check(argc==4 || argc==5,"gqa_lab time|profile REPEATS full|screen|masks|verify|depths|uniform [OUTPUT_DIR]");
     const auto cmd=std::string(argv[1]);
     const bool profile=cmd=="profile";
     const int reps=std::stoi(argv[2]);
     const std::string test=argv[3];
-    check((test=="full"||test=="screen"||test=="masks"||test=="verify"||test=="depths") && (profile || cmd=="time") && reps>=1 && reps<=31,"bad arguments");
+    const bool uniform = test == "uniform";
+    check((test=="full"||test=="screen"||test=="masks"||test=="verify"||test=="depths"||uniform) && (profile || cmd=="time") && reps>=1 && reps<=31,"bad arguments");
     auto gpu=ggml_backend_cuda_init(0);
     check(gpu,"CUDA");
     std::puts("case,n,kv,past,window,hash,relative_l2,worst,min_us,median_us,max_us,causal_tops");
@@ -226,10 +243,25 @@ int main(int argc,char ** argv) try {
         cases.push_back({16, 409600, 2048, 1});
         cases.push_back({16, 409856, 2048, 5}); // four branches across a circular wrap
     }
+    if (uniform) {
+        // Bracket long FP16 value reductions with and without a K split.
+        cases.clear();
+        for (int kv : {2048, 8192, 16384, 17408, 32768, 34816, 65536, 131072, 409600, 409856}) {
+            cases.push_back({128, kv, 0});
+            cases.push_back({16, kv, 0});
+        }
+        cases.push_back({128, 409600, 2048, 1});
+        cases.push_back({16, 409600, 2048, 5});
+    }
     if(profile) check(cudaProfilerStart()==cudaSuccess,"start capture");
-    for (auto s:cases) run(gpu,s,profile,reps,argc==5?argv[4]:nullptr);
+    bool matched = true;
+    for (auto s:cases) {
+        // A failed uniform row must not hide deeper cases or the window controls.
+        if (!run(gpu,s,profile,reps,argc==5?argv[4]:nullptr,uniform)) matched = false;
+    }
     if(profile) check(cudaProfilerStop()==cudaSuccess,"end capture");
     ggml_backend_free(gpu);
+    check(matched, "Mismatch with constant-value attention");
     return 0;
 } catch(const std::exception &e) {
     std::fprintf(stderr,"gqa_lab: %s\n",e.what());
