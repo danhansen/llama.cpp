@@ -1,0 +1,230 @@
+// CUDA and Tegra-specific functions for the Rust launch scheduler.
+#include "platform.h"
+#include "registered.h"
+#include "dla_reset.cuh"
+#include <array>
+#ifdef DLA_NVTX
+#include <nvtx3/nvToolsExt.h>
+#endif
+
+namespace xdla {
+namespace {
+
+template<class F> int protect(F f) noexcept {
+    try { return f(); }
+    catch (const CudaError &e) {
+        std::fprintf(stderr, "DLA CUDA integration: %s\n", e.what());
+        return dlaErrorCuda;
+    } catch (const Unsupported &e) {
+        std::fprintf(stderr, "DLA platform: %s\n", e.what());
+        return dlaErrorUnsupported;
+    } catch (const std::exception &e) {
+        std::fprintf(stderr, "DLA platform: %s\n", e.what());
+        return dlaErrorDevice;
+    } catch (...) { return dlaErrorInternal; }
+}
+
+struct Memory : Unique {
+    Fd client{"/dev/nvmap"};
+    Registered io;
+    explicit Memory(size_t bytes) : io(client.n, bytes) {}
+};
+
+struct Trace : Unique {
+#ifdef DLA_NVTX
+    explicit Trace(unsigned core) { nvtxRangePushA(core ? "ioctl1" : "ioctl0"); }
+    ~Trace() { nvtxRangePop(); }
+#else
+    explicit Trace(unsigned) {}
+#endif
+};
+struct Event : Unique {
+    cudaEvent_t event{};
+    Event() { check_cuda(cudaEventCreateWithFlags(&event, cudaEventDisableTiming), "create join event"); }
+    ~Event() { cudaEventDestroy(event); }
+};
+
+__global__ void restore(dlaResetView view) {
+    dlaResetAt(view, blockIdx.x * blockDim.x + threadIdx.x);
+}
+
+int stream_status(cudaStream_t s) {
+    unsigned flags = 0;
+    check_cuda(cudaStreamGetFlags(s, &flags), "stream flags");
+    if (!(flags & cudaStreamNonBlocking)) return dlaErrorInvalidValue;
+    cudaStreamCaptureStatus capture;
+    check_cuda(cudaStreamIsCapturing(s, &capture), "stream capture");
+    return capture == cudaStreamCaptureStatusNone ? dlaSuccess : dlaErrorUnsupported;
+}
+
+// Descriptors and fences must stay at their original addresses once bound.
+struct Tile {
+    nvdev_fence pre{};
+    nvdev_fence post[2]{};
+    std::vector<nvdla_mem_handle> addresses;
+};
+
+struct Run : Unique {
+    static constexpr uint32_t stripe = 128;
+    static constexpr uint32_t pristine = 16384;
+    static constexpr uint32_t base = 65536;
+    static constexpr uint32_t stride = 4096;
+    Queue queue;
+    Memory control;
+    Pin sync, x, y;
+    Event joined;
+    unsigned tiles;
+    dlaResetView view{};
+    std::vector<std::unique_ptr<Buffer>> memory;
+    std::vector<std::unique_ptr<Pin>> pins;
+    std::vector<Tile> tile;
+    std::vector<nvdla_ioctl_submit_task> tasks;
+    uint32_t ticket = 0;
+
+    Run(dlaModule_t mod, const dlaExecConfig &cfg, Memory &input, Memory &output)
+        : queue(cfg.core), control(base + stride * cfg.tiles), sync(queue,control.io),
+          x(queue,input.io), y(queue,output.io), tiles(cfg.tiles), tile(tiles), tasks(tiles) {
+        static_assert(MAX_NVDLA_TASKS_PER_SUBMIT >= 16);
+        require(tiles <= 64 && tiles * stripe + 4 <= pristine, "semaphore extent");
+        dlaModuleInfo info{};
+        require(dlaModuleGetInfo(mod,&info)==dlaSuccess && info.segments <= MAX_NVDLA_BUFFERS_PER_TASK, "module");
+        for (unsigned i=0; i<info.segments; ++i) {
+            dlaSegmentInfo s{};
+            require(dlaModuleGetSegment(mod,i,&s)==dlaSuccess,"segment");
+            nvdla_mem_handle address{};
+            address.type = s.domain ? NVDLA_BUFFER_TYPE_CV : NVDLA_BUFFER_TYPE_MC;
+            uint32_t step = 0;
+            if (s.flags == 5 || s.flags == 9) {
+                address.handle = s.flags == 5 ? x.id() : y.id();
+                step = s.bytes;
+            } else if (s.dependency) {
+                require(s.image && s.bytes <= stride && s.bytes % 16 == 0 && !view.bytes, "dependency size");
+                address.handle = sync.id();
+                address.offset = base;
+                step = stride;
+                view = {control.io.gpu(base),control.io.gpu(pristine),s.bytes,stride,tiles};
+                check_cuda(cudaMemcpy(control.io.gpu(pristine),s.image,s.bytes,cudaMemcpyHostToDevice),"stage dependency");
+            } else {
+                // One image of constants and one scratch region per queue.
+                // The previous tile's semaphore protects reuse of its scratch.
+                memory.emplace_back(std::make_unique<Buffer>(control.client.n,s.bytes,s.domain != 0));
+                auto &buf = *memory.back();
+                if (s.image) buf.store(s.image,s.bytes);
+                else if (!s.domain) buf.store(std::vector<uint8_t>(s.bytes,0).data(),s.bytes);
+                pins.emplace_back(std::make_unique<Pin>(queue,buf));
+                address.handle = pins.back()->id();
+            }
+            for (auto &t : tile) {
+                t.addresses.push_back(address);
+                address.offset += step;
+            }
+        }
+        require(view.bytes != 0, "missing dependency image");
+        for (unsigned i=0; i<tiles; ++i) {
+            auto &t = tile[i];
+            t.pre.type = NVDEV_FENCE_TYPE_SEMAPHORE;
+            t.pre.action = NVDEV_FENCE_WAIT;
+            t.pre.semaphore_handle = sync.id();
+            t.pre.semaphore_offset = i * stripe;
+            t.post[0].type = NVDEV_FENCE_TYPE_SEMAPHORE;
+            t.post[0].action = NVDEV_FENCE_SIGNAL;
+            t.post[0].semaphore_handle = sync.id();
+            t.post[0].semaphore_offset = (i+1) * stripe;
+            t.post[1].type = NVDEV_FENCE_TYPE_SYNCPT;
+            t.post[1].action = NVDEV_FENCE_SIGNAL;
+            auto &cmd = tasks[i];
+            cmd.num_prefences = 1;
+            cmd.prefences = uintptr_t(&t.pre);
+            cmd.num_postfences = 2;
+            cmd.postfences = uintptr_t(t.post);
+            cmd.num_addresses = uint32_t(t.addresses.size());
+            cmd.address_list = uintptr_t(t.addresses.data());
+            cmd.timeout = 30000;
+        }
+    }
+
+    int record(cudaStream_t s, uint32_t epoch, unsigned flags) {
+        if (int rc = stream_status(s)) return rc;
+        if (flags == dlaDefault) {
+            restore<<<(dlaResetCount(view)+127)/128,128,0,s>>>(view);
+            check_cuda(cudaGetLastError(),"restore dependencies");
+        }
+        control.io.write(s,0,epoch);
+        ticket = epoch;
+        for (auto &t : tile) {
+            t.pre.semaphore_value = ticket;
+            t.post[0].semaphore_value = ticket;
+            t.post[1] = {};
+            t.post[1].type = NVDEV_FENCE_TYPE_SYNCPT;
+            t.post[1].action = NVDEV_FENCE_SIGNAL;
+        }
+        return dlaSuccess;
+    }
+
+    int submit(uint32_t start, uint32_t count) {
+        require(start < tiles && count <= tiles-start && count && count <= MAX_NVDLA_TASKS_PER_SUBMIT, "batch");
+        nvdla_submit_args args{};
+        args.tasks = uintptr_t(tasks.data()+start);
+        args.num_tasks = count;
+        {
+            Trace range(queue.engine);
+            checked(ioctl(queue.fd(),NVDLA_IOCTL_SUBMIT,&args),"submit");
+        }
+        for (unsigned i=start; i<start+count; ++i)
+            require(tile[i].post[1].syncpoint_index != 0,"missing syncpoint");
+        return dlaSuccess;
+    }
+
+    int wait(cudaStream_t s, uint32_t epoch) {
+        if (int rc = stream_status(s)) return rc;
+        require(ticket == epoch,"stale join");
+        control.io.wait(s,tiles*stripe,epoch);
+        check_cuda(cudaEventRecord(joined.event,s),"enqueue completion");
+        return dlaSuccess;
+    }
+
+    int done(bool block) {
+        auto rc = block ? cudaEventSynchronize(joined.event) : cudaEventQuery(joined.event);
+        if (rc == cudaErrorNotReady) return dlaErrorNotReady;
+        check_cuda(rc,"query completion");
+        require(control.io.observe(tiles*stripe)==ticket, "completion timestamp");
+        return dlaSuccess;
+    }
+};
+} // namespace
+} // namespace xdla
+
+using namespace xdla;
+
+extern "C" int xdla_alloc(void **out, void **device, size_t bytes) {
+    return protect([&] {
+        check_soc();
+        auto m = std::make_unique<Memory>(bytes);
+        *device = m->io.gpu();
+        *out = m.release();
+        return dlaSuccess;
+    });
+}
+extern "C" void xdla_free(void *m) { delete static_cast<Memory *>(m); }
+extern "C" int xdla_prepare(void **out, dlaModule_t mod, const dlaExecConfig *cfg, void *in,
+                            void *output, dlaResetView *view) {
+    return protect([&] {
+        auto q = std::make_unique<Run>(mod,*cfg,*static_cast<Memory *>(in),*static_cast<Memory *>(output));
+        *view = q->view;
+        *out = q.release();
+        return dlaSuccess;
+    });
+}
+extern "C" void xdla_release(void *q) { delete static_cast<Run *>(q); }
+extern "C" int xdla_record(void *q, cudaStream_t s, uint32_t ticket, unsigned flags) {
+    return protect([&]{return static_cast<Run *>(q)->record(s,ticket,flags);});
+}
+extern "C" int xdla_submit(void *q,uint32_t start,uint32_t count) {
+    return protect([&]{return static_cast<Run *>(q)->submit(start,count);});
+}
+extern "C" int xdla_wait(void *q,cudaStream_t s,uint32_t ticket) {
+    return protect([&]{return static_cast<Run *>(q)->wait(s,ticket);});
+}
+extern "C" int xdla_done(void *q,int block) {
+    return protect([&]{return static_cast<Run *>(q)->done(block != 0);});
+}

@@ -11,6 +11,9 @@ publish = false
 name = "tegra_dla"
 crate-type = ["staticlib", "rlib"]
 
+[features]
+runtime = []
+
 [dependencies]
 sha2 = "0.11"
 

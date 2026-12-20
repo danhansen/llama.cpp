@@ -1,0 +1,63 @@
+// Stream interface for the T194 Linux backend. See README.md for ownership.
+#ifndef TEGRA_DLA_H
+#define TEGRA_DLA_H
+#include "dla_module.h"
+#include <cuda_runtime_api.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct dlaBuffer *dlaBuffer_t;
+typedef struct dlaExec *dlaExec_t;
+
+// Each tile is one independent invocation. Each group is one kernel ioctl.
+// Tiles share a queue and may reuse the same scratch after completion.
+typedef struct dlaExecConfig {
+    uint32_t core;           // 0 or 1
+    uint32_t tiles;          // 1..64, contiguous CHW32 tensors
+    uint32_t groupSize;      // 1..16, last group may be smaller
+} dlaExecConfig;
+
+typedef struct dlaResetView {
+    void *dest;
+    const void *initial;
+    uint32_t bytes;
+    uint32_t stride;
+    uint32_t tiles;
+} dlaResetView;
+
+enum {
+    dlaDefault = 0,
+    dlaResetInProducer = 1   // producer has already restored every tile
+};
+
+// Allocations are GPU-mapped and compatible with both DLA queues. The
+// returned device pointer is borrowed. Do not free it with cudaFree.
+dlaError_t dlaMalloc(dlaBuffer_t *out, size_t bytes);
+dlaError_t dlaBufferGetDevicePointer(void **out, dlaBuffer_t memory);
+dlaError_t dlaFree(dlaBuffer_t memory);
+
+// One exec represents one reusable group of tensor slots on one core.
+// Exec creation retains the allocations and copies the module images.
+// Serialize host access to each exec. Distinct execs can run concurrently.
+dlaError_t dlaExecCreate(dlaExec_t *out, dlaModule_t module, const dlaExecConfig *config,
+                          dlaBuffer_t input, dlaBuffer_t output);
+dlaError_t dlaExecDestroy(dlaExec_t exec);
+dlaError_t dlaExecQuery(dlaExec_t exec);
+dlaError_t dlaExecSynchronize(dlaExec_t exec);
+
+// Enqueue on a nonblocking CUDA stream. The CPU submits the work. The GPU
+// waits for completion on the stream without a host relay.
+dlaError_t dlaLaunchAsync(dlaExec_t exec, cudaStream_t stream);
+
+// Optional split path. Record once on the producer stream. Submit one or
+// more whole groups on the host. Join once on the desired consumer stream.
+dlaError_t dlaExecGetResetView(dlaResetView *out, dlaExec_t exec);
+dlaError_t dlaExecRecordInput(dlaExec_t exec, cudaStream_t stream, unsigned flags);
+dlaError_t dlaExecSubmitNext(dlaExec_t exec);
+dlaError_t dlaExecSubmit(dlaExec_t exec);  // submit remaining groups
+dlaError_t dlaStreamWaitExec(cudaStream_t stream, dlaExec_t exec);
+#ifdef __cplusplus
+}
+#endif
+#endif

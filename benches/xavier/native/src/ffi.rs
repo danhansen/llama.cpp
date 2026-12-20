@@ -5,7 +5,7 @@ use std::ffi::{c_char, c_int};
 use std::{panic::catch_unwind, ptr, slice};
 
 pub struct Handle {
-    module: Module,
+    pub(crate) module: Module,
     fingerprint: [u8; 32],
 }
 
@@ -25,7 +25,7 @@ pub struct SegmentInfo {
     image: *const u8,
 }
 
-fn status(f: impl FnOnce() -> Result<()> + std::panic::UnwindSafe) -> c_int {
+pub(crate) fn status(f: impl FnOnce() -> Result<()> + std::panic::UnwindSafe) -> c_int {
     match catch_unwind(f) {
         Ok(Ok(())) => 0,
         Ok(Err(e)) => e as c_int,

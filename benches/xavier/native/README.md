@@ -21,3 +21,59 @@ The parser uses the [public NVDA schema](https://github.com/nvdla/sw/blob/79538b
 `inspect` prints a SHA-256 fingerprint over each ordered segment's size, memory domain, flags, dependency indicator and image length as five little-endian 32-bit words, followed by its initialized bytes. This lets callers compare emitted data across serializations. Check the input and output shapes separately. The fingerprint covers the materialized task, excluding unused container metadata. It does not authenticate the source. Only load trusted locally generated programs. The instruction and data buffers remain opaque, and their internal semantics are outside these checks.
 
 The tests use synthetic in-memory tables or a file supplied at invocation. No NVIDIA compiler output, model weights, firmware or driver headers are distributed here.
+
+## Streaming on Xavier
+
+The execution layer uses CUDA for GPU kernels, events and stream memory operations. It obtains DLA queues from the Tegra Linux driver. TensorRT and the NVIDIA DLA user libraries are absent at inference time. The tested programs still come from the NVIDIA Xavier compiler and require NVIDIA firmware. This is a research backend for trusted programs, tested under Linux on a T194 with 64 KiB pages and DLA firmware 1.2.0.
+
+The Rust scheduler retains both borrowed allocations, tracks the next group and prevents joining an incomplete launch. [The CUDA adapter](backend/platform.cu) builds task descriptors from the installed kernel headers and enqueues waits and writes. Pages are ordinary anonymous memory registered once with CUDA and imported into NvMap. The NvMap DMA-BUF is pinned to the DLA queue. No host loop forwards a completion from one device to the other.
+
+The board requires access to both the CUDA driver and the relevant `/dev/nvhost-ctrl-nvdla*` and `/dev/nvmap` devices. Supply a directory containing the board's `linux/nvmap.h`, `linux/nvhost_nvdla_ioctl.h` and `linux/nvdev_fence.h` under `TEGRA_UAPI`. Keep standard Linux system headers separate. The optional `NVTX_INCLUDE` enables per-engine submission ranges.
+
+```bash
+# On a host with the Rust AArch64 target
+cargo build --release --locked --features runtime --lib --target aarch64-unknown-linux-gnu
+# On the Jetson, point this at the transferred ARM64 archive.
+# Leave DLA_RUST_LIB unset to build the Rust part on the Jetson instead.
+export DLA_RUST_LIB=/path/to/libtegra_dla.a
+export TEGRA_UAPI=/path/to/tegra/include/uapi
+bash build.sh
+out/check /path/to/B65536-S4-L1.dla 0 1 1
+out/check /path/to/B65536-S4-L1.dla 1 5 2
+```
+
+Generate the fixture locally with the [round-trip builder](../DLA_ROUNDTRIP.md) using `compile 65536 4 1 B65536-S4-L1.dla`. The hardware test accepts fingerprints from the tested T194 builder only. Different compiler versions or schedules may produce a different fingerprint. The optional `B65536-S256-L2.dla` test requires working CVSRAM. CPU parsing does not exercise the driver.
+
+### A CUDA producer and consumer
+
+The C API is in [dla.h](include/dla.h). Check all return codes as in [the executable test](tests/check.cu). Create a module and a nonblocking CUDA stream in the same primary context used for setup. Allocate `input` and `output` with `dlaMalloc` and retrieve their GPU addresses with `dlaBufferGetDevicePointer`. One tile consumes and produces the byte counts returned by `dlaModuleGetInfo`.
+
+```cpp
+dlaExecConfig cfg{0, 4, 2};  // core 0, four tiles, two per submit
+dlaExec_t exec{};
+check(dlaExecCreate(&exec, module, &cfg, input, output));
+produce<<<grid, block, 0, stream>>>(x);
+check(dlaLaunchAsync(exec, stream));
+consume<<<grid, block, 0, stream>>>(y);
+check(cudaStreamSynchronize(stream));
+check(dlaExecDestroy(exec));
+```
+
+`dlaLaunchAsync` returns after host submission and insertion of the completion wait. The driver may itself wait for command acceptance or queue space. CUDA graph capture and default streams are unsupported. A device hang can stall a stream. Use an isolated development board and validated programs.
+
+Separate the producer and consumer when other GPU work can run independently. To submit groups alternately on the two cores, call `dlaExecSubmitNext` for each ready exec, or use `dlaExecSubmit` to issue all remaining groups. Do not overlap host calls on one exec. Different execs can be submitted from different host threads.
+
+```cpp
+check(dlaExecRecordInput(exec, producer, dlaDefault));
+check(dlaExecSubmitNext(exec));
+independent<<<grid, block, 0, other_stream>>>();
+check(dlaExecSubmit(exec));  // the second group
+check(dlaStreamWaitExec(consumer, exec));
+consume<<<grid, block, 0, consumer>>>(y);
+```
+
+Firmware modifies the dependency graph on every invocation. The default path restores it using a GPU kernel. To fuse restoration into the producer, obtain the `dlaResetView` with `dlaExecGetResetView` and call `dlaResetAt` from [dla_reset.cuh](include/dla_reset.cuh) over all indices below `dlaResetCount`. Then use `dlaResetInProducer` when recording the input. Do this only with the correct exec and complete coverage. Do not change other command data.
+
+Each tile has a fresh dependency image and a separate input and output slice. A chain of hardware semaphores orders reuse of scratch on each engine. The producer signals the first semaphore. The consumer waits on the final one. `dlaExecQuery` polls this join and `dlaExecSynchronize` waits for it. Neither covers later user kernels. Order all uses of a buffer before reuse, and synchronize those uses before releasing the final owner. The device pointers are borrowed. A handle passed to `dlaFree` is no longer valid, but a live exec retains the underlying storage.
+
+A failed submission can leave an unknown prefix accepted by the driver. Stop that process on a submission failure. The scheduler refuses to resubmit or release potentially active pins. Successful runs release them on `dlaExecDestroy`. If a join is still pending, synchronize and retry destruction.

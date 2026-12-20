@@ -30,3 +30,8 @@ fn check(condition: bool) -> Result<()> {
         Err(Error::Format)
     }
 }
+
+#[cfg(feature = "runtime")]
+mod runtime;
+#[cfg(any(test, feature = "runtime"))]
+mod schedule;
