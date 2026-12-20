@@ -252,6 +252,17 @@ extern "C" {
         uint32_t max_rows;
     };
     typedef int32_t (*ggml_backend_dev_attn_rows_t)(ggml_backend_dev_t device, const struct ggml_backend_attn_rows_params * params);
+    // Optional "ggml_backend_greedy_path_v1". For 1..32 rows of final
+    // F32 logits, follow unique maxima from row 0. A parent of -1 disables
+    // an edge (e.g. an end token). Otherwise 0 <= parent[i] < i. Earlier
+    // matching children win. Input arrays have one element per logit row
+    // and need only survive the call. On success the host output receives
+    // (row, token) int32 pairs, padded with (-1, -1), in stream order.
+    // An empty result requires the regular sampler and leaves features
+    // untouched. Otherwise optional F32 feature rows are compacted in
+    // place into path order with root padding. False queues no operation.
+    typedef bool (*ggml_backend_greedy_path_t)(ggml_backend_t backend, const struct ggml_tensor * logits,
+            const int32_t * parent, const int32_t * token, struct ggml_tensor * features, void * host_pairs);
     // Set the abort callback for the backend
     typedef void                         (*ggml_backend_set_abort_callback_t)(ggml_backend_t backend, ggml_abort_callback abort_callback, void * abort_callback_data);
     // Get a list of feature flags supported by the backend (returns a NULL-terminated array)

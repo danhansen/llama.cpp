@@ -7,6 +7,9 @@
 #include "ggml-cuda/common-context.cuh"
 #include "common-env.cuh"
 #include "sm72-arch.cuh"
+#if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#include "sm72-choice.cuh"
+#endif
 #include "sm72-dense.cuh"
 #include "sm72-rows.cuh"
 #include "ggml-cuda/common-launch.cuh"
@@ -4974,6 +4977,55 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
 }
 
 #if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+static bool ggml_cuda_greedy_path(ggml_backend_t backend, const ggml_tensor * logits,
+        const int32_t * parent, const int32_t * token, ggml_tensor * features, void * host_pairs) {
+    if (!backend || !ggml_backend_is_cuda(backend) || !logits || !parent || !token || !host_pairs) {
+        return false;
+    }
+    auto & ctx = *static_cast<ggml_backend_cuda_context *>(backend->context);
+    auto valid = [&](const ggml_tensor * t) {
+        return t->buffer && t->data && ggml_backend_buffer_is_cuda(t->buffer) &&
+               static_cast<ggml_backend_cuda_buffer_context *>(t->buffer->context)->device == ctx.device &&
+               t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) && ggml_is_matrix(t) &&
+               t->ne[0] > 0 && t->ne[0] <= INT32_MAX / sm72_choice::max_rows;
+    };
+    if (!sm72_compiled(ggml_cuda_info().devices[ctx.device].cc) || !valid(logits) ||
+            logits->ne[1] < 1 || logits->ne[1] > sm72_choice::max_rows ||
+            (features && (!valid(features) || features->ne[1] < logits->ne[1] ||
+                          features->buffer == logits->buffer || features->view_src))) {
+        return false;
+    }
+    using namespace sm72_choice;
+    tree plan{};
+    plan.rows = int(logits->ne[1]);
+    const int cols = int(logits->ne[0]);
+    for (int i = 0; i < plan.rows; ++i) {
+        if (parent[i] < -1 || parent[i] >= i ||
+                (parent[i] >= 0 && (token[i] < 0 || token[i] >= cols))) {
+            return false;
+        }
+        plan.parent[i] = parent[i];
+        plan.token[i] = token[i];
+    }
+    ggml_cuda_set_device(ctx.device);
+    const int groups = std::min(128, 512 / plan.rows);
+    const int width = features ? int(features->ne[0]) : 0;
+    auto * state = features ? static_cast<float *>(features->data) : nullptr;
+    const auto * scores = static_cast<const float *>(logits->data);
+    ggml_cuda_pool_alloc<pick> partial(ctx.pool(), plan.rows * groups);
+    ggml_cuda_pool_alloc<int2> output(ctx.pool(), plan.rows);
+    const auto stream = ctx.stream();
+    choice_scan<false, 128><<<dim3(groups, plan.rows), 128, 0, stream>>>(scores, cols, {}, partial.ptr);
+    CUDA_CHECK(cudaGetLastError());
+    choice_finish<128><<<width ? (width + 127)/128 : 1, 128, 0, stream>>>(
+            partial.ptr, groups, plan, output.ptr, state, state, width);
+    CUDA_CHECK(cudaGetLastError());
+    static_assert(sizeof(int2) == 2*sizeof(int32_t));
+    CUDA_CHECK(cudaMemcpyAsync(host_pairs, output.ptr, plan.rows*sizeof(int2), cudaMemcpyDeviceToHost, stream));
+    return true;
+}
+static_assert(std::is_same_v<decltype(&ggml_cuda_greedy_path), ggml_backend_greedy_path_t>);
+
 static bool ggml_cuda_sm72_replay_v1(ggml_backend_dev_t dev) {
     const auto * ctx = static_cast<const ggml_backend_cuda_device_context *>(dev->context);
     return ggml_cuda_info().devices[ctx->device].cc == 720;
@@ -5000,6 +5052,9 @@ static_assert(std::is_same_v<decltype(&ggml_cuda_attn_rows), ggml_backend_dev_at
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
 #if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (strcmp(name, "ggml_backend_greedy_path_v1") == 0) {
+        return (void *) ggml_cuda_greedy_path;
+    }
     if (strcmp(name, "ggml_backend_dev_attn_rows_v1") == 0) {
         return (void *) ggml_cuda_attn_rows;
     }
