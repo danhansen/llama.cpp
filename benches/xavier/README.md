@@ -18,15 +18,17 @@ bash benches/xavier/build.sh build
 
 Set `CUDA_HOME` to the toolkit directory. Set `NVTX_INCLUDE` to the directory containing `nvtx3` if these headers are installed separately.
 
-### Checking expert dispatch on the host
+### Checking expert and attention dispatch on the host
 
-The host checks exercise GGUF types, strides, alignment, tile capacity and policy masks without allocating GPU memory. Run `build/bin/check_moe_policy` after building the benchmarks. With a CPU-only build, compile just this check from the repository root.
+The host checks exercise GGUF types, strides, alignment, tile capacity and policy masks without allocating GPU memory. Run `build/bin/check_moe_policy` and `build/bin/check_attn_policy` after building the benchmarks. With a CPU-only build, compile both checks from the repository root.
 
 ```bash
 cmake --build build --target ggml-base
-c++ -std=c++17 -O2 -Iggml/include benches/xavier/check_moe_policy.cpp \
-    -Lbuild/bin -Wl,-rpath,"$PWD/build/bin" -lggml-base -o build/bin/check_moe_policy
-build/bin/check_moe_policy
+for unit in check_moe_policy check_attn_policy; do
+    c++ -std=c++17 -O2 -Iggml/include "benches/xavier/$unit.cpp" \
+        -Lbuild/bin -Wl,-rpath,"$PWD/build/bin" -lggml-base -o "build/bin/$unit"
+    "build/bin/$unit"
+done
 ```
 
 ### Scheduling routed experts
@@ -63,11 +65,13 @@ build/bin/attention_replay time "$samples"
 
 Repeat each timing run with `profile` in place of `time` under Nsight Systems. Use `--trace=cuda,nvtx --capture-range=cudaProfilerApi --capture-range-end=stop`. The tests label each case with an NVTX range. The default `GGML_CUDA_SM72_FLASH=3` enables both dense and indexed MMA. For the four-query indexed path, add 4 to alternate heads in launch order or 8 to round the upper bound to 256 instead of 32.
 
+For a single sequence with all layers on one SM72 GPU, the F16 head-256 policy uses a dense mask up to a padded KV extent of 10,240 for prompts and 3,072 for batches of up to eight tokens. Beyond these limits, four queries share a row list during prefill and small batches get one list per query. To test earlier crossovers set `GGML_CUDA_SM72_INDEX_PROMPT`, `GGML_CUDA_SM72_INDEX_DECODE` (one query) or `GGML_CUDA_SM72_INDEX_VERIFY` (two to eight queries) before startup. Each accepts multiples of 256 from 2,048 through its default. Compare both timing and model scores at the boundary because the order of floating point operations can change.
+
 The 32K, three-query index test took 96.35 microseconds before fusion and 9.16 after fusion on one Xavier. For 2,048 queries the same comparison took 5.86 and 1.18 milliseconds. These are list and mask construction times. Full request timings include model execution, row lookup, cache state and generation.
 
 ## Applying the kernels to another model
 
-The CUDA code dispatches on operators, data types, tensor dimensions and device capabilities. The Qwen4 graph builder still owns the indexed attention policy, Engram prefetch and draft vocabulary limit. Keep these choices local to the architecture. The grouped expert path uses the same kernels across compatible models.
+The CUDA code dispatches on operators, data types, tensor dimensions and device capabilities. The Qwen4 graph builder owns selection semantics, Engram prefetch and the draft vocabulary limit. The optional backend procedure `ggml_backend_dev_attn_rows_v1` recommends a mask or a row group size. The graph falls back to the generic row list if the procedure is absent or declines a shape. The grouped expert path uses the same kernels across compatible models.
 
 | Operation | Conditions on this branch |
 | --- | --- |

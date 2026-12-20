@@ -7,6 +7,7 @@
 #include "ggml-cuda/common-context.cuh"
 #include "common-env.cuh"
 #include "sm72-dense.cuh"
+#include "sm72-rows.cuh"
 #include "ggml-cuda/common-launch.cuh"
 #include "ggml-cuda/graph.cuh"
 #include "ggml-cuda/acc.cuh"
@@ -90,6 +91,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <type_traits>
 #include <unordered_set>
 #include <unordered_map>
 #include <cstdarg>
@@ -4975,11 +4977,27 @@ static bool ggml_cuda_sm72_replay_v1(ggml_backend_dev_t dev) {
     const auto * ctx = static_cast<const ggml_backend_cuda_device_context *>(dev->context);
     return ggml_cuda_info().devices[ctx->device].cc == 720;
 }
+
+static int32_t ggml_cuda_attn_rows(ggml_backend_dev_t dev, const ggml_backend_attn_rows_params * params) {
+    const auto * ctx = static_cast<const ggml_backend_cuda_device_context *>(dev->context);
+    static const sm72_attn_rows policy = [] {
+        sm72_attn_rows p;
+        p.prompt = p.threshold(ggml_cuda_env_int("GGML_CUDA_SM72_INDEX_PROMPT", p.prompt), p.prompt);
+        p.decode = p.threshold(ggml_cuda_env_int("GGML_CUDA_SM72_INDEX_DECODE", p.decode), p.decode);
+        p.verify = p.threshold(ggml_cuda_env_int("GGML_CUDA_SM72_INDEX_VERIFY", p.verify), p.verify);
+        return p;
+    }();
+    return policy.choose(ggml_cuda_info().devices[ctx->device].cc, *params);
+}
+static_assert(std::is_same_v<decltype(&ggml_cuda_attn_rows), ggml_backend_dev_attn_rows_t>);
 #endif
 
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
 #if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (strcmp(name, "ggml_backend_dev_attn_rows_v1") == 0) {
+        return (void *) ggml_cuda_attn_rows;
+    }
     if (strcmp(name, "ggml_cuda_sm72_replay_v1") == 0) {
         return (void *) ggml_cuda_sm72_replay_v1;
     }

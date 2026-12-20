@@ -1,5 +1,6 @@
 #include "models.h"
 #include "qwen4exp-ple.h"
+#include "llama-attn-rows.h"
 #include "llama-impl.h"
 #include "llama-text-hint.h"
 #include "llama-memory-hybrid-idx.h"
@@ -935,27 +936,13 @@ public:
         return n_group*GGML_PAD(n_sel, 256);
     }
 
-    // tokens per cell list, 0 for the n_kv-wide mask: flash attention reads only the listed rows, so the other
-    // sequences of a unified cache cost nothing
-    // with few tokens per sequence (decode, drafts) each token has its own list, a prompt shares one list per 8 tokens,
-    // the query tile of the flash attention kernels
-    // Qwen4 on Xavier: the dense top-k mask avoids row-list traffic near
-    // the beginning of a single sequence. Use the current padded K/V extent,
-    // including the ubatch, for both construction and graph reuse. The full
-    // 32K reserve graph and the capability probe still see the indexed path.
-    static uint32_t sel_group(const llama_cparams & cparams, const llama_ubatch & ubatch, uint32_t n_kv) {
+    // Construct and reuse the graph with the same padded K/V extent.
+    // The backend may prefer a dense mask near the beginning of a sequence.
+    uint32_t sel_group(const llama_cparams & cparams, const llama_ubatch & ubatch, uint32_t n_kv) const {
         if (!cparams.flash_attn || !cparams.fused_kv_rows || !cparams.fused_top_k_mask) {
             return 0;
         }
-        const bool small = ubatch.n_tokens <= 8*ubatch.n_seqs_unq && ubatch.n_tokens <= 64;
-        if (ubatch.n_seqs_unq == 1 && !cparams.auto_fkvr) {
-            const uint32_t threshold = small ? 3072 : 10240;
-            if (n_kv <= threshold) return 0;
-        }
-        // The SM72 head-256 tile consumes at most four query rows.
-        // A smaller union avoids loading keys used only by another tile.
-        if (ubatch.n_seqs_unq == 1 && !small) return 4;
-        return small ? 1 : 8;
+        return rows.group(ubatch.n_tokens, ubatch.n_seqs_unq, n_kv, cparams.auto_fkvr);
     }
 
     ggml_tensor * k_idxs        = nullptr; // I64 [n_tokens]
@@ -973,6 +960,7 @@ public:
     uint32_t n_new = 0; // padded to a stable bound, never below 1
     uint32_t n_sel = 0;
     uint32_t n_kv  = 0;
+    llm_attn_rows rows;
     uint32_t n_group = 0; // see sel_group
     ggml_tensor * all_mask = nullptr; // graph-local, never shared between ubatches
 };
@@ -1006,7 +994,23 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     inp->n_new = mctx_hyb->get_n_kpool_new();
     // the top blocks plus the tail
     inp->n_sel = kpool*std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool) + kpool - 1;
-    inp->n_group = llm_graph_input_kpool::sel_group(cparams, ubatch, inp->n_kv);
+    // The shared list must suit every indexed layer. Only ask a single
+    // fully offloaded device for a recommendation. A mixed placement
+    // keeps the generic graph and its normal support checks.
+    if (cparams.flash_attn && cparams.fused_kv_rows && cparams.fused_top_k_mask &&
+        cparams.offload_kqv && model.n_devices() == 1 && model.n_gpu_layers() >= hparams.n_layer_all) {
+        const auto * kv = mctx_hyb->get_attn();
+        ggml_backend_attn_rows_params shape = {};
+        shape.type_k    = kv->type_k();
+        shape.type_v    = kv->type_v();
+        shape.d_k       = hparams.n_embd_head_k();
+        shape.d_v       = hparams.n_embd_head_v();
+        shape.n_head    = hparams.n_head();
+        shape.n_head_kv = hparams.n_head_kv();
+        shape.max_rows  = hparams.indexer_top_k + kpool - 1;
+        inp->rows.bind(model.dev_layer(0), shape);
+    }
+    inp->n_group = inp->sel_group(cparams, ubatch, inp->n_kv);
 
     inp->new_pool_idxs = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, inp->n_new);
     ggml_set_input(inp->new_pool_idxs);
