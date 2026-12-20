@@ -203,10 +203,12 @@ int main(int argc,char ** argv) try {
         // split in the middle of a mask word. Exercise wraps, padded query
         // tiles, sibling branches and the next KV pad beyond 400 Ki tokens.
         cases.clear();
-        for (int kv : {32768, 33024, 65536, 65792, 262144, 409600, 409856}) {
+        for (int kv : {32768, 33024, 65536, 65792, 131072, 131584, 262144, 409600, 409856}) {
             cases.push_back({128, kv, 0});
             cases.push_back({16, kv, 0, 4});
         }
+        cases.push_back({129, 131072, 2048, 1});
+        cases.push_back({16, 131584, 2048, 5});
         cases.push_back({129, 262144, 2048, 3});
         cases.push_back({16, 65792, 2048, 2});
         cases.push_back({129, 409600, 2048, 1});
