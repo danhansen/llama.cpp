@@ -40,6 +40,12 @@ For a corrected dense matrix with a contiguous destination, phase 0 may return a
 
 One useful case is an independent projection submitted earlier while the GPU processes another branch of the graph. Keep the result in separate storage until the destination becomes live. Validate the exact producer, input, stream, output and position within the layer sequence before joining. A shared shape alone is insufficient. The consumer must observe the result on the supplied CUDA stream.
 
+### Folding a pending projection into a sigmoid product
+
+An opt-in `sm72_product_register` callback can replace a matrix multiplication followed by a sigmoid and a multiply with one final kernel. It is intended for a pending projection with a second live branch. The callback receives the stream, the matrix node, the other input of the product and the final output. A false return must leave all state untouched. Return true only after arranging the final writes on the supplied stream. If the pattern cannot be fused, the normal dense hook must still be able to consume the pending result.
+
+The CUDA dispatcher requires single-use intermediates, a contiguous aligned FP32 result, matching elementwise shapes, valid memory lifetimes and an uncaptured stream. An exact in-place multiply can read each other operand before storing to its own element. A partially overlapping input is unsafe. Check the graph’s use counts, actual CUDA grids and every output against separate execution. Match the original sigmoid math mode independently of the rounding used for integer packing and rescaling.
+
 ## Deciding how often to cross between devices
 
 Use two measurements. A dependent request measures the time from producing the input to reading the result. A queued list measures the cost per item when the engine can stay busy. Compare the *same* list size, tensor, clock policy and number of host submitters. The [comparison tool](native/tests/compare.cu) includes separate producer events, fused dependency reset and a second host submitter.

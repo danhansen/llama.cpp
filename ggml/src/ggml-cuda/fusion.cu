@@ -2355,10 +2355,55 @@ static int sm72_try_gdn_final(ggml_backend_cuda_context *ctx,ggml_cgraph *g,int 
 #if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 extern bool sm72_vision_ffn(ggml_backend_cuda_context &,ggml_tensor *,ggml_tensor *,ggml_tensor *);
 extern bool sm72_vision_split(ggml_backend_cuda_context &,ggml_tensor *,ggml_tensor *,ggml_tensor *,ggml_tensor *);
+
+// An external projection may have been submitted earlier in the graph.
+// A provider may consume the pending result directly in the product if
+// neither intermediate has any other reader. A decline has no side effects.
+using sm72_product_cb = bool (*)(cudaStream_t, ggml_tensor *, const ggml_tensor *, ggml_tensor *);
+static thread_local sm72_product_cb sm72_product_hook = nullptr;
+extern "C" __attribute__((visibility("default"))) void sm72_product_register(sm72_product_cb cb) {
+    sm72_product_hook = cb;
+}
+
+static bool sm72_try_product(ggml_backend_cuda_context & ctx, ggml_cgraph * graph, int i) {
+    if (!sm72_product_hook || i + 2 >= graph->n_nodes || graph->nodes[i]->op != GGML_OP_MUL_MAT ||
+        graph->nodes[i+1]->op != GGML_OP_UNARY || graph->nodes[i+2]->op != GGML_OP_MUL ||
+        ggml_cuda_info().devices[ctx.device].cc != 720) {
+        return false;
+    }
+    ggml_tensor * mm  = graph->nodes[i];
+    ggml_tensor * sig = graph->nodes[i+1];
+    ggml_tensor * dst = graph->nodes[i+2];
+    const ggml_tensor * x = dst->src[0] == sig ? dst->src[1] : dst->src[0];
+    if (ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID || sig->src[0] != mm ||
+        (dst->src[0] != sig && dst->src[1] != sig) || !x || x == sig || x == mm ||
+        ggml_get_src_scale(mm, 0) || !ggml_can_fuse(graph, i, {GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_MUL}) ||
+        !ggml_cuda_can_fuse(graph, i+1, {GGML_OP_UNARY, GGML_OP_MUL}, {GGML_UNARY_OP_SIGMOID})) {
+        return false;
+    }
+    for (const ggml_tensor * t : { (const ggml_tensor *) mm, (const ggml_tensor *) sig, x, (const ggml_tensor *) dst }) {
+        if (t->type != GGML_TYPE_F32 || !t->data || !ggml_is_contiguous(t) || !ggml_are_same_shape(t, mm) ||
+            (uintptr_t(t->data) & 15)) {
+            return false;
+        }
+    }
+    int out[] = {i+2};
+    // Exact in-place multiplication is safe. Partial overlap is not.
+    const ggml_tensor * alias = (x->data == dst->data) ? x : nullptr;
+    if (!ggml_cuda_check_fusion_memory_ranges(graph, i, 3, out, 1, alias, true)) {
+        return false;
+    }
+    cudaStreamCaptureStatus status;
+    CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &status));
+    return status == cudaStreamCaptureStatusNone && sm72_product_hook(ctx.stream(), mm, x, dst);
+}
 #endif
 
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
 #if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (sm72_try_product(*cuda_ctx, cgraph, i)) {
+        return 2;
+    }
     static const bool sm72_image_gelu=getenv("GGML_CUDA_SM72_VISION_GELU") &&
                                       atoi(getenv("GGML_CUDA_SM72_VISION_GELU"))==1;
     if (sm72_image_gelu && i+3 < cgraph->n_nodes && cgraph->nodes[i]->op == GGML_OP_MUL_MAT &&
