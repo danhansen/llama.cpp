@@ -1,4 +1,5 @@
 #include "sampling-unique.h"
+#include "../src/llama-greedy.h"
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
 #include "gguf.h"
@@ -6,6 +7,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <random>
 
 static void test_unique_choice() {
@@ -83,6 +85,14 @@ static void test_sampler_state() {
     ggml_backend_dev_t devices[] = { nullptr };
     mp.devices = devices;
     auto zero = [](ggml_tensor * tensor, void *) {
+        // A metadata-only model also instantiates the optional RoPE
+        // divisors. Zero factors would poison the tiny decoder with NaNs.
+        if (std::strstr(tensor->name, "rope_freqs")) {
+            GGML_ASSERT(tensor->type == GGML_TYPE_F32);
+            std::vector<float> factors(ggml_nelements(tensor), 1.f);
+            ggml_backend_tensor_set(tensor, factors.data(), 0, ggml_nbytes(tensor));
+            return;
+        }
         ggml_backend_tensor_memset(tensor, 0, 0, ggml_nbytes(tensor));
     };
     llama_model_ptr model(llama_model_init_from_user(meta.get(), zero, nullptr, mp));
@@ -172,9 +182,66 @@ static void test_sampler_state() {
         GGML_ASSERT(saved->size == 2 && saved->selected == selected);
         GGML_ASSERT(saved->data[selected].id == filtered && saved->data[1].id == 10);
     }
+
+    // The optional procedure is absent on the CPU. Reusing a request
+    // must clear old decisions and preserve ordinary output rows.
+    llama_greedy_path path{};
+    path.rows = 2;
+    path.parent[0] = -1;
+    path.parent[1] = 0;
+    path.token[1] = 4;
+    path.count = 2;
+    path.submitted = true;
+    common_batch next(ctx.get());
+    next.add(3, 1, 0, true);
+    next.add(4, 2, 0, true);
+    GGML_ASSERT(llama_decode_greedy_path(ctx.get(), next.get(), &path) == 0);
+    GGML_ASSERT(!path.submitted && path.count == 0);
+    for (int i = 0; i < 2; ++i) {
+        const float * scores = llama_get_logits_ith(ctx.get(), i);
+        GGML_ASSERT(scores && std::all_of(scores, scores+64, [](float s) { return s == 0.f; }));
+    }
+    // A later normal decode must use the same public output API.
+    next.clear();
+    next.add(5, 3, 0, true);
+    GGML_ASSERT(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, next.get()) == 0);
+    GGML_ASSERT(llama_get_logits_ith(ctx.get(), 0));
+}
+
+static void test_path() {
+    llama_greedy_path path{};
+    path.rows = 4;
+    path.parent[0] = -1;
+    path.parent[1] = 0;
+    path.parent[2] = 0;
+    path.parent[3] = 2;
+    path.token[1] = 3;
+    path.token[2] = 4;
+    path.token[3] = 5;
+    for (auto & step : path.accepted) {
+        step = { -1, -1 };
+    }
+    GGML_ASSERT(path.valid(64));
+    path.count = 3;
+    path.accepted[0] = { 0, 4 };
+    path.accepted[1] = { 2, 5 };
+    path.accepted[2] = { 3, 63 };
+    GGML_ASSERT(path.valid(64));
+    GGML_ASSERT(!path.valid(63));
+    path.parent[3] = -1;
+    GGML_ASSERT(!path.valid(64));
+    path.count = 2;
+    GGML_ASSERT(!path.valid(64)); // stale tail
+    path.accepted[2] = { -1, -1 };
+    GGML_ASSERT(path.valid(64));
+    for (int r : {-1, 0, 1, 3, 4}) {
+        path.accepted[1].row = r;
+        GGML_ASSERT(!path.valid(64));
+    }
 }
 
 int main(void) {
+    test_path();
     test_unique_choice();
     llama_backend_init();
     test_sampler_state();

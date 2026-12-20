@@ -1,5 +1,6 @@
 #include "llama-context.h"
 #include "llama-replay.h"
+#include "llama-greedy.h"
 
 #include "ggml.h"
 #include "llama-arch.h"
@@ -2473,10 +2474,38 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
     return false; // all sequences use backend sampling
 }
 
-int llama_context::decode(const llama_batch_ext & batch_inp) {
+// The output allocation already contains room for all scores, and is
+// normally page-locked. Use its beginning as transfer space for compact
+// decisions. A miss restores normal logits before returning to the caller.
+static bool llama_queue_greedy_path(llama_greedy_path & path, ggml_backend_t backend,
+        const ggml_tensor * scores, const llama_ubatch & ubatch, ggml_tensor * features,
+        int64_t n_vocab, void * host_pairs) {
+    if (path.rows < 1 || path.rows > path.limit || path.rows != int(ubatch.n_tokens) ||
+            !ubatch.data || ubatch.data->batch_idxs.size() != ubatch.n_tokens ||
+            scores->ne[0] != n_vocab || n_vocab < 2 || scores->ne[1] != path.rows ||
+            (path.gather && !features)) {
+        return false;
+    }
+    for (int i = 0; i < path.rows; ++i) {
+        if (ubatch.data->batch_idxs[i] != i) {
+            return false;
+        }
+    }
+    auto dev = ggml_backend_get_device(backend);
+    auto reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    auto submit = reg ? reinterpret_cast<ggml_backend_greedy_path_t>(
+            ggml_backend_reg_get_proc_address(reg, "ggml_backend_greedy_path_v1")) : nullptr;
+    return submit && submit(backend, scores, path.parent, path.token, path.gather ? features : nullptr, host_pairs);
+}
+
+int llama_context::decode(const llama_batch_ext & batch_inp, llama_greedy_path * path) {
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
-        return encode(batch_inp);
+        const int ret = encode(batch_inp);
+        if (!ret && path) {
+            synchronize();
+        }
+        return ret;
     }
 
     if (batch_inp.tokens.empty()) {
@@ -2664,6 +2693,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         llama_sampler_backend_begin(entry.second);
     }
 
+    // Retain the live tensor only within this decode. A successful path
+    // cannot span multiple microbatches or require row permutations.
+    ggml_backend_t path_backend = nullptr;
+    ggml_tensor * path_logits = nullptr;
+
     int64_t n_outputs_prev = 0;
     int64_t n_tokens_prev  = 0;
 
@@ -2781,7 +2815,17 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             if (n_outputs) {
                 GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
                 GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
-                ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
+                if (path && !has_samplers && !cparams.embeddings &&
+                        n_tokens_prev == 0 && n_outputs_prev == 0 &&
+                        n_outputs_all == n_tokens_all && n_outputs == n_outputs_all &&
+                        (!path->gather || layer_inp_backend == backend_res) &&
+                        llama_queue_greedy_path(*path, backend_res, t_logits, ubatch,
+                                                layer_inp_dev, n_vocab, logits_out)) {
+                    path_backend = backend_res;
+                    path_logits = t_logits;
+                } else {
+                    ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
+                }
             }
         }
 
@@ -2966,10 +3010,38 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
     }
 
-    // wait for the computation to finish (automatically done when obtaining the model output)
-    //synchronize();
-
+    if (path) {
+        // One completion boundary for the batch, regardless of accepted length.
+        synchronize();
+        if (path_backend) {
+            GGML_ASSERT(output_swaps.empty() && n_outputs == uint32_t(path->rows));
+            static_assert(sizeof(llama_greedy_path::step) == 2*sizeof(int32_t));
+            path->submitted = true;
+            std::memcpy(path->accepted, logits.data, n_outputs*sizeof(llama_greedy_path::step));
+            while (path->count < path->rows && path->accepted[path->count].row >= 0) {
+                ++path->count;
+            }
+            GGML_ASSERT(path->valid(n_vocab));
+            if (!path->count || path->check) {
+                ggml_backend_tensor_get_async(path_backend, path_logits, logits.data, 0, n_outputs*n_vocab*sizeof(float));
+                ggml_backend_synchronize(path_backend);
+            } else {
+                // No public score getter should see row IDs or stale scores.
+                // output_reserve rebinds the allocation on the next call.
+                logits = { nullptr, 0 };
+            }
+        }
+    }
     return 0;
+}
+
+int32_t llama_decode_greedy_path(llama_context * ctx, const llama_batch_ext * batch, llama_greedy_path * path) {
+    if (!path || !ctx || !batch) {
+        return -1;
+    }
+    path->submitted = false;
+    path->count = 0;
+    return ctx->decode(*batch, path);
 }
 
 //

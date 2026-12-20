@@ -17,6 +17,7 @@
 #include <vector>
 
 struct llama_model;
+struct llama_greedy_path;
 class llama_batch_allocr;
 class llama_moe_cache;
 
@@ -165,7 +166,7 @@ struct llama_context {
                        ggml_status & ret);
 
     int encode(const llama_batch_ext & batch_inp);
-    int decode(const llama_batch_ext & batch_inp);
+    int decode(const llama_batch_ext & batch_inp, llama_greedy_path * path = nullptr);
 
     // compat version
     int encode(const llama_batch & batch_inp);
