@@ -4995,6 +4995,23 @@ static bool ggml_cuda_f32_rows(const ggml_tensor * t, int device, int64_t rows) 
            size_t(t->ne[0]) * rows <= (t->buffer->size - offset)/sizeof(float);
 }
 
+// Prepare all possible predecessor distributions before the dependent
+// traversal. Both temporary buffers are reused in stream order.
+template<int K>
+static void ggml_cuda_draft_choices(ggml_backend_cuda_context & ctx, const float * scores, int stride, int rows,
+        int anchor, int vocab, int leaves, double temperature, double bias, sm72_proposal::row * tree) {
+    using namespace sm72_proposal;
+    const int count = (rows - 1)*K;
+    const auto stream = ctx.stream();
+    ggml_cuda_pool_alloc<transition> choices(ctx.pool(), count*K);
+    ggml_cuda_pool_alloc<normalizer> norms(ctx.pool(), count);
+    proposal_prepare<K><<<(count*K + 127)/128, 128, 0, stream>>>(
+            scores, stride, rows, vocab, temperature, choices.ptr, norms.ptr);
+    CUDA_CHECK(cudaGetLastError());
+    proposal_walk<K><<<1, 32, 0, stream>>>(choices.ptr, norms.ptr, rows, anchor, leaves, bias, tree);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 static bool ggml_cuda_draft_tree(ggml_backend_t backend, const ggml_tensor * lattice, int32_t k,
         int32_t anchor, int32_t vocab, int32_t leaves, double temperature, double bias, void * host_rows) {
     if (!backend || !ggml_backend_is_cuda(backend) || !lattice || !host_rows ||
@@ -5023,12 +5040,8 @@ static bool ggml_cuda_draft_tree(ggml_backend_t backend, const ggml_tensor * lat
     const int rows = int(lattice->ne[1]);
     const float * scores = static_cast<const float *>(lattice->data);
     ggml_cuda_pool_alloc<row> tree(ctx.pool(), rows);
-    if (k == 16) {
-        proposal_select<16, 16><<<1, 256, 0, stream>>>(scores, stride, rows, anchor, vocab, leaves, temperature, bias, tree.ptr);
-    } else {
-        proposal_select<8, 16><<<1, 128, 0, stream>>>(scores, stride, rows, anchor, vocab, leaves, temperature, bias, tree.ptr);
-    }
-    CUDA_CHECK(cudaGetLastError());
+    const auto launch = k == 16 ? ggml_cuda_draft_choices<16> : ggml_cuda_draft_choices<8>;
+    launch(ctx, scores, stride, rows, anchor, vocab, leaves, temperature, bias, tree.ptr);
     static_assert(sizeof(row) == 7*sizeof(int32_t));
     CUDA_CHECK(cudaMemcpyAsync(host_rows, tree.ptr, rows*sizeof(row), cudaMemcpyDeviceToHost, stream));
     return true;
