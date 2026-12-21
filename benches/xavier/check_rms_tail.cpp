@@ -143,11 +143,17 @@ size_t exercise(ggml_backend_t gpu, ggml_backend_t cpu, FILE * out, int k, int n
     check(sched && ggml_backend_sched_alloc_graph(sched, graph), "scheduler");
     check(ggml_backend_sched_get_n_splits(sched)==1 && ggml_backend_sched_get_tensor_backend(sched,act)==gpu,
           "unexpected split");
-    if (!sigmoid) check(act->extra, "no conversion scratch");
+    // Individual live ranges can overlap. Query the scheduler for this
+    // graph's device workspace instead of summing all the temporary views.
+    const size_t workspace = ggml_backend_sched_get_buffer_size(sched, gpu);
+    const auto * scratch = static_cast<const ggml_tensor *>(act->extra);
+    check(!scratch || (scratch->type == GGML_TYPE_I8 && scratch->extra == act), "unexpected scratch owner");
+    std::printf("k=%d n=%d pair=%d mixed=%d scratch=%zu workspace=%zu\n",
+                k, n, int(pair), int(mixed), scratch ? ggml_nbytes(scratch) : size_t(0), workspace);
+    if (!sigmoid) check(scratch, "no conversion scratch");
     if (mode == fixture::compact_gate) {
         // Capacity is fixed across batches, including the 128-row fallback.
         // Each row has k INT8 codes, a scale, 64 (index,value) pairs and a count.
-        const auto * scratch = static_cast<const ggml_tensor *>(act->extra);
         const size_t row = k + sizeof(float) + 64*(sizeof(int32_t)+sizeof(float)) + sizeof(int32_t);
         check(scratch && scratch->type == GGML_TYPE_I8 && ggml_nbytes(scratch) == 2048*row,
               "expected one corrected gate view");

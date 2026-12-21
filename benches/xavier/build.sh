@@ -8,6 +8,7 @@ include=${NVTX_INCLUDE:-$cuda/include}
 flags=(-O3 -std=c++17 -Iggml/include -Iinclude -I"$cuda/include" -I"$include")
 libs=(-L"$bin" -Wl,-rpath,"$bin" -L"$cuda/lib64" -lggml-cuda -lggml-base -lcudart -ldl)
 bash benches/xavier/check_host.sh "${1:-build}" --build-only
+"${CXX:-g++}" "${flags[@]}" benches/xavier/check_rms_tail.cpp "${libs[@]}" -lggml-cpu -lggml -o "$bin/check_rms_tail"
 for unit in generic_loss score_windows score_tail; do
     "${CXX:-g++}" "${flags[@]}" -fopenmp "benches/xavier/$unit.cpp" "${libs[@]}" -lllama -lggml -o "$bin/$unit"
 done

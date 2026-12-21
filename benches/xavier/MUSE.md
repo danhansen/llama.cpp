@@ -598,6 +598,8 @@ GGML_CUDA_SM72_LT8_GATE_PACK=1 build/bin/check_rms_tail "$results/gate-fused.f32
 cmp "$results/gate-base.f32" "$results/gate-fused.f32"
 ```
 
+Each case reports scratch bytes for the selected tensor and total device workspace reserved by its scheduler. Compare the workspace for matching cases. Reuse of memory between operations can make the change in peak memory smaller than the reduction in scratch.
+
 The test covers both multiply orders, an unchanged 128-row fallback, mixed ordinary and corrected readers, changing inputs, 129-row partial blocks and 2,048-row prefill. In a profile verify that `sm72_sigmoid_pack` appears only at or above the configured minimum. The `--gate-compact` check also requires exactly one corrected view per fixture. To test the fallback, disable `GGML_CUDA_CONVERT_SCRATCH` and compare again with `--gate`.
 
 ### Wide prompt precision with constant decode settings
