@@ -263,7 +263,49 @@ static void trace_stages(pass p, int sms, cudaStream_t s, const result & expecte
     }
 }
 
+// Compare the first causal row at the same launch shape. Changing the
+// suffix must not affect that row, even when all paths share a bug. Keep
+// only one KV row per plane so this check does not duplicate the history.
+struct suffix_check {
+    std::vector<float> logits;
+    std::vector<half> first_kv;
+
+    void read(pass p) {
+        logits.resize(size_t(p.rows)*vocab);
+        first_kv.resize(2*layers*kv);
+        gpu(cudaMemcpy(logits.data(),p.tmp->logits,logits.size()*sizeof(float),cudaMemcpyDeviceToHost));
+        gpu(cudaMemcpy2D(first_kv.data(),kv*sizeof(half),p.cache+size_t(p.position)*kv,
+                         size_t(p.capacity)*kv*sizeof(half),kv*sizeof(half),2*layers,cudaMemcpyDeviceToHost));
+        require(std::all_of(logits.begin(),logits.end(),[](float x){ return std::isfinite(x); }),
+                "nonfinite changed-suffix scores");
+    }
+
+    void verify(pass p, const result & original) const {
+        require(original.logits.size()==logits.size() && p.rows>1,"suffix extent");
+        require(!memcmp(original.logits.data(),logits.data(),vocab*sizeof(float)),"suffix changed first logits");
+        require(memcmp(original.logits.data()+vocab,logits.data()+vocab,(logits.size()-vocab)*sizeof(float)),
+                "changed suffix had no effect");
+        for (int i = 0; i < 2*layers; ++i) {
+            const size_t offset = (size_t(i)*p.capacity+p.position)*kv*sizeof(half);
+            if (memcmp(original.history.data()+offset,first_kv.data()+i*kv,kv*sizeof(half))) {
+                throw std::runtime_error("suffix changed first KV at plane "+std::to_string(i));
+            }
+        }
+    }
+};
+
 static void study(pass p, int sms, bool profile, cudaStream_t s, const std::string & output) {
+    // Capture a stable address and change its contents, leaving the
+    // caller's real token sequence untouched.
+    allocations inputs;
+    std::vector<int> original(p.rows);
+    gpu(cudaMemcpy(original.data(),p.ids,p.rows*sizeof(int),cudaMemcpyDeviceToHost));
+    auto altered = original;
+    for (int i = 1; i < p.rows; ++i) {
+        altered[i] = (original[i]+i)%vocab;
+    }
+    int * ids = inputs.upload(original.data(),original.size());
+    p.ids = ids;
     layer weights[layers];
     gpu(cudaMemcpy(weights,p.net.weights,sizeof(weights),cudaMemcpyDeviceToHost));
     const auto best = make_mega<3>("mega3",sms);
@@ -282,12 +324,25 @@ static void study(pass p, int sms, bool profile, cudaStream_t s, const std::stri
     for (const auto & v : cases) {
         fprintf(stderr,"check rows=%d path=%s grid=%d registers=%d local=%d\n",
                 p.rows,v.name,v.grid,v.registers,v.local);
-        gpu(cudaMemsetAsync(p.tmp,0,sizeof(scratch),s));
-        gpu(cudaMemsetAsync(p.tmp->logits,0xff,sizeof(p.tmp->logits),s));
-        gpu(cudaMemcpyAsync(p.cache,prefix.data(),prefix.size(),cudaMemcpyHostToDevice,s));
-        v.launch(p,s);
-        gpu(cudaStreamSynchronize(s));
+        const auto replay = [&](const std::vector<int> & tokens) {
+            gpu(cudaMemcpyAsync(ids,tokens.data(),p.rows*sizeof(int),cudaMemcpyHostToDevice,s));
+            gpu(cudaMemsetAsync(p.tmp,0,sizeof(scratch),s));
+            gpu(cudaMemsetAsync(p.tmp->logits,0xff,sizeof(p.tmp->logits),s));
+            gpu(cudaMemcpyAsync(p.cache,prefix.data(),prefix.size(),cudaMemcpyHostToDevice,s));
+            v.launch(p,s);
+            gpu(cudaStreamSynchronize(s));
+        };
+        suffix_check suffix;
+        if (p.rows > 1) {
+            replay(altered);
+            suffix.read(p);
+        }
+        replay(original);
         auto current = read_back(p,prefix);
+        if (p.rows > 1) {
+            suffix.verify(p,current);
+            fprintf(stderr,"causal rows=%d path=%s first_logits=%d kv_planes=%d\n",p.rows,v.name,vocab,2*layers);
+        }
         if (expected.ids.empty()) {
             expected = std::move(current);
         } else {
