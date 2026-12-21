@@ -17,10 +17,11 @@ constexpr int vocab = 202048;
 constexpr int width = 16;
 constexpr int window = 2048;
 #ifndef XAVIER_MEGA_STRIPES
-#    define XAVIER_MEGA_STRIPES 4
+#    define XAVIER_MEGA_STRIPES 0
 #endif
 constexpr int stripes = XAVIER_MEGA_STRIPES;
-static_assert(stripes == 1 || stripes == 2 || stripes == 4 || stripes == 8);
+constexpr int slices = 48;
+static_assert(stripes == 0 || stripes == 1 || stripes == 2 || stripes == 4 || stripes == 8);
 
 struct layer {
     const uint4 * q;
@@ -50,7 +51,7 @@ struct model {
     float eps;
 };
 
-struct alignas(16) scratch {
+struct alignas(32) scratch {
     float residual[width*hidden];
     float projected[width*hidden];
     float norm[width*hidden];
@@ -63,6 +64,9 @@ struct alignas(16) scratch {
     sm72_dense_inputs packed[expanded/256];
     float logits[width*vocab];
     int best[width];
+    alignas(32) half query[width*channels];
+    alignas(32) float partials[slices*channels];
+    float2 statistics[slices*heads];
 };
 
 struct pass {
@@ -170,11 +174,167 @@ static __device__ __forceinline__ void prepare(pass p, int il) {
     }
 }
 
+#endif
+
+// One warp owns sixteen GQA heads for one row and a contiguous slice of
+// the key history. The local FP32 numerator, maximum and denominator are
+// merged by the activation packer. No assumption about the accumulator
+// layout is required: a scale fragment is loaded via the same WMMA API.
+static __host__ __device__ __forceinline__ int parts(int n) { return slices/n; }
+
+struct alignas(32) tile_space {
+    float score[16*16];
+    half weight[16*16];
+};
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 720
+template<int W>
+static __device__ __forceinline__ void tile_attention(pass p, int il) {
+    using namespace nvcuda::wmma;
+    using acc = fragment<accumulator,16,16,16,float>;
+    using Q = fragment<matrix_a,16,16,16,half,row_major>;
+    using K = fragment<matrix_b,16,16,16,half,col_major>;
+    using P = fragment<matrix_a,16,16,16,half,col_major>;
+    using V = fragment<matrix_b,16,16,16,half,row_major>;
+    static_assert(heads == kv_heads*16 && head_dim == 128);
+    __shared__ tile_space tiles[W];
+    auto & sm = tiles[threadIdx.y];
+    auto * t = p.tmp;
+    const int count = parts(p.rows);
+    const int lane = lane_id();
+    const int row = lane%16;
+    for (int id = warp_id(); id < p.rows*kv_heads*count; id += warps()) {
+        const int r = id%p.rows;
+        const int group = id/p.rows%kv_heads;
+        const int slice = id/(p.rows*kv_heads);
+        const int pos = p.position+r;
+        const int first = il%4 == 3 ? 0 : max(0,pos-window+1);
+        const int chunks = pos/16 - first/16 + 1;
+        const int begin = first/16 + chunks*slice/count;
+        const int end = first/16 + chunks*(slice+1)/count;
+        const int qbase = (r*heads+16*group)*head_dim;
+        const half * q = t->query+qbase;
+        const half * bk = p.cache+il*2*p.capacity*kv+group*head_dim;
+        const half * bv = bk+p.capacity*kv;
+        acc numerator[8];
+#pragma unroll
+        for (int z = 0; z < 8; ++z) {
+            fill_fragment(numerator[z],0.f);
+        }
+        float m = -FLT_MAX;
+        float l = 0.f;
+#pragma unroll 1
+        for (int tile = begin; tile < end; ++tile) {
+            acc product;
+            fill_fragment(product,0.f);
+#pragma unroll
+            for (int z = 0; z < 8; ++z) {
+                Q qv;
+                K k;
+                load_matrix_sync(qv,q+16*z,head_dim);
+                load_matrix_sync(k,bk+tile*16*kv+16*z,kv);
+                mma_sync(product,qv,k,product);
+            }
+            store_matrix_sync(sm.score,product,16,mem_col_major);
+            __syncwarp();
+            float logits[8];
+            float peak = m;
+#pragma unroll
+            for (int z = 0; z < 8; ++z) {
+                const int index = 16*tile + 2*z + lane/16;
+                logits[z] = index >= first && index <= pos ?
+                        sm.score[lane+32*z]*0.08838834764831845f : -CUDART_INF_F;
+                peak = fmaxf(peak,logits[z]);
+            }
+            peak = fmaxf(peak,__shfl_xor_sync(0xffffffffu,peak,16));
+            const float rescale = expf(m-peak);
+            float sum = 0.f;
+#pragma unroll
+            for (int z = 0; z < 8; ++z) {
+                const float u = expf(logits[z]-peak);
+                sm.weight[lane+32*z] = __float2half_rn(u);
+                sum += u;
+                sm.score[lane+32*z] = rescale;
+            }
+            sum += __shfl_xor_sync(0xffffffffu,sum,16);
+            l = l*rescale + sum;
+            m = peak;
+            __syncwarp();
+            P probs;
+            acc factor;
+            load_matrix_sync(probs,sm.weight,16);
+            load_matrix_sync(factor,sm.score,16,mem_col_major);
+            __syncwarp();
+#pragma unroll
+            for (int z = 0; z < 8; ++z) {
+                V values;
+                load_matrix_sync(values,bv+tile*16*kv+16*z,kv);
+#pragma unroll
+                for (int j = 0; j < acc::num_elements; ++j) {
+                    numerator[z].x[j] *= factor.x[j];
+                }
+                mma_sync(numerator[z],probs,values,numerator[z]);
+            }
+        }
+
+        const int index = (slice*p.rows+r)*heads+16*group;
+        if (lane < 16) {
+            t->statistics[index+row] = make_float2(m,l);
+        }
+#pragma unroll
+        for (int z = 0; z < 8; ++z) {
+            store_matrix_sync(t->partials+index*head_dim+16*z,numerator[z],head_dim,mem_row_major);
+        }
+    }
+}
+
+// One warp merges the partial results for two adjacent heads. Its lane
+// handles the exact channels that sm72_pack_warp reads back.
+static __device__ __forceinline__ void merge_attention(pass p, int id) {
+    constexpr int blocks = channels/256;
+    const int r = id/blocks;
+    auto * t = p.tmp;
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        const int head = (id%blocks)*2+h;
+        const int index = r*heads+head;
+        const int i = index*head_dim + 4*lane_id();
+        float hi = -FLT_MAX;
+        float z = 0.f;
+        float4 a = make_float4(0,0,0,0);
+        for (int j = 0; j < parts(p.rows); ++j) {
+            const int offset = j*p.rows*heads;
+            const float2 meta = t->statistics[offset+index];
+            if (meta.y > 0) {
+                const float4 u = *reinterpret_cast<const float4 *>(t->partials+offset*head_dim+i);
+                const float peak = fmaxf(hi,meta.x);
+                const float old = expf(hi-peak);
+                const float now = expf(meta.x-peak);
+                a.x = a.x*old + u.x*now;
+                a.y = a.y*old + u.y*now;
+                a.z = a.z*old + u.z*now;
+                a.w = a.w*old + u.w*now;
+                z = z*old + meta.y*now;
+                hi = peak;
+            }
+        }
+        const float4 g = *reinterpret_cast<const float4 *>(t->gate+i);
+        *reinterpret_cast<float4 *>(t->attention+i) = make_float4(
+                (a.x/z)/(1.f+expf(-g.x)),(a.y/z)/(1.f+expf(-g.y)),
+                (a.z/z)/(1.f+expf(-g.z)),(a.w/z)/(1.f+expf(-g.w)));
+    }
+}
+#endif
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 720
 template<stage S>
 static __device__ __forceinline__ void pack(pass p) {
     constexpr int blocks = (S == pack_ffn ? expanded : channels)/256;
     const auto * x = reinterpret_cast<const float4 *>(S == pack_ffn ? p.tmp->ff : p.tmp->attention);
     for (int i = warp_id(); i < blocks*p.rows; i += warps()) {
+        if constexpr (S == pack_attention && stripes == 0) {
+            merge_attention(p,i);
+        }
         sm72_pack_warp<32,false>(x,p.tmp->packed,blocks,p.rows,i%blocks,i/blocks);
     }
 }
@@ -275,6 +435,11 @@ static __device__ __forceinline__ void rotate_and_store(pass p, int il) {
             reinterpret_cast<half2 *>(base)[1] = __floats2half2_rn(v.z,v.w);
         } else {
             reinterpret_cast<float4 *>(x)[lane] = u;
+            if constexpr (stripes == 0) {
+                auto * y = reinterpret_cast<half2 *>(p.tmp->query+(r*heads+h)*head_dim+i);
+                y[0] = __floats2half2_rn(u.x,u.y);
+                y[1] = __floats2half2_rn(u.z,u.w);
+            }
         }
     }
 }
@@ -462,7 +627,9 @@ static __device__ __forceinline__ void execute(pass p, int il) {
     } else if constexpr (S == write_kv) {
         rotate_and_store(p,il);
     } else if constexpr (S == attend) {
-        if constexpr (stripes == 1) {
+        if constexpr (stripes == 0) {
+            tile_attention<W>(p,il);
+        } else if constexpr (stripes == 1) {
             attention(p,il);
         } else {
             striped_attention<stripes>(p,il);
@@ -493,7 +660,7 @@ static inline void submit(pass p, int il, cudaStream_t stream, int grid = 0) {
                      S == swiglu ? expanded/16 :
                      S == project_head ? vocab/16 :
                      S == write_kv ? p.rows*(heads+kv_heads) :
-                     S == attend ? p.rows*heads :
+                     S == attend ? p.rows*(stripes == 0 ? kv_heads*parts(p.rows) : heads) :
                      S == pack_attention ? p.rows*(channels/256) :
                      S == pack_ffn ? p.rows*(expanded/256) : p.rows*W;
     mega_stage<W,S><<<grid ? grid : (work+W-1)/W, dim3(32,W), 0, stream>>>(p,il);

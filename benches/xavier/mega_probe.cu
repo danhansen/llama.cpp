@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cfloat>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -178,8 +179,11 @@ static result read_back(pass p, const std::vector<unsigned char> & prefix) {
         const auto * before = prefix.data()+offset;
         const auto * after = r.history.data()+offset;
         require(!memcmp(before,after,begin) && !memcmp(before+end,after+end,stride-end),"prefix or tail changed");
-        // The unused rows start with all bits set. A skipped row or a bad
+        // The unused rows start with a finite sentinel. A skipped row or a bad
         // reduction cannot silently validate against another missing write.
+        for (size_t j = begin; j < end; j += kv*sizeof(half)) {
+            require(memcmp(after+j,before+j,kv*sizeof(half))!=0,"missing KV row");
+        }
         for (size_t j = begin; j < end; j += sizeof(uint16_t)) {
             uint16_t v;
             memcpy(&v,after+j,sizeof(v));
@@ -444,7 +448,9 @@ static void run(const char * model_path, const char * tokens, bool profile, cons
     stream_owner stream;
     auto s = stream.s;
     gpu(cudaMemsetAsync(tmp,0,sizeof(scratch),s));
-    gpu(cudaMemsetAsync(cache,0xff,2*layers*kv*ids.size()*sizeof(half),s));
+    // Masked tail keys can share a WMMA tile with one current row. Keep
+    // their sentinel finite so a zero probability times padding is zero.
+    gpu(cudaMemsetAsync(cache,0x5a,2*layers*kv*ids.size()*sizeof(half),s));
     pass p{net,tmp,cache,sequence,0,int(ids.size()),width};
     // Build a real causal history with the same arithmetic. These passes
     // are outside all measured ranges, as are graph capture and warm-up.
