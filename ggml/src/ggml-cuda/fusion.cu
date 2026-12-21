@@ -3119,6 +3119,24 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
             ggml_tensor * gate = glu->src[0];
             ggml_tensor * up   = glu->src[1];
             const bool ok = (gate == cgraph->nodes[i] && up == cgraph->nodes[i + 1]) || (gate == cgraph->nodes[i + 1] && up == cgraph->nodes[i]);
+#if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
+            // On Xavier the cuBLASLt pair has no MMQ allocation dependency.
+            // Keep the common input and both weights alive until the fused
+            // write. Otherwise the previous batch can determine whether a
+            // GLU aliases its input and uses two corrected projections or
+            // the paired quantizer. Include offloaded weight copies too.
+            // Topology must be independent of the current batch size.
+            static const int lt = ggml_cuda_env_int("GGML_CUDA_SM72_LT8", 0);
+            static const bool pair = ggml_cuda_env_flag("GGML_CUDA_SM72_LT8_GLU");
+            if (ok && pair && (lt == 1 || lt == 2) && sm72_imma_compiled(ggml_cuda_info().devices[cuda_ctx->device].cc) &&
+                    up->op == GGML_OP_MUL_MAT && ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU &&
+                    up->src[0]->type == GGML_TYPE_Q4_K && up->src[1]->type == GGML_TYPE_F32 &&
+                    ggml_cuda_should_fuse_mul_mat(up, gate, glu)) {
+                params->add_alloc_dep(params->user_data, up->src[0], glu);
+                params->add_alloc_dep(params->user_data, gate->src[0], glu);
+                params->add_alloc_dep(params->user_data, up->src[1], glu);
+            }
+#endif
             if (ok && ggml_cuda_mul_mat_q_fusion_matches(up, gate, glu, cuda_ctx->device)) {
                 const int span=sm72_can_chain(cgraph,i,up,gate,glu,cuda_ctx->device) ? 3 : 2;
                 add_alloc_deps(i, i + span);
