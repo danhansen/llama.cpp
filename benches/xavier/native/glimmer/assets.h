@@ -9,6 +9,7 @@
 #include <fstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace glimmer {
@@ -20,21 +21,26 @@ struct Assets {
     std::vector<int>          expansion_layers;
     static constexpr unsigned readers = 3;
 
-    explicit Assets(const char * dir) {
-        const char * gguf   = std::getenv("LLAMA_XAVIER_GLIMMER_MODEL");
+    static int expansion_count() {
         const char * layers = std::getenv("LLAMA_XAVIER_GLIMMER_BANK");
+        if (!layers || std::string_view(layers) == "28") {
+            return 28;
+        }
+        if (std::string_view(layers) == "39") {
+            return 39;
+        }
+        throw std::invalid_argument("expected 28 or 39 DLA expansions");
+    }
+
+    explicit Assets(const char * dir) {
+        const char * gguf = std::getenv("LLAMA_XAVIER_GLIMMER_MODEL");
         if (!dir || dir[0] != '/' || !gguf || gguf[0] != '/') {
             throw std::invalid_argument("absolute DLA and target model paths required");
         }
         root     = dir;
         model    = gguf;
-        int size = 28;
-        if (layers && std::string(layers) == "39") {
-            size = 39;
-        } else if (layers && std::string(layers) != "28") {
-            throw std::invalid_argument("expected 28 or 39 DLA expansions");
-        }
-        const int first = 8 + (39 - size) / 2;
+        const int size  = expansion_count();
+        const int first = Layout::first_expansion(size);
         for (int i = 0; i < size; ++i) {
             expansion_layers.push_back(first + i);
         }

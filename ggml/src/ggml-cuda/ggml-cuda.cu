@@ -3643,7 +3643,9 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     // bypass replay for graphs that actually use such a submission plan.
     int external_plan = 0;
 #if defined(GGML_CUDA_SM72_PROVIDER)
-    if (sm72_provider_available(ggml_cuda_info()) && sm72_can_submit(cuda_ctx->stream())) {
+    if (sm72_provider_available(ggml_cuda_info()) && !ggml_cuda_fusion_disabled() &&
+            cuda_ctx->curr_stream_no == 0 && cuda_ctx->stream_context().concurrent_events.empty() &&
+            sm72_can_submit(cuda_ctx->stream())) {
         external_plan = sm72_provider_start(cgraph, cuda_ctx->stream());
         if (external_plan < 0) {
             cuda_ctx->convert_scratch_clear();

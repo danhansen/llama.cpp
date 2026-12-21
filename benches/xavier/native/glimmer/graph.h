@@ -35,10 +35,21 @@ inline bool matrix(const ggml_tensor * t, ggml_type type, int in, int out) {
            (reinterpret_cast<uintptr_t>(t->data) & 15) == 0 && ggml_is_contiguous(t);
 }
 
+// A pair uses the index of the first product in the graph. The backend
+// checks adjacency, consumers and storage before accepting a fused split.
+enum class Kind { Attention, Expansion, Contraction };
+struct Candidate {
+    Kind kind;
+    int layer;
+    int index;
+    const ggml_tensor * output;
+    const ggml_tensor * gate;
+};
+
 // Accept only full prompt chunks on which the query and attention gate
 // consume the same normalized activation, and all five projections are
 // present exactly once in block order. No hooks or allocations on a miss.
-template <class Shape, class Get> bool matches_graph(int count, Get node) {
+template <class Shape, class Get, class Check> bool matches_graph(int count, Get node, Check ready) {
     constexpr int layers = Shape::blocks;
     constexpr int batch  = Shape::batch;
     using S              = Shape;
@@ -61,7 +72,8 @@ template <class Shape, class Get> bool matches_graph(int count, Get node) {
     }
     std::array<int, 5>  seen{};
     const ggml_tensor * attention_input = nullptr;
-    const ggml_tensor * expansion_input = nullptr;
+    const ggml_tensor * expansion_first = nullptr;
+    int                 expansion_index = -1;
     for (int i = 0; i < count; ++i) {
         const auto * y = node(i);
         if (!y || y->op != GGML_OP_MUL_MAT) {
@@ -84,8 +96,14 @@ template <class Shape, class Get> bool matches_graph(int count, Get node) {
             if (layer < 0) {
                 continue;
             }
-            if (layer != seen[p]++ || !matrix(w, GGML_TYPE_Q4_K, spec.in, spec.out) ||
-                !matrix(x, GGML_TYPE_F32, spec.in, batch) || !matrix(y, GGML_TYPE_F32, spec.out, batch)) {
+            // A disabled node receives no callback. MUL_MAT src[2:4] hold
+            // optional weight and input scales absent from the offline bank.
+            if (layer != seen[p]++ || !(y->flags & GGML_TENSOR_FLAG_COMPUTE) || y->src[2] || y->src[3] ||
+                !matrix(w, GGML_TYPE_Q4_K, spec.in, spec.out) || !matrix(x, GGML_TYPE_F32, spec.in, batch) ||
+                !matrix(y, GGML_TYPE_F32, spec.out, batch)) {
+                return false;
+            }
+            if (p < 2 && !ready(Candidate{ Kind::Attention, layer, i, y, nullptr })) {
                 return false;
             }
             switch (p) {
@@ -106,18 +124,24 @@ template <class Shape, class Get> bool matches_graph(int count, Get node) {
                     if (seen[4] != layer) {
                         return false;
                     }
-                    if (!expansion_input) {
-                        expansion_input = x;
-                    }
-                    if (expansion_input != x) {
-                        return false;
+                    if (!expansion_first) {
+                        expansion_first = y;
+                        expansion_index = i;
+                    } else {
+                        const auto * up   = p == 2 ? y : expansion_first;
+                        const auto * gate = p == 3 ? y : expansion_first;
+                        if (expansion_first->src[1] != x ||
+                            !ready(Candidate{ Kind::Expansion, layer, expansion_index, up, gate })) {
+                            return false;
+                        }
                     }
                     break;
                 case 4:
-                    if (seen[2] != layer + 1 || seen[3] != layer + 1) {
+                    if (seen[2] != layer + 1 || seen[3] != layer + 1 ||
+                        !ready(Candidate{ Kind::Contraction, layer, i, y, nullptr })) {
                         return false;
                     }
-                    expansion_input = nullptr;
+                    expansion_first = nullptr;
                     break;
             }
             break;
@@ -128,6 +152,6 @@ template <class Shape, class Get> bool matches_graph(int count, Get node) {
             return false;
         }
     }
-    return !attention_input && !expansion_input;
+    return !attention_input && !expansion_first;
 }
 }  // namespace xavier_dla

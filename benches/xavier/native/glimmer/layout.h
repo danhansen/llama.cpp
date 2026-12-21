@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 
@@ -24,5 +25,16 @@ struct Layout {
     static_assert(down_rows_per_core % 128 == 0 && 2 * down_rows_per_core < hidden);
     static_assert(attention % 128 == 0);
     static constexpr std::array<int, 7> down_layers = { 0, 1, 12, 24, 31, 37, 50 };
+
+    static constexpr int first_expansion(int count) { return 8 + (39 - count) / 2; }
+
+    static constexpr bool has_expansion(int layer, int count) {
+        const int first = first_expansion(count);
+        return layer >= first && layer < first + count;
+    }
+
+    static bool has_contraction(int layer) {
+        return std::find(down_layers.begin(), down_layers.end(), layer) != down_layers.end();
+    }
 };
 }  // namespace glimmer

@@ -30,6 +30,11 @@ extern "C" {
 }
 
 #if defined(GGML_CUDA_SM72_PROVIDER)
+// Host-side dispatch checks shared with optional providers. A pair must
+// also satisfy the scheduler's actual fusion and memory-lifetime checks.
+bool sm72_provider_can_split(const ggml_tensor * mm, const ggml_tensor * gate, const ggml_tensor * glu);
+bool sm72_provider_can_fuse(const ggml_cgraph * graph, int index, const ggml_tensor * up, const ggml_tensor * gate);
+
 // A linked provider owns one submission thread. Returning zero from start
 // leaves the graph unmodified and eligible for CUDA graph replay. A negative
 // value indicates a setup failure before submission. For a positive plan,

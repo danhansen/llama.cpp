@@ -42,18 +42,39 @@ template <typename S> int check_shape() {
             std::snprintf(p.w.name, sizeof p.w.name, "blk.%d.%s.weight", i / 5,
                                        names[reverse && (j == 2 || j == 3) ? 5 - j : j]);
             p.y.op     = GGML_OP_MUL_MAT;
+            p.y.flags  = GGML_TENSOR_FLAG_COMPUTE;
+            p.y.src[2] = p.y.src[3] = nullptr;
             p.y.src[0] = &p.w;
             p.y.src[1] = (j == 1 || j == 3) ? &nodes[i - 1].x : &p.x;
         }
     };
     int  cases = 0;
-    auto test  = [&](bool expected, int size = S::blocks * 5) {
-        int  reads = 0;
-        bool valid = matches_graph<S>(size, [&](int i) {
+    auto test  = [&](bool expected, int size = S::blocks * 5, int veto = -1) {
+        int reads = 0, calls = 0;
+        auto node = [&](int i) {
             ++reads;
             return &nodes.at(i).y;
-        });
+        };
+        auto ready = [&](const Candidate & op) {
+            if (expected) {
+                const int j = calls % 4;
+                assert(op.layer == calls / 4 && op.index == 5 * op.layer + (j == 3 ? 4 : j));
+                if (j == 2) {
+                    assert(op.kind == Kind::Expansion && op.gate);
+                    assert(block_id(op.output->src[0]->name, ".ffn_up.weight", S::blocks) == op.layer);
+                    assert(block_id(op.gate->src[0]->name, ".ffn_gate.weight", S::blocks) == op.layer);
+                } else {
+                    assert(op.kind == (j == 3 ? Kind::Contraction : Kind::Attention));
+                    assert(!op.gate && op.output == &nodes[op.index].y);
+                }
+            }
+            return calls++ != veto;
+        };
+        const bool valid = matches_graph<S>(size, node, ready);
         assert(valid == expected);
+        if (expected) {
+            assert(calls == S::blocks * 4);
+        }
         ++cases;
         return reads;
     };
@@ -62,6 +83,13 @@ template <typename S> int check_shape() {
     build(S::batch);
     test(true);
     test(false, N - 1);
+    for (int i = 0; i < S::blocks * 4; ++i) {
+        test(false, N, i);
+    }
+    for (auto op : { GGML_OP_VIEW, GGML_OP_SCALE }) {
+        nodes[N].y.op = op;
+        test(true, N + 1);
+    }
     for (int n : { 1, 3, 8, 16, 31, 32, 64, 127, 128, 256, 512, 1024, 1536, 2047, 2049, 4096 }) {
         if (n == S::batch) {
             continue;
@@ -78,6 +106,14 @@ template <typename S> int check_shape() {
         p.x.ne[1] = p.y.ne[1] = 1;
         test(false);
         build(S::batch);
+        p.y.flags = 0;
+        test(false);
+        build(S::batch);
+        for (int scale : { 2, 3 }) {
+            p.y.src[scale] = &p.x;
+            test(false);
+            build(S::batch);
+        }
         p.w.type = GGML_TYPE_Q6_K;
         test(false);
         build(S::batch);
@@ -116,6 +152,13 @@ int main() {
     for (auto name :
          { "blk..head", "blk.00.head", "blk.-1.head", "blk.51.head", "blk.50000000000000000000.head", "blk.3.head." }) {
         assert(block_id(name, ".head", 51) == -1);
+    }
+    using glimmer::Layout;
+    for (int i = 0; i <= Layout::blocks; ++i) {
+        assert(Layout::has_expansion(i, 28) == (i >= 13 && i <= 40));
+        assert(Layout::has_expansion(i, 39) == (i >= 8 && i <= 46));
+        assert(Layout::has_contraction(i) ==
+               (i == 0 || i == 1 || i == 12 || i == 24 || i == 31 || i == 37 || i == 50));
     }
     int n = check_shape<glimmer::Layout>() + check_shape<Tiny>();
     std::printf("%d graph cases passed\n", n);

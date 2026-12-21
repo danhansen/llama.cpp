@@ -1153,6 +1153,11 @@ static bool sm72_dense_supported(const ggml_tensor * w, const ggml_tensor * x, c
 }
 
 #if CUDART_VERSION >= 11080
+static int sm72_lt_policy() {
+    static const int policy = ggml_cuda_env_int("GGML_CUDA_SM72_LT8", 0);
+    return policy;
+}
+
 static int sm72_lt_min_rows() {
     static const int cut = ggml_cuda_env_int("GGML_CUDA_SM72_LT8_MIN", 128);
     return cut;
@@ -1162,7 +1167,7 @@ static bool sm72_lt_supports(const ggml_tensor * w, const ggml_tensor * x, const
 
 bool sm72_resident_supported(const ggml_tensor * y, int cc) {
     const int cut = sm72_lt_min_rows();
-    static const int policy = ggml_cuda_env_int("GGML_CUDA_SM72_LT8", 0);
+    const int policy = sm72_lt_policy();
     const auto * w = y->src[0], * x = y->src[1];
     if (sm72_dense_group()!=32 || !x || w->ne[1]%64 || y->ne[1]!=x->ne[1] ||
         ggml_cuda_op_mul_mat_use_fwht(y)) return false;
@@ -1862,7 +1867,7 @@ static __global__ void __launch_bounds__(512) sm72_sigmoid_pack(
 
 bool sm72_gate_can_pack(const ggml_backend_cuda_context & ctx, const ggml_tensor * x) {
     static const bool enabled = ggml_cuda_env_flag("GGML_CUDA_SM72_LT8_GATE_PACK");
-    static const int policy = ggml_cuda_env_int("GGML_CUDA_SM72_LT8", 0);
+    const int policy = sm72_lt_policy();
     static const int mask = ggml_cuda_env_int("GGML_CUDA_SM72_LT8_OUTLIERS", 0);
     return enabled && (policy == 1 || policy == 2) && (mask & (x->ne[0] <= 4096 ? 2 : 4)) &&
            sm72_lt_min_rows() <= 2048 && sm72_imma_compiled(ggml_cuda_info().devices[ctx.device].cc) &&
@@ -1928,7 +1933,7 @@ static void sm72_launch_rms(ggml_backend_cuda_context & ctx, const ggml_tensor *
 // Use only properties shared by all batch sizes during allocation.
 bool sm72_rms_can_pack(const ggml_backend_cuda_context & ctx, const ggml_tensor * x) {
     static const bool enabled = ggml_cuda_env_flag("GGML_CUDA_SM72_RMS");
-    static const int policy = ggml_cuda_env_int("GGML_CUDA_SM72_LT8", 0);
+    const int policy = sm72_lt_policy();
     return enabled && (policy == 1 || policy == 2) && sm72_lt_min_rows() <= 2048 &&
            sm72_imma_compiled(ggml_cuda_info().devices[ctx.device].cc) &&
            x->type == GGML_TYPE_F32 && ggml_is_matrix(x) && x->ne[0] > 4096 && x->ne[0] <= 8192 && x->ne[0]%256 == 0;
@@ -2091,13 +2096,16 @@ static sm72_cached_input sm72_lt_input(const ggml_backend_cuda_context & ctx, co
     return { codes, carry && layout == sm72_ordinary_only ? scratch : nullptr };
 }
 
+static bool sm72_lt_corrected(int k, const ggml_tensor * y) {
+    static const int mask = ggml_cuda_env_int("GGML_CUDA_SM72_LT8_OUTLIERS", 0);
+    const int bucket = k > 8192 ? 1 : k <= 4096 ? 2 : 4;
+    return (mask & bucket) && !(uintptr_t(y->data) & 15) && k >= 2048 && k <= 20480;
+}
+
 template<bool Alternate,int Words>
 static bool sm72_lt_run(ggml_backend_cuda_context & ctx,const ggml_tensor * w,const ggml_tensor * x,ggml_tensor * y, const ggml_tensor * gate=nullptr) {
     const int k=w->ne[0],stride=w->ne[1],valid=x->ne[1],n=((valid+31)/32)*32;
-    static const int mask = ggml_cuda_env_int("GGML_CUDA_SM72_LT8_OUTLIERS", 0);
-    const int bucket = k > 8192 ? 1 : k <= 4096 ? 2 : 4;
-    const bool carry = (mask & bucket) && !Alternate && !gate && !(uintptr_t(y->data) & 15) &&
-                       k >= 2048 && k <= 20480;
+    const bool carry = !Alternate && !gate && sm72_lt_corrected(k, y);
     auto hook = !Alternate && ggml_cuda_info().devices[ctx.device].cc == 720 ?
             (gate ? sm72_swiglu_hook : carry && ggml_is_contiguous(y) ? sm72_projection_hook : nullptr) : nullptr;
     if (hook && !sm72_can_submit(ctx.stream())) {
@@ -2260,7 +2268,7 @@ static bool sm72_lt_supports(const ggml_tensor * w, const ggml_tensor * x, const
 
 static bool sm72_try_lt(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * x,
                          ggml_tensor * y,int cc, const ggml_tensor * gate=nullptr, ggml_tensor * glu=nullptr) {
-    static const int policy = ggml_cuda_env_int("GGML_CUDA_SM72_LT8", 0);
+    const int policy = sm72_lt_policy();
     if (!sm72_lt_supports(w, x, y, cc, policy)) return false;
     if (gate && policy!=1 && policy!=2) return false;
     auto * dst=glu ? glu : y;
@@ -2337,9 +2345,33 @@ bool sm72_verify_pair(ggml_backend_cuda_context & ctx, const ggml_tensor * up,
     return true;
 }
 
+static bool sm72_lt_pair_enabled() {
+    static const bool enabled = ggml_cuda_env_flag("GGML_CUDA_SM72_LT8_GLU");
+    return enabled;
+}
+
+#if defined(GGML_CUDA_SM72_PROVIDER)
+bool sm72_provider_can_split(const ggml_tensor * mm, const ggml_tensor * gate, const ggml_tensor * glu) {
+    const auto * w = mm->src[0];
+    const auto * x = mm->src[1];
+    const int cc = ggml_cuda_info().devices[0].cc;
+    const int policy = sm72_lt_policy();
+    if ((policy != 1 && policy != 2) || !sm72_lt_supports(w, x, mm, cc, policy)) {
+        return false;
+    }
+    if (gate) {
+        return sm72_lt_pair_enabled() && glu && glu->data && !(uintptr_t(glu->data) & 15) &&
+               sm72_dense_pair_supported(mm, gate, glu);
+    }
+    // A non-fused projection reaches the provider only on the corrected
+    // path and only if an earlier narrow kernel does not claim it.
+    return sm72_lt_corrected(w->ne[0], mm) && !sm72_dense_supported(w, x, mm, cc) &&
+           !ggml_cuda_op_mul_mat_use_fwht(mm);
+}
+#endif
+
 bool sm72_lt_pair(ggml_backend_cuda_context & ctx, ggml_tensor * up, const ggml_tensor * gate, ggml_tensor * glu) {
-    static const bool prefill = ggml_cuda_env_flag("GGML_CUDA_SM72_LT8_GLU");
-    return prefill && sm72_dense_pair_supported(up, gate, glu) &&
+    return sm72_lt_pair_enabled() && sm72_dense_pair_supported(up, gate, glu) &&
            sm72_try_lt(ctx, up->src[0], up->src[1], up, ggml_cuda_info().devices[ctx.device].cc, gate->src[0], glu);
 }
 #endif

@@ -2351,6 +2351,21 @@ static int sm72_try_gdn_final(ggml_backend_cuda_context *ctx,ggml_cgraph *g,int 
 // try and fuse nodes and return the number of nodes to skip
 #if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
+#if defined(GGML_CUDA_SM72_PROVIDER)
+bool sm72_provider_can_fuse(const ggml_cgraph * graph, int index, const ggml_tensor * up, const ggml_tensor * gate) {
+    if (index < 0 || index > graph->n_nodes - 3) {
+        return false;
+    }
+    const auto * first  = graph->nodes[index];
+    const auto * second = graph->nodes[index + 1];
+    const auto * glu    = graph->nodes[index + 2];
+    return ((first == up && second == gate) || (first == gate && second == up)) &&
+           glu && glu->op == GGML_OP_GLU && (glu->flags & GGML_TENSOR_FLAG_COMPUTE) &&
+           sm72_provider_can_split(up, gate, glu) &&
+           ggml_cuda_can_fuse(graph, index, { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU }, {});
+}
+#endif
+
 // An external projection may have been submitted earlier in the graph.
 // A provider may consume the pending result directly in the product if
 // neither intermediate has any other reader. A decline has no side effects.
@@ -2371,7 +2386,8 @@ static bool sm72_try_product(ggml_backend_cuda_context & ctx, ggml_cgraph * grap
     const ggml_tensor * x = dst->src[0] == sig ? dst->src[1] : dst->src[0];
     if (ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID || sig->src[0] != mm ||
         (dst->src[0] != sig && dst->src[1] != sig) || !x || x == sig || x == mm ||
-        ggml_get_src_scale(mm, 0) || !ggml_can_fuse(graph, i, {GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_MUL}) ||
+        ggml_get_src_scale(mm, 0) || ggml_get_src_scale(mm, 1) ||
+        !ggml_can_fuse(graph, i, {GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_MUL}) ||
         !ggml_cuda_can_fuse(graph, i+1, {GGML_OP_UNARY, GGML_OP_MUL}, {GGML_UNARY_OP_SIGMOID})) {
         return false;
     }

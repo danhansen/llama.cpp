@@ -78,10 +78,25 @@ static bool product(cudaStream_t s, ggml_tensor * mm, const ggml_tensor * x, ggm
     return dispatch([&](State & state) { return state.gates.product(s, mm, x, y); });
 }
 
+static bool ready(const ggml_cgraph * g, const xavier_dla::Candidate & op) {
+    if (op.kind == xavier_dla::Kind::Expansion) {
+        static const int count = Assets::expansion_count();
+        if (!Layout::has_expansion(op.layer, count)) {
+            return true;
+        }
+        return sm72_provider_can_fuse(g, op.index, op.output, op.gate);
+    }
+    if (op.kind == xavier_dla::Kind::Contraction && !Layout::has_contraction(op.layer)) {
+        return true;
+    }
+    return sm72_provider_can_split(op.output, nullptr, nullptr);
+}
+
 static int begin(ggml_cgraph * g, cudaStream_t stream) {
     static const char * root = std::getenv("LLAMA_XAVIER_GLIMMER_DLA");
     if (!root || !*root || !g ||
-        !xavier_dla::matches_graph<Layout>(ggml_graph_n_nodes(g), [g](int i) { return ggml_graph_node(g, i); })) {
+        !xavier_dla::matches_graph<Layout>(ggml_graph_n_nodes(g), [g](int i) { return ggml_graph_node(g, i); },
+                                           [g](const auto & op) { return ready(g, op); })) {
         return 0;
     }
     if (!live) {
