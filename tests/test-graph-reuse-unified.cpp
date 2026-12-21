@@ -3,6 +3,7 @@
 #include "llama-feature-view.h"
 #include "llama-logit-cap.h"
 #include "llama-greedy.h"
+#include "models/qwen4exp-mtp.h"
 
 #include "llama-cpp.h"
 #include "ggml-backend.h"
@@ -217,7 +218,52 @@ static void test_feature_view() {
     GGML_ASSERT(!llm_graph_input_feature_view::ordered(b, p.layer_inp_src));
 }
 
+static void test_qwen4exp_mtp() {
+    namespace mtp = qwen4exp_mtp;
+
+    GGML_ASSERT(mtp::parse(nullptr) == 0);
+    for (const char * value : { "", "0", "4095", "-4096", "4097", "65536x", " 4096", "248320", "99999999999999" }) {
+        GGML_ASSERT(mtp::parse(value) == 0);
+    }
+    for (const char * value : { "4096", "65536", "131072", "248064" }) {
+        GGML_ASSERT(mtp::parse(value) == std::atoi(value));
+    }
+    std::vector<llama_token> previous = { -1, mtp::ordinary_end, mtp::vocab - 1, mtp::vocab };
+    previous.insert(previous.end(), 7, 42);
+    GGML_ASSERT(mtp::select(previous, 65536) == mtp::vocab);
+    previous.push_back(42);
+    GGML_ASSERT(mtp::select(previous, 65536) == 65536);
+    previous.insert(previous.end(), 3, mtp::first_band);
+    GGML_ASSERT(mtp::select(previous, 65536) == 65536);
+    previous.push_back(mtp::first_band);
+    GGML_ASSERT(mtp::select(previous, 65536) == mtp::second_band);
+    GGML_ASSERT(mtp::select(previous, 196608) == 196608);
+    previous.insert(previous.end(), 2, mtp::second_band);
+    GGML_ASSERT(mtp::select(previous, 65536) == mtp::second_band);
+    previous.push_back(mtp::second_band);
+    GGML_ASSERT(mtp::select(previous, 65536) == mtp::vocab);
+
+    ggml_context_ptr ctx(ggml_init({ 64 * ggml_tensor_overhead(), nullptr, true }));
+    for (const int width : { 1024, 2048, 3072 }) {
+        auto * input = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, width, 1);
+        for (auto type : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0 }) {
+            auto * w = ggml_new_tensor_2d(ctx.get(), type, width, mtp::vocab);
+            GGML_ASSERT(mtp::eligible(w, input, false, false));
+            GGML_ASSERT(!mtp::eligible(w, input, true, false));
+            GGML_ASSERT(!mtp::eligible(w, input, false, true));
+            auto * prefix = ggml_view_2d(ctx.get(), w, width, 65536, w->nb[1], 0);
+            GGML_ASSERT(!mtp::eligible(prefix, input, false, false));
+            GGML_ASSERT(ggml_nbytes(prefix) == 65536 * w->nb[1]);
+            auto * many = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, width, 2);
+            GGML_ASSERT(!mtp::eligible(w, many, false, false));
+        }
+        auto * half = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F16, width, mtp::vocab);
+        GGML_ASSERT(!mtp::eligible(half, input, false, false));
+    }
+}
+
 int main() {
+    test_qwen4exp_mtp();
     test_feature_view();
     llama_token tokens[16] = {};
     ggml_tensor features = {};

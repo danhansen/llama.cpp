@@ -1,5 +1,6 @@
 #include "models.h"
 #include "qwen4exp-ple.h"
+#include "qwen4exp-mtp.h"
 #include "llama-attn-rows.h"
 #include "llama-impl.h"
 #include "llama-text-hint.h"
@@ -621,46 +622,43 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     res->t_logits = cur;
 }
 
-// The MTP cache already owns the sequence's previous token IDs. Use
-// those IDs for proposal selection only. Recheck the choice on graph
-// reuse, including after rollback. No global language state or new KV
-// storage. The target logits, grammar and sampling rules are unchanged.
-class sm72_mtp_window final : public llm_graph_input_i {
+// Re-evaluate the adaptive width on graph reuse, including after rollback.
+// Store no extra token history outside the sequence's existing MTP cache.
+class qwen4exp_mtp_window final : public llm_graph_input_i {
 public:
-    static int select(const llm_graph_params &p,int requested) {
-        const auto &u=p.ubatch;
-        if (!p.mctx || u.n_tokens!=1 || u.n_seqs_unq!=1 || !u.token || !u.pos ||
-                !u.n_seq_id || u.n_seq_id[0]!=1 || !u.seq_id || !u.seq_id[0] ||
-                u.is_mixed() || u.pos[0]<1 || p.cparams.auto_fkvr || p.cparams.auto_fa) return 248320;
-        const auto *mem=static_cast<const llama_memory_hybrid_idx_context *>(p.mctx);
-        if (!mem->get_attn()) return 248320;
-        std::vector<llama_token> prev;
-        mem->get_attn()->get_prev_tokens(u,48,prev);
-        int outside=0,high=0,seen=0;
-        for (llama_token id:prev) {
-            if (id<0 || id>=248000) continue;
-            ++seen;
-            outside+=id>=94208;
-            high+=id>=131072;
+    static int select(const llm_graph_params & params, int requested) {
+        const auto & u = params.ubatch;
+        if (!params.mctx || u.n_tokens != 1 || u.n_seqs_unq != 1 || !u.token || !u.pos ||
+            !u.n_seq_id || u.n_seq_id[0] != 1 || !u.seq_id || !u.seq_id[0] ||
+            u.is_mixed() || u.pos[0] < 1 || params.cparams.auto_fkvr || params.cparams.auto_fa) {
+            return qwen4exp_mtp::vocab;
         }
-        if (seen<8 || high>=3) return 248320;
-        if (outside>=4) return std::max(requested,131072);
-        return requested;
+        const auto * mem = static_cast<const llama_memory_hybrid_idx_context *>(params.mctx);
+        if (!mem->get_attn()) {
+            return qwen4exp_mtp::vocab;
+        }
+        std::vector<llama_token> previous;
+        mem->get_attn()->get_prev_tokens(u, qwen4exp_mtp::history, previous);
+        return qwen4exp_mtp::select(previous, requested);
     }
-    explicit sm72_mtp_window(int requested,int rows) : requested(requested),rows(rows) {}
+
+    qwen4exp_mtp_window(int requested, int rows) : requested(requested), rows(rows) {}
+
     void set_input(const llama_ubatch *) override {
-        // Only report modes actually used, excluding unexecuted reserve graphs.
-        static thread_local int previous=-1;
-        if (rows!=previous) {
-            LLAMA_LOG_INFO("SM72 adaptive proposal rows=%d base=%d\n",rows,requested);
-            previous=rows;
+        static thread_local int previous = -1;
+        if (rows != previous) {
+            LLAMA_LOG_INFO("SM72 adaptive proposal rows=%d base=%d\n", rows, requested);
+            previous = rows;
         }
     }
-    bool can_reuse(const llm_graph_params &p) override {
-        return rows==select(p,requested);
+
+    bool can_reuse(const llm_graph_params & params) override {
+        return rows == select(params, requested);
     }
+
 private:
-    int requested,rows;
+    int requested;
+    int rows;
 };
 
 llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
@@ -753,34 +751,25 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    // Draft proposals only. The ordinary target graph above, including
-    // every single-token fallback, always projects all vocabulary rows.
-    // Each prefix is a view of the original quantized tensor.
-    // Preserve the full output shape for the unchanged sampler.
-    const char * requested = std::getenv("GGML_CUDA_SM72_DRAFT");
-    const int base = requested ? std::atoi(requested) : 0;
-    const ggml_type out_type=model.output->type;
-    const bool supported=out_type==GGML_TYPE_Q8_0 || out_type==GGML_TYPE_Q6_K ||
-                         out_type==GGML_TYPE_Q5_K || out_type==GGML_TYPE_Q4_K;
-    int rows = 0;
-    if (base>=4096 && base<248320 && base%256==0 && n_tokens==1 &&
-            supported && model.output->ne[0]==2048 &&
-            model.output->ne[1]==248320 && ggml_is_contiguous(model.output) &&
-            ggml_is_matrix(cur) && cur->ne[1]==1) {
-        rows = sm72_mtp_window::select(params,base);
-        res->add_input(std::make_unique<sm72_mtp_window>(base,rows));
+    // Shorten draft proposals only. Keep LoRA, scale metadata and folded
+    // inputs on the ordinary projection path, which knows their semantics.
+    const char * requested = std::getenv("LLAMA_QWEN4_MTP_ROWS");
+    const int base = qwen4exp_mtp::parse(requested ? requested : std::getenv("GGML_CUDA_SM72_DRAFT"));
+    int rows = qwen4exp_mtp::vocab;
+    if (base && n_tokens == 1 && qwen4exp_mtp::eligible(model.output, cur, loras && !loras->empty(),
+            (hdmd && hdmd->rot.count(model.output)) || get_weight_scale(model.output) || get_input_scale(model.output))) {
+        rows = qwen4exp_mtp_window::select(params, base);
+        res->add_input(std::make_unique<qwen4exp_mtp_window>(base, rows));
     }
-    if (rows >= 4096 && rows % 256 == 0 && rows < 248320 &&
-            supported && model.output->ne[0] == 2048 &&
-            model.output->ne[1] == 248320 && ggml_is_contiguous(model.output) &&
-            ggml_is_matrix(cur) && cur->ne[1] == 1) {
-        ggml_tensor * w = ggml_view_2d(ctx0, model.output, 2048, rows, model.output->nb[1], 0);
+    if (rows < qwen4exp_mtp::vocab) {
+        auto * w = ggml_view_2d(ctx0, model.output, model.output->ne[0], rows, model.output->nb[1], 0);
         cur = ggml_mul_mat(ctx0, w, cur);
-        ggml_tensor * pad = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 248320-rows, 1),
-                                       -std::numeric_limits<float>::infinity());
+        prec_policy.apply(cur, model.output);
+        auto * pad = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, qwen4exp_mtp::vocab - rows, 1),
+                               -std::numeric_limits<float>::infinity());
         cur = ggml_concat(ctx0, cur, pad, 0);
         static const bool logged = [base]() {
-            LLAMA_LOG_INFO("SM72 MTP proposals use %d of 248320 rows, verifier unchanged\n",base);
+            LLAMA_LOG_INFO("SM72 MTP proposals use %d of %d rows, verifier unchanged\n", base, qwen4exp_mtp::vocab);
             return true;
         }();
         GGML_UNUSED(logged);
