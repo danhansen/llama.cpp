@@ -3,6 +3,12 @@
 #include "argsort.cuh"
 #include "top-k.cuh"
 
+#if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#    include "common-env.cuh"
+#    include "sm72-arch.cuh"
+#    include "sm72-topk.cuh"
+#endif
+
 // Adjusted implementation thresholds from #28547, can be overridden at build time
 #ifndef GGML_CUDA_TOP_K_NCOLS_THRESHOLD_BITONIC
 #    if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
@@ -336,6 +342,26 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_pool & pool  = ctx.pool();
 
     const int device = ggml_cuda_get_device();
+
+#if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    // The ordinary path returns an unordered result. This opt-in path
+    // returns the same set in descending order, breaking ties by index.
+    static const bool group_peaks = ggml_cuda_env_flag("GGML_CUDA_SM72_TOP_K_GROUPS");
+    if (group_peaks && nrows >= 2 && nrows <= 32 && (k == 8 || k == 16) &&
+            ncols >= 32768 && ncols <= sm72_topk::limit && ggml_is_contiguous(dst) &&
+            sm72_compiled(ggml_cuda_info().devices[device].cc)) {
+        constexpr int group = 128;
+        constexpr int threads = 256;
+        const int ng = (ncols + group - 1) / group;
+        ggml_cuda_pool_alloc<unsigned> peaks(pool, nrows * ng);
+        if (k == 16) {
+            sm72_topk::launch<16, group, threads>(src0_d, dst_d, peaks.get(), ncols, nrows, stream);
+        } else {
+            sm72_topk::launch<8, group, threads>(src0_d, dst_d, peaks.get(), ncols, nrows, stream);
+        }
+        return;
+    }
+#endif
 
 #ifdef CUB_TOP_K_AVAILABLE
     // a single row always uses DeviceTopK if available

@@ -51,6 +51,8 @@ This is independent of the CPU shortcut. The first token still uses prompt evalu
 
 The GPU evaluates all eligible target rows, follows draft edges in order and gathers features for a branched pass. A compact hit returns one pair of 32-bit row and token IDs per evaluated row, with `(-1, -1)` padding after the accepted path. A comparison or an ambiguous result also transfers the full scores. The host commits sampler history, KV membership and token output. The draft proposal is a separate stage.
 
+Set `GGML_CUDA_SM72_TOP_K_GROUPS=1` separately to try exact group selection on SM72 for 2–32 rows, widths of 32768–262144, and K of 8 or 16. Each group of 128 consecutive columns contributes its highest score. The top K groups contain the top K columns. The second kernel reads at most K × 128 values per row. The result uses descending score order with the lower index first on ties. Existing top-k callers must allow a different ordering of the same set. Check the resulting tree and generated IDs when comparing with radix selection.
+
 Use `LLAMA_DFLASH_TREE=0` with a draft for linear DFlash2. The tree requires all 15 draft positions. The setter for the proposal temperature only changes the branching policy. Leave it independent of the target sampling temperature.
 
 ## Single images and longer text contexts
