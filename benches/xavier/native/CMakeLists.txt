@@ -25,7 +25,7 @@ endif()
 
 add_library(xavier-dla OBJECT backend/platform.cu glimmer/provider.cu)
 set_target_properties(xavier-dla PROPERTIES
-    CUDA_ARCHITECTURES 72
+    CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}"
     CUDA_STANDARD 17
     CUDA_STANDARD_REQUIRED ON
     POSITION_INDEPENDENT_CODE ON)
@@ -37,6 +37,8 @@ if (NVTX_INCLUDE)
     target_include_directories(xavier-dla PRIVATE "${NVTX_INCLUDE}")
 endif()
 target_compile_definitions(xavier-dla PRIVATE GGML_CUDA_SM72_PROVIDER)
+# The graph-scoped Lt plans also instantiate std::optional in mm.cu.
+target_compile_features(ggml-cuda PRIVATE cuda_std_17)
 target_compile_definitions(ggml-cuda PRIVATE GGML_CUDA_SM72_PROVIDER)
 target_sources(ggml-cuda PRIVATE $<TARGET_OBJECTS:xavier-dla>)
 target_link_options(ggml-cuda PRIVATE "LINKER:--exclude-libs,libtegra_dla.a")
