@@ -294,11 +294,14 @@ static void test_draft_table() {
     const llama_pos positions[] = { 32, 33, 34, 35 };
     const int32_t order[] = { 0, 1, 2, 3 };
     const int32_t reverse[] = { 0, 2, 1, 3 };
-    GGML_ASSERT(d.matches(4, ids, positions, order));
-    GGML_ASSERT(!d.matches(3, ids, positions, order));
-    GGML_ASSERT(!d.matches(4, ids, positions, reverse));
+    GGML_ASSERT(d.matches(4, ids, positions, order, 7));
+    GGML_ASSERT(!d.matches(3, ids, positions, order, 7));
+    GGML_ASSERT(!d.matches(4, ids, positions, reverse, 7));
+    GGML_ASSERT(!d.matches(4, ids, positions, order, LLAMA_TOKEN_NULL));
+    const llama_token wrong_noise[] = { 3, 7, 7, 9 };
+    GGML_ASSERT(!d.matches(4, wrong_noise, positions, order, 7));
     ++d.start;
-    GGML_ASSERT(!d.matches(4, ids, positions, order));
+    GGML_ASSERT(!d.matches(4, ids, positions, order, 7));
     --d.start;
     d.tree[0] = {3,-1,0,0,0,3,3};
     d.tree[1] = {5, 0,1,2,0,1,5};

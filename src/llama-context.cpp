@@ -2568,7 +2568,8 @@ static bool llama_queue_draft(const llama_draft_proposal & draft, ggml_backend_t
             ubatch.n_seqs_unq != 1 || ubatch.n_pos != 1 || ubatch.is_mixed() ||
             ubatch.embd || ubatch.embd_row || ubatch.embd_state || !ubatch.data ||
             !ubatch.data->embd_state_row.empty() || ubatch.data->batch_idxs.size() != ubatch.n_tokens ||
-            !draft.matches(ubatch.n_tokens, ubatch.token, ubatch.pos, ubatch.data->batch_idxs.data())) {
+            !draft.matches(ubatch.n_tokens, ubatch.token, ubatch.pos, ubatch.data->batch_idxs.data(),
+                           model.vocab.token_mask())) {
         return false;
     }
     auto dev = ggml_backend_get_device(backend);

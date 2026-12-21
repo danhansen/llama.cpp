@@ -114,15 +114,19 @@ struct llama_draft_proposal {
     int count = 0;
     node tree[limit] = {};
 
-    bool matches(uint32_t n, const llama_token * tokens, const llama_pos * positions, const int32_t * order) const {
+    // Only the anchor followed by the model's noise tokens may replace
+    // the selector lattice with a compact deterministic proposal.
+    bool matches(uint32_t n, const llama_token * tokens, const llama_pos * positions,
+                 const int32_t * order, llama_token mask) const {
         if (rows < 2 || rows > limit || n != uint32_t(rows) || (k != 8 && k != 16) ||
                 leaves < 1 || leaves > limit || vocab < k || vocab > (1 << 24) ||
-                !tokens || !positions || !order || start < 0 || anchor < 0 || anchor >= vocab || tokens[0] != anchor ||
+                !tokens || !positions || !order || start < 0 || anchor < 0 || anchor >= vocab ||
+                mask < 0 || mask >= vocab ||
                 !(temperature >= 0.05 && temperature <= 10) || !(bias >= -2 && bias <= 2)) {
             return false;
         }
         for (int i = 0; i < rows; ++i) {
-            if (order[i] != i || positions[i] != int64_t(start) + i) {
+            if (order[i] != i || positions[i] != int64_t(start) + i || tokens[i] != (i ? mask : anchor)) {
                 return false;
             }
         }
