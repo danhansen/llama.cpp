@@ -44,18 +44,68 @@ struct stream_owner {
     ~stream_owner() { cudaStreamDestroy(s); }
 };
 
-// The captured graph launches exactly the same stage bodies as the
-// cooperative kernel, with grids sized independently for each stage.
+// A second graph retains all surrounding work but uses the production
+// Xavier projection templates and their independent launch dimensions.
+static __global__ void mega_transform(float * x, int n, float scale, float cap) {
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i < n) {
+        x[i] = cap*tanhf((x[i]*scale)*(1.f/cap));
+    }
+}
+
+static void tuned(pass p, const layer * weights, cudaStream_t s) {
+    auto * t = p.tmp;
+    const auto mat = [&](const uint4 * a, float * y, int m, int k) {
+        // The full mask=15 specialization never loads the unpacked
+        // source. Use a valid, sufficiently large backing range for the
+        // address expressions shared with partially packed templates.
+        sm72_tile_q4<4,5,15,1,1,0,-1><<<m/64,dim3(32,4),0,s>>>(
+                p.net.embedding,a,t->packed,y,k/256,m,p.rows);
+    };
+    const auto small = [&](const uint4 * a, float * y) {
+        constexpr int blocks = hidden/256;
+        sm72_split_q4<13,2,1><<<kv/16,dim3(32,13),blocks*256*sizeof(float),s>>>(
+                a,t->packed,y,blocks,kv,p.rows);
+    };
+    submit<threads_y,embed>(p,0,s);
+    for (int i = 0; i < layers; ++i) {
+        const auto & w = weights[i];
+        submit<threads_y,prepare_qkv>(p,i,s);
+        mat(w.q,t->q,channels,hidden);
+        small(w.k,t->k);
+        small(w.v,t->v);
+        mat(w.gate,t->gate,channels,hidden);
+        submit<threads_y,write_kv>(p,i,s);
+        submit<threads_y,attend>(p,i,s);
+        submit<threads_y,pack_attention>(p,i,s);
+        mat(w.out,t->projected,hidden,channels);
+        submit<threads_y,prepare_ffn>(p,i,s);
+        sm72_pair_q4<2,6,0><<<expanded/32,dim3(32,2),0,s>>>(
+                w.up,w.ffn_gate,t->packed,t->ff,hidden/256,expanded,p.rows);
+        submit<threads_y,pack_ffn>(p,i,s);
+        mat(w.down,t->projected,hidden,expanded);
+    }
+    submit<threads_y,prepare_head>(p,layers,s);
+    mat(p.net.output,t->logits,vocab,hidden);
+    const int count = p.rows*vocab;
+    mega_transform<<<(count+255)/256,256,0,s>>>(t->logits,count,p.net.scale,p.net.cap);
+    submit<threads_y,choose>(p,layers,s);
+}
+
 struct graph_owner {
     cudaGraph_t graph;
     cudaGraphExec_t exec;
-    graph_owner(pass p, cudaStream_t s) {
+    graph_owner(pass p, cudaStream_t s, int grid = 0, const layer * weights = nullptr) {
         gpu(cudaStreamBeginCapture(s,cudaStreamCaptureModeThreadLocal));
-        forward<threads_y>(p,s);
+        if (weights) {
+            tuned(p,weights,s);
+        } else {
+            forward<threads_y>(p,s,grid);
+        }
         gpu(cudaStreamEndCapture(s,&graph));
         size_t n = 0;
         gpu(cudaGraphGetNodes(graph,nullptr,&n));
-        require(n == 4+layers*10,"graph stage count");
+        require(n == (weights ? 5+layers*13 : 4+layers*10),"graph stage count");
         gpu(cudaGraphInstantiate(&exec,graph,nullptr,nullptr,0));
     }
     ~graph_owner() {
@@ -71,9 +121,10 @@ struct approach {
     int registers;
     int local;
     int per_sm;
-    void launch(pass p, cudaStream_t stream, const graph_owner & graph) const {
+    const graph_owner * owner = nullptr;
+    void launch(pass p, cudaStream_t stream) const {
         if (!fn) {
-            gpu(cudaGraphLaunch(graph.exec,stream));
+            gpu(cudaGraphLaunch(owner->exec,stream));
         } else {
             void * args[] = {&p};
             gpu(cudaLaunchCooperativeKernel(fn,dim3(grid),dim3(32,threads_y),args,0,stream));
@@ -167,10 +218,17 @@ static void compare(const result & actual, const result & expected) {
 }
 
 static void study(pass p, int sms, bool profile, cudaStream_t s, const std::string & output) {
+    layer weights[layers];
+    gpu(cudaMemcpy(weights,p.net.weights,sizeof(weights),cudaMemcpyDeviceToHost));
+    const auto best = make_mega<3>("mega3",sms);
     graph_owner graph(p,s);
+    graph_owner fixed(p,s,best.grid);
+    graph_owner native(p,s,0,weights);
     std::vector<approach> cases = {
-        {"graph",nullptr,0,0,0,0},
-        make_mega<2>("mega2",sms), make_mega<3>("mega3",sms), make_mega<4>("mega4",sms),
+        {"graph",nullptr,0,0,0,0,&graph},
+        {"grid",nullptr,best.grid,0,0,0,&fixed},
+        {"tuned",nullptr,0,0,0,0,&native},
+        best,
     };
     std::vector<unsigned char> prefix(size_t(2)*layers*p.capacity*kv*sizeof(half));
     gpu(cudaMemcpy(prefix.data(),p.cache,prefix.size(),cudaMemcpyDeviceToHost));
@@ -181,10 +239,10 @@ static void study(pass p, int sms, bool profile, cudaStream_t s, const std::stri
         gpu(cudaMemsetAsync(p.tmp,0,sizeof(scratch),s));
         gpu(cudaMemsetAsync(p.tmp->logits,0xff,sizeof(p.tmp->logits),s));
         gpu(cudaMemcpyAsync(p.cache,prefix.data(),prefix.size(),cudaMemcpyHostToDevice,s));
-        v.launch(p,s,graph);
+        v.launch(p,s);
         gpu(cudaStreamSynchronize(s));
         auto current = read_back(p,prefix);
-        if (!v.fn) {
+        if (expected.ids.empty()) {
             expected = std::move(current);
         } else {
             compare(current,expected);
@@ -220,7 +278,7 @@ static void study(pass p, int sms, bool profile, cudaStream_t s, const std::stri
             }
             const auto before = clock_type::now();
             gpu(cudaEventRecord(start,s));
-            v.launch(p,s,graph);
+            v.launch(p,s);
             gpu(cudaEventRecord(stop,s));
             gpu(cudaMemcpyAsync(sample,p.tmp->best,p.rows*sizeof(int),cudaMemcpyDeviceToHost,s));
             gpu(cudaStreamSynchronize(s));

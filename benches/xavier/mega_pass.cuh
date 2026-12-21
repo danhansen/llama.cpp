@@ -383,7 +383,7 @@ static __global__ void mega_stage(pass p, int il) {
 }
 
 template<int W, stage S>
-static inline void submit(pass p, int il, cudaStream_t stream) {
+static inline void submit(pass p, int il, cudaStream_t stream, int grid = 0) {
     // Graph baseline. Independent warps get an unrestricted grid. Use the
     // same per-row thread count and reduction order as the persistent grid.
     const int work = S == project_qkv ? 2*(channels+kv)/16 :
@@ -394,27 +394,27 @@ static inline void submit(pass p, int il, cudaStream_t stream) {
                      S == attend ? p.rows*heads :
                      S == pack_attention ? p.rows*(channels/256) :
                      S == pack_ffn ? p.rows*(expanded/256) : p.rows*W;
-    mega_stage<W,S><<<(work+W-1)/W, dim3(32,W), 0, stream>>>(p,il);
+    mega_stage<W,S><<<grid ? grid : (work+W-1)/W, dim3(32,W), 0, stream>>>(p,il);
 }
 
 template<int W>
-static inline void forward(pass p, cudaStream_t stream) {
-    submit<W,embed>(p,0,stream);
+static inline void forward(pass p, cudaStream_t stream, int grid = 0) {
+    submit<W,embed>(p,0,stream,grid);
     for (int i = 0; i < layers; ++i) {
-        submit<W,prepare_qkv>(p,i,stream);
-        submit<W,project_qkv>(p,i,stream);
-        submit<W,write_kv>(p,i,stream);
-        submit<W,attend>(p,i,stream);
-        submit<W,pack_attention>(p,i,stream);
-        submit<W,project_out>(p,i,stream);
-        submit<W,prepare_ffn>(p,i,stream);
-        submit<W,swiglu>(p,i,stream);
-        submit<W,pack_ffn>(p,i,stream);
-        submit<W,project_down>(p,i,stream);
+        submit<W,prepare_qkv>(p,i,stream,grid);
+        submit<W,project_qkv>(p,i,stream,grid);
+        submit<W,write_kv>(p,i,stream,grid);
+        submit<W,attend>(p,i,stream,grid);
+        submit<W,pack_attention>(p,i,stream,grid);
+        submit<W,project_out>(p,i,stream,grid);
+        submit<W,prepare_ffn>(p,i,stream,grid);
+        submit<W,swiglu>(p,i,stream,grid);
+        submit<W,pack_ffn>(p,i,stream,grid);
+        submit<W,project_down>(p,i,stream,grid);
     }
-    submit<W,prepare_head>(p,layers,stream);
-    submit<W,project_head>(p,layers,stream);
-    submit<W,choose>(p,layers,stream);
+    submit<W,prepare_head>(p,layers,stream,grid);
+    submit<W,project_head>(p,layers,stream,grid);
+    submit<W,choose>(p,layers,stream,grid);
 }
 
 template<int W, stage S>
