@@ -1,5 +1,5 @@
-// Compare the SM72 RMS input packer with the separate, corrected quantizer.
-// Execute with and without GGML_CUDA_SM72_RMS_TAIL in fresh processes, then
+// Compare RMS and sigmoid packers with the separate, corrected quantizer.
+// Execute with and without the selected fusion in fresh processes, then
 // compare the binary results. The scheduler supplies real conversion scratch.
 #include "ggml.h"
 #include "ggml-alloc.h"
@@ -54,7 +54,7 @@ int column(int row, int pass, int index, int k) {
     return (row+pass+51*index)%k;
 }
 
-size_t exercise(ggml_backend_t gpu, ggml_backend_t cpu, FILE * out, int k, int n, bool pair, bool mixed) {
+size_t exercise(ggml_backend_t gpu, ggml_backend_t cpu, FILE * out, int k, int n, bool pair, bool mixed, bool sigmoid = false) {
     constexpr int width = 256;
     check(n >= 6 && k > 65*6*6, "correction fixture extent");
     auto * data = ggml_init({1<<20, nullptr, true});
@@ -106,7 +106,15 @@ size_t exercise(ggml_backend_t gpu, ggml_backend_t cpu, FILE * out, int k, int n
         // written, as it would be at the following residual addition.
         ggml_set_output(src);
     }
-    auto * act = ggml_mul(ctx, ggml_rms_norm(ctx, src, 1e-6f), gain);
+    ggml_tensor * act;
+    if (sigmoid) {
+        auto * g = ggml_sigmoid(ctx, skip);
+        act = mixed ? ggml_mul(ctx, g, x) : ggml_mul(ctx, x, g);
+        ggml_set_output(act);
+    } else {
+        act = ggml_mul(ctx, ggml_rms_norm(ctx, src, 1e-6f), gain);
+    }
+    auto * retained = sigmoid ? act : pair ? src : nullptr;
     // Exercise both a full, zero-offset view and the original tensor.
     // The optional gate requires the ordinary, uncorrected encoding.
     auto * view = ggml_reshape_2d(ctx, act, k, n);
@@ -131,7 +139,7 @@ size_t exercise(ggml_backend_t gpu, ggml_backend_t cpu, FILE * out, int k, int n
     check(sched && ggml_backend_sched_alloc_graph(sched, graph), "scheduler");
     check(ggml_backend_sched_get_n_splits(sched)==1 && ggml_backend_sched_get_tensor_backend(sched,act)==gpu,
           "unexpected split");
-    check(act->extra, "no conversion scratch");
+    if (!sigmoid) check(act->extra, "no conversion scratch");
 
     size_t count = 0;
     std::vector<float> previous;
@@ -155,9 +163,9 @@ size_t exercise(ggml_backend_t gpu, ggml_backend_t cpu, FILE * out, int k, int n
         }
         check(ggml_backend_sched_graph_compute(sched,graph)==GGML_STATUS_SUCCESS, "graph compute");
         const size_t count_out = outputs.size()*n*width;
-        std::vector<float> current(count_out + (pair ? size_t(n)*k : 0));
-        if (pair) {
-            ggml_backend_tensor_get(src, current.data()+count_out, 0, ggml_nbytes(src));
+        std::vector<float> current(count_out + (retained ? size_t(n)*k : 0));
+        if (retained) {
+            ggml_backend_tensor_get(retained, current.data()+count_out, 0, ggml_nbytes(retained));
         }
         for (size_t j = 0; j < outputs.size(); ++j) {
             auto * y = outputs[j];
@@ -172,9 +180,9 @@ size_t exercise(ggml_backend_t gpu, ggml_backend_t cpu, FILE * out, int k, int n
                 check(!std::equal(current.begin()+offset, current.begin()+offset+n*width,
                                   previous.begin()+offset), "stale projection");
             }
-            if (pair) {
+            if (retained) {
                 check(!std::equal(current.begin()+count_out, current.end(), previous.begin()+count_out),
-                      "stale residual");
+                      "stale retained output");
             }
         }
         if (pass == 2) {
@@ -194,23 +202,35 @@ size_t exercise(ggml_backend_t gpu, ggml_backend_t cpu, FILE * out, int k, int n
 }
 
 int main(int argc, char ** argv) try {
-    check(argc==2, "usage: check_rms_tail OUTPUT.f32");
+    const bool gate = argc == 3 && std::strcmp(argv[2], "--gate")==0;
+    check(argc==2 || gate, "usage: check_rms_tail OUTPUT.f32 [--gate]");
     FILE * out = std::fopen(argv[1], "wbx");
     check(out, "create a fresh output file");
     auto * gpu = ggml_backend_cuda_init(0);
     auto * cpu = ggml_backend_cpu_init();
     check(gpu && cpu, "backends");
     size_t total = 0;
-    for (int k : {4352,6656,8192}) {
-        for (bool pair : {false,true}) {
+    if (gate) {
+        for (int k : {4096,4352,8192}) {
             for (bool mixed : {false,true}) {
-                for (int n : {129,256}) {
-                    total += exercise(gpu,cpu,out,k,n,pair,mixed);
+                for (int n : {128,129,256}) {
+                    total += exercise(gpu,cpu,out,k,n,false,mixed,true);
                 }
             }
         }
+        total += exercise(gpu,cpu,out,4096,2048,false,false,true);
+    } else {
+        for (int k : {4352,6656,8192}) {
+            for (bool pair : {false,true}) {
+                for (bool mixed : {false,true}) {
+                    for (int n : {129,256}) {
+                        total += exercise(gpu,cpu,out,k,n,pair,mixed);
+                    }
+                }
+            }
+        }
+        total += exercise(gpu,cpu,out,6656,2048,true,false);
     }
-    total += exercise(gpu,cpu,out,6656,2048,true,false);
     check(std::fclose(out)==0, "output file");
     ggml_backend_free(cpu);
     ggml_backend_free(gpu);

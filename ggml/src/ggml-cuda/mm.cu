@@ -1830,6 +1830,76 @@ static float sm72_tail_cutoff(int k) {
     return sigma > 0 ? float(sigma) : k > 8192 ? 10.0f : 6.0f;
 }
 
+// Preserve the dense result for other readers and providers. The projection
+// reuses the second scratch view when it requests the corrected INT8 input.
+static __global__ void __launch_bounds__(512) sm72_sigmoid_pack(
+        const float4 * src, const float4 * gate, float4 * dst,
+        unsigned * __restrict__ codes, float * __restrict__ gains,
+        sm72_tail_entry * __restrict__ entries, int * __restrict__ counts,
+        int k, int n, int valid, float cutoff) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 720
+    const int r = blockIdx.x;
+    float4 values[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int j = threadIdx.x + i*512;
+        float4 v = make_float4(0,0,0,0);
+        if (r < valid && j < k/4) {
+            const int p = r*(k/4) + j;
+            const float4 a = src[p], g = gate[p];
+            // Same sigmoid and FP32 product as unary_gated_op_kernel.
+            v.x = (1.f/(1.f + expf(-g.x)))*a.x;
+            v.y = (1.f/(1.f + expf(-g.y)))*a.y;
+            v.z = (1.f/(1.f + expf(-g.z)))*a.z;
+            v.w = (1.f/(1.f + expf(-g.w)))*a.w;
+            dst[p] = v;
+        }
+        values[i] = v;
+    }
+    sm72_pack_corrected<512>(values, codes, gains, entries, counts, k, n, cutoff);
+#endif
+}
+
+bool sm72_gate_can_pack(const ggml_backend_cuda_context & ctx, const ggml_tensor * x) {
+    static const bool enabled = ggml_cuda_env_flag("GGML_CUDA_SM72_LT8_GATE_PACK");
+    static const int policy = ggml_cuda_env_int("GGML_CUDA_SM72_LT8", 0);
+    static const int mask = ggml_cuda_env_int("GGML_CUDA_SM72_LT8_OUTLIERS", 0);
+    return enabled && (policy == 1 || policy == 2) && (mask & (x->ne[0] <= 4096 ? 2 : 4)) &&
+           sm72_lt_min_rows() <= 2048 && sm72_imma_compiled(ggml_cuda_info().devices[ctx.device].cc) &&
+           x->type == GGML_TYPE_F32 && ggml_is_matrix(x) && x->ne[0] >= 2048 && x->ne[0] <= 8192 && x->ne[0]%256 == 0;
+}
+
+bool sm72_sigmoid_mul(ggml_backend_cuda_context & ctx, const ggml_tensor * sig, ggml_tensor * dst) {
+    if (!sm72_gate_can_pack(ctx, dst) || ctx.curr_stream_no != 0 ||
+            (dst->src[0] != sig && dst->src[1] != sig) || sig->type != GGML_TYPE_F32 || dst->ne[1] < 17 ||
+            dst->ne[1] < sm72_lt_min_rows() || dst->ne[1] > 2048) {
+        return false;
+    }
+    auto * scratch = ggml_cuda_convert_scratch(dst);
+    const auto * gate = sig->src[0];
+    const auto * x = dst->src[dst->src[0] == sig ? 1 : 0];
+    const int k = dst->ne[0], valid = dst->ne[1], n = GGML_PAD(valid, 32);
+    if (!scratch || ggml_nbytes(scratch) < sm72_tail_bytes(k,n) || x == sig ||
+            gate->type != GGML_TYPE_F32 || x->type != GGML_TYPE_F32 ||
+            !ggml_are_same_shape(gate, dst) || !ggml_are_same_shape(x, dst) ||
+            !ggml_is_contiguous(gate) || !ggml_is_contiguous(x) || !ggml_is_contiguous(dst) ||
+            ((uintptr_t(gate->data)|uintptr_t(x->data)|uintptr_t(dst->data)|uintptr_t(scratch->data)) & 15)) {
+        return false;
+    }
+    const int words = n*(k/4);
+    auto * codes = static_cast<unsigned *>(scratch->data) + words + n;
+    auto * gains = reinterpret_cast<float *>(codes + words);
+    auto * entries = reinterpret_cast<sm72_tail_entry *>(gains+n);
+    auto * counts = reinterpret_cast<int *>(entries+n*sm72_tail_limit);
+    sm72_sigmoid_pack<<<n,512,0,ctx.stream()>>>(
+        static_cast<const float4 *>(x->data), static_cast<const float4 *>(gate->data),
+        static_cast<float4 *>(dst->data), codes, gains, entries, counts, k, n, valid, sm72_tail_cutoff(k));
+    CUDA_CHECK(cudaGetLastError());
+    ggml_set_op_params_i32(scratch, sm72_tail_ready, sm72_tail_only);
+    ctx.convert_scratch_set(scratch, valid, GGML_TYPE_I8);
+    return true;
+}
+
 template<bool Pair>
 static void sm72_launch_rms(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_tensor * mul,
                             ggml_tensor * dst, ggml_tensor * scratch, bool prefer_tail, float eps,

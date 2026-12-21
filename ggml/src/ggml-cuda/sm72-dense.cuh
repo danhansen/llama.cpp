@@ -63,6 +63,8 @@ static inline size_t sm72_tail_bytes(int k, int rows) {
 bool sm72_verify_pair(ggml_backend_cuda_context & ctx, const ggml_tensor * up, const ggml_tensor * gate, ggml_tensor * glu);
 bool sm72_lt_pair(ggml_backend_cuda_context & ctx, ggml_tensor * up, const ggml_tensor * gate, ggml_tensor * glu);
 bool sm72_rms_can_pack(const ggml_backend_cuda_context & ctx, const ggml_tensor * x);
+bool sm72_gate_can_pack(const ggml_backend_cuda_context & ctx, const ggml_tensor * x);
+bool sm72_sigmoid_mul(ggml_backend_cuda_context & ctx, const ggml_tensor * sig, ggml_tensor * dst);
 bool sm72_lt_norm(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_tensor * mul,
                   ggml_tensor * dst, ggml_tensor * scratch, float eps, bool prefer_tail);
 bool sm72_rms_sequence(ggml_backend_cuda_context & ctx, ggml_tensor * post, ggml_tensor * weighted,

@@ -3061,6 +3061,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SILU }) ||
         ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SIGMOID }) ||
         ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SOFTPLUS })) {
+#if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
+        if (ggml_get_unary_op(node) == GGML_UNARY_OP_SIGMOID &&
+                sm72_sigmoid_mul(*cuda_ctx, node, cgraph->nodes[i + 1])) {
+            return 1;
+        }
+#endif
         ggml_cuda_op_unary_mul(*cuda_ctx, node, cgraph->nodes[i + 1]);
         return 1;
     }
@@ -3316,9 +3322,10 @@ void ggml_cuda_convert_add_scratch([[maybe_unused]] const ggml_backend_cuda_cont
         return env == nullptr || atoi(env) != 0;
     }();
 
-    // producers: the MUL of a fused RMS_NORM -> MUL, it writes q8_1 rows for MMVQ
+    // A fused RMS or sigmoid product can hand converted rows to its readers.
     struct producer_info {
-        int norm; // the RMS_NORM, the MUL is norm + 1
+        int start; // first node of the fused operation, the MUL is start + 1
+        bool gate; // sigmoid products only support corrected SM72 projections
         int last; // the last node that may read the converted rows, -1 if none
     };
     std::unordered_map<const ggml_tensor *, producer_info> producers;
@@ -3326,7 +3333,18 @@ void ggml_cuda_convert_add_scratch([[maybe_unused]] const ggml_backend_cuda_cont
     for (int i = 0; i + 1 < cgraph->n_nodes; ++i) {
         ggml_tensor * node = cgraph->nodes[i];
         ggml_tensor * mul  = cgraph->nodes[i + 1];
-        if (node->op != GGML_OP_RMS_NORM || mul->op != GGML_OP_MUL || (mul->src[0] != node && mul->src[1] != node)) {
+        if (mul->op != GGML_OP_MUL || (mul->src[0] != node && mul->src[1] != node)) {
+            continue;
+        }
+        bool gate = false;
+#if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
+        if (node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_SIGMOID) {
+            // A previous split may have qualified with a different layout.
+            mul->extra = nullptr;
+            gate = sm72_gate_can_pack(ctx, mul);
+        }
+#endif
+        if (node->op != GGML_OP_RMS_NORM && !gate) {
             continue;
         }
         // a link left from an earlier split of the same graph
@@ -3337,7 +3355,7 @@ void ggml_cuda_convert_add_scratch([[maybe_unused]] const ggml_backend_cuda_cont
         if (!enabled || (mul->type != GGML_TYPE_F32 && mul->type != GGML_TYPE_BF16) || ne0 % QK8_1 != 0 || ne0 > 4*4096) {
             continue;
         }
-        producers[mul] = { i, -1 };
+        producers[mul] = { i, gate, -1 };
     }
 
     if (producers.empty()) {
@@ -3355,7 +3373,8 @@ void ggml_cuda_convert_add_scratch([[maybe_unused]] const ggml_backend_cuda_cont
             continue;
         }
         auto it = producers.find(ggml_cuda_convert_producer(src1));
-        if (it != producers.end() && j > it->second.norm + 1 && it->first->ne[0] == src1->ne[0]) {
+        if (it != producers.end() && j > it->second.start + 1 && it->first->ne[0] == src1->ne[0] &&
+                (!it->second.gate || (node->op == GGML_OP_MUL_MAT && src0->type == GGML_TYPE_Q4_K))) {
             it->second.last = std::max(it->second.last, ggml_cuda_convert_chain_end(cgraph, j));
         }
     }
@@ -3370,7 +3389,9 @@ void ggml_cuda_convert_add_scratch([[maybe_unused]] const ggml_backend_cuda_cont
 #if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
         // Reserve the auxiliary matrix only for rows supported by the
         // SM72 RMS packer. Keep capacity independent of the current batch.
-        if (sm72_rms_can_pack(ctx, producer)) {
+        if (info.gate) {
+            nbytes = sm72_tail_bytes(int(producer->ne[0]), 2048);
+        } else if (sm72_rms_can_pack(ctx, producer)) {
             nbytes = std::max(nbytes, 2048*(size_t(producer->ne[0]) + sizeof(float)));
             static const bool carry = (ggml_cuda_env_int("GGML_CUDA_SM72_LT8_OUTLIERS", 0) & 4) != 0;
             if (carry) {
@@ -3378,7 +3399,7 @@ void ggml_cuda_convert_add_scratch([[maybe_unused]] const ggml_backend_cuda_cont
             }
         }
 #endif
-        ggml_tensor * scratch = params->add_scratch(params->user_data, nbytes, cgraph->nodes[info.norm], cgraph->nodes[info.last]);
+        ggml_tensor * scratch = params->add_scratch(params->user_data, nbytes, cgraph->nodes[info.start], cgraph->nodes[info.last]);
         const_cast<ggml_tensor *>(producer)->extra = scratch;
         scratch->extra = const_cast<ggml_tensor *>(producer);
     }

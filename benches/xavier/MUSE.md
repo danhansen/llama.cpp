@@ -584,6 +584,20 @@ Check the Nsight symbols for both `sm72_rms_pack<false, true>` and `sm72_rms_pac
 
 To test independently, hold `GGML_CUDA_SM72_RMS_TAIL` fixed and compare the two `check_rms_tail` files with the epilogue switch off and on. In a profile check the boolean template argument on `sm72_residual_output` and measure whole prompt time separately. The change is opt-in and affects the corrected projection path only.
 
+### Fuse sigmoid multiplication and correction
+
+With `GGML_CUDA_SM72_LT8_GATE_PACK=1` the existing sigmoid and elementwise multiply fusion can also produce the corrected INT8 input for a Q4_K projection. A single block processes each FP32 row of 2,048 through 8,192 elements, in multiples of 256. The original FP32 product stays available to other readers, including split providers. Scratch is confined to the graph split and holds the same corrected view used for RMS. Ineligible readers still have the ordinary FP32 path. This option does not require the RMS fusion.
+
+Use the same settings and executable as the RMS test, with the balanced correction threshold and `GGML_CUDA_SM72_LT8_MIN=129`. Run this check in the same shell.
+
+```sh
+GGML_CUDA_SM72_LT8_GATE_PACK=0 build/bin/check_rms_tail "$results/gate-base.f32" --gate
+GGML_CUDA_SM72_LT8_GATE_PACK=1 build/bin/check_rms_tail "$results/gate-fused.f32" --gate
+cmp "$results/gate-base.f32" "$results/gate-fused.f32"
+```
+
+The test covers both multiply orders, an unchanged 128-row fallback, mixed ordinary and corrected readers, changing inputs, 129-row partial blocks and 2,048-row prefill. In a profile verify that `sm72_sigmoid_pack` appears only at or above the configured minimum. For an independent fallback check disable `GGML_CUDA_CONVERT_SCRATCH` and compare again.
+
 ### Wide prompt precision with constant decode settings
 
 The four modes use the same INT4 Q4_K target and DFlash2 draft. The floating-point controls disable the wide LT8 and fused GLU paths. FP16 here means half operands and FP32 accumulation in the wide projection product. FP32 means conversion to FP32 for those cuBLAS products. Narrow verification still uses the same quantized kernels. These measurements do not compare full-precision weights.
