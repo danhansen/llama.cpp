@@ -1621,20 +1621,36 @@ static __global__ void sm72_residual_columns(const unsigned * __restrict__ src,
     dst[(group*32+c)*(m/4) + row/4 + t%8] = packed;
 }
 
+template<bool Grouped>
 static __global__ void sm72_residual_output(
         const int * __restrict__ src, float4 * __restrict__ dst,
         const float2 * __restrict__ sg, const float * __restrict__ xg,
         const char4 * __restrict__ weights, const sm72_tail_entry * __restrict__ tail,
         const int * __restrict__ counts, int m, int valid, int stride) {
-    const int t = threadIdx.x, row = blockIdx.x*128, token = blockIdx.y*8;
-    __shared__ int tile[128][9];
+    int bx = blockIdx.x, by = blockIdx.y;
+    if constexpr (Grouped) {
+        // Schedule the four adjacent 8-token blocks for the same 128 channels
+        // together. The caller rounds n to a multiple of 32, including the tail.
+        const int q = (by%4)*gridDim.x + bx;
+        bx = q/4;
+        by = by/4*4 + q%4;
+    }
+    const int t = threadIdx.x, row = bx*128, token = by*8;
+    // Four consecutive channels per lane. Use a stride of 33 words
+    // for the grouped transpose so the warp reads a different bank in every lane.
+    constexpr int width = Grouped ? 8 : 2;
+    __shared__ int tile[256/width][4*width+1];
+    __shared__ float4 scales[32];
     const int offset = ((token/32)*m + row + t/2)*32 + token%32 + (t%2)*4;
     const int4 x = *reinterpret_cast<const int4 *>(src + offset);
-    const int s = (t%2)*4;
-    tile[t/2][s]   = x.x;
-    tile[t/2][s+1] = x.y;
-    tile[t/2][s+2] = x.z;
-    tile[t/2][s+3] = x.w;
+    const int s = (t%width)*4;
+    tile[t/width][s]   = x.x;
+    tile[t/width][s+1] = x.y;
+    tile[t/width][s+2] = x.z;
+    tile[t/width][s+3] = x.w;
+    if constexpr (Grouped) {
+        if (t < 128) reinterpret_cast<float *>(scales)[t] = sg[row+t].x;
+    }
     __syncthreads();
     const int u = t/32, r = token + u, col = (t%32)*4;
     if (r >= valid) return;
@@ -1642,7 +1658,9 @@ static __global__ void sm72_residual_output(
     const float a = xg[r];
     float v[4];
 #pragma unroll
-    for (int j = 0; j < 4; ++j) v[j] = float(tile[col+j][u])*a;
+    for (int j = 0; j < 4; ++j) {
+        v[j] = float(Grouped ? tile[col/4][j*8+u] : tile[col+j][u])*a;
+    }
 #pragma unroll 4
     for (int i = 0; i < ne; ++i) {
         const sm72_tail_entry e = tail[r*sm72_tail_limit + i];
@@ -1652,8 +1670,16 @@ static __global__ void sm72_residual_output(
         v[2] = fmaf(float(q.z), e.value, v[2]);
         v[3] = fmaf(float(q.w), e.value, v[3]);
     }
+    if constexpr (Grouped) {
+        const float4 g = scales[col/4];
+        v[0] *= g.x;
+        v[1] *= g.y;
+        v[2] *= g.z;
+        v[3] *= g.w;
+    } else {
 #pragma unroll
-    for (int j = 0; j < 4; ++j) v[j] *= sg[row+col+j].x;
+        for (int j = 0; j < 4; ++j) v[j] *= sg[row+col+j].x;
+    }
     dst[r*(stride/4)+(row+col)/4] = make_float4(v[0],v[1],v[2],v[3]);
 }
 
@@ -2106,7 +2132,9 @@ static bool sm72_lt_run(ggml_backend_cuda_context & ctx,const ggml_tensor * w,co
             sm72_lt_swiglu<<<dim3(m/32,n/32),dim3(32,8),0,stream>>>(
                 z.get(),gz.get(),static_cast<float *>(y->data),up_gain,gate_gain,gains,m,valid,stride);
         } else if (carry) {
-            sm72_residual_output<<<dim3(m/128,n/8),256,0,stream>>>(
+            static const bool group_tiles = ggml_cuda_env_flag("GGML_CUDA_SM72_LT8_EPILOGUE");
+            const auto output = group_tiles ? sm72_residual_output<true> : sm72_residual_output<false>;
+            output<<<dim3(m/128,n/8),256,0,stream>>>(
                 z.get(),static_cast<float4 *>(y->data),up_gain,gains,
                 reinterpret_cast<const char4 *>(extra.get()),entries,sizes,m,valid,stride);
         } else if constexpr (Alternate) {

@@ -578,6 +578,12 @@ cmp "$results/base.f32" "$results/fused.f32"
 
 Check the Nsight symbols for both `sm72_rms_pack<false, true>` and `sm72_rms_pack<true, true>`. The test includes variable inputs, exact replay, a zero-offset view, a mixed gated reader, a partial final tile and a complete 2,048-row block. The two controlled rows have 64 and 65 equal-magnitude peaks after normalization, exercising the last valid count and the overflow fallback. Every projection and each live residual must respond when inputs change.
 
+### Group the corrected INT8 output tiles
+
+`GGML_CUDA_SM72_LT8_EPILOGUE=1` schedules all four eight-token blocks of a COL32 panel next to each other for a given range of 128 output channels. The CUDA kernel pads the shared transpose, shares the channel scales across the eight warps and keeps the original sparse correction order. The caller pads the activation count to 32 rows. Each warp still checks the number of live tokens before writing the result with its full destination stride.
+
+To test independently, hold `GGML_CUDA_SM72_RMS_TAIL` fixed and compare the two `check_rms_tail` files with the epilogue switch off and on. In a profile check the boolean template argument on `sm72_residual_output` and measure whole prompt time separately. The change is opt-in and affects the corrected projection path only.
+
 ### Wide prompt precision with constant decode settings
 
 The four modes use the same INT4 Q4_K target and DFlash2 draft. The floating-point controls disable the wide LT8 and fused GLU paths. FP16 here means half operands and FP32 accumulation in the wide projection product. FP32 means conversion to FP32 for those cuBLAS products. Narrow verification still uses the same quantized kernels. These measurements do not compare full-precision weights.
