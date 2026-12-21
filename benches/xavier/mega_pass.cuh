@@ -16,6 +16,11 @@ constexpr int kv = kv_heads * head_dim;
 constexpr int vocab = 202048;
 constexpr int width = 16;
 constexpr int window = 2048;
+#ifndef XAVIER_MEGA_STRIPES
+#    define XAVIER_MEGA_STRIPES 4
+#endif
+constexpr int stripes = XAVIER_MEGA_STRIPES;
+static_assert(stripes == 1 || stripes == 2 || stripes == 4 || stripes == 8);
 
 struct layer {
     const uint4 * q;
@@ -314,6 +319,98 @@ static __device__ __forceinline__ void attention(pass p, int il) {
     }
 }
 
+// Keep several independent online softmaxes for each query, one per
+// subgroup. Reduce their maxima, denominators and numerators in FP32.
+// All lanes reach every shuffle, even on the last partial set of keys.
+template<int P>
+static __device__ __forceinline__ void striped_attention(pass p, int il) {
+    static_assert(P == 2 || P == 4 || P == 8);
+    constexpr int group = 32/P;
+    constexpr int values = head_dim/group;
+    const int stripe = lane_id()/group;
+    const int i = lane_id()%group*values;
+    for (int id = warp_id(); id < p.rows*heads; id += warps()) {
+        const int head = (id%heads)/(heads/kv_heads);
+        const int pos = p.position+id/heads;
+        const int start = il%4 == 3 ? 0 : max(0,pos-window+1);
+        const int qi = id*head_dim+i;
+        float q[values];
+        float a[values] = {};
+#pragma unroll
+        for (int j = 0; j < values; ++j) {
+            q[j] = p.tmp->q[qi+j];
+        }
+        float hi = -CUDART_INF_F;
+        float z = 0;
+        for (int tile = start; tile <= pos; tile += P) {
+            const int j = min(tile+stripe,pos);
+            const half * k = p.cache + (il*2*p.capacity+j)*kv + head*head_dim+i;
+            const half * v = k + p.capacity*kv;
+            uint4 keys[values/8], vals[values/8];
+#pragma unroll
+            for (int t = 0; t < values/8; ++t) {
+                keys[t] = reinterpret_cast<const uint4 *>(k)[t];
+                vals[t] = reinterpret_cast<const uint4 *>(v)[t];
+            }
+            float dot = 0.f;
+#pragma unroll
+            for (int t = 0; t < values/2; ++t) {
+                half2 b;
+                memcpy(&b,reinterpret_cast<const char *>(keys)+4*t,4);
+                const float2 x = __half22float2(b);
+                dot += q[2*t]*x.x + q[2*t+1]*x.y;
+            }
+#pragma unroll
+            for (int d = group/2; d; d >>= 1) {
+                dot += __shfl_xor_sync(0xffffffffu,dot,d);
+            }
+            if (tile+stripe <= pos) {
+                const float score = dot*0.08838834764831845f;
+                const float next = fmaxf(hi,score);
+                const float old = expf(hi-next), now = expf(score-next);
+#pragma unroll
+                for (int t = 0; t < values/2; ++t) {
+                    half2 b;
+                    memcpy(&b,reinterpret_cast<const char *>(vals)+4*t,4);
+                    const float2 x = __half22float2(b);
+                    a[2*t]   = a[2*t]*old + x.x*now;
+                    a[2*t+1] = a[2*t+1]*old + x.y*now;
+                }
+                z = z*old + now;
+                hi = next;
+            }
+        }
+        float peak = hi;
+#pragma unroll
+        for (int d = group; d < 32; d <<= 1) {
+            peak = fmaxf(peak,__shfl_xor_sync(0xffffffffu,peak,d));
+        }
+        const float factor = expf(hi-peak);
+        z *= factor;
+#pragma unroll
+        for (int t = 0; t < values; ++t) {
+            a[t] *= factor;
+        }
+#pragma unroll
+        for (int d = group; d < 32; d <<= 1) {
+            z += __shfl_xor_sync(0xffffffffu,z,d);
+#pragma unroll
+            for (int t = 0; t < values; ++t) {
+                a[t] += __shfl_xor_sync(0xffffffffu,a[t],d);
+            }
+        }
+        // The reduction is replicated in each stripe. Partition the
+        // output channels so every component is written just once.
+#pragma unroll
+        for (int t = 0; t < values; ++t) {
+            if (t/4 == stripe) {
+                const float g = p.tmp->gate[qi+t];
+                p.tmp->attention[qi+t] = (a[t]/z)/(1.f+expf(-g));
+            }
+        }
+    }
+}
+
 static __device__ __forceinline__ void combine(float & score, int & id, float x, int j) {
     if (x > score || (x == score && j < id)) {
         score = x;
@@ -365,7 +462,11 @@ static __device__ __forceinline__ void execute(pass p, int il) {
     } else if constexpr (S == write_kv) {
         rotate_and_store(p,il);
     } else if constexpr (S == attend) {
-        attention(p,il);
+        if constexpr (stripes == 1) {
+            attention(p,il);
+        } else {
+            striped_attention<stripes>(p,il);
+        }
     } else if constexpr (S == pack_attention || S == pack_ffn) {
         pack<S>(p);
     } else if constexpr (S == choose) {
