@@ -1,6 +1,8 @@
 # SM72 kernels on Jetson AGX Xavier
 
-This branch targets a single 32K sequence on a 32 GB Xavier, CUDA 12.6 and SM72. Its starting point is `8142a9c76663bf117b3583eea5c25f170f9e47f6`. The tests use Qwen4 35B A3B with F16 KV, full GPU offload and lazy access to the second GGUF shard. Keep both shards together. A 32,640-token prompt leaves room for 128 generated tokens.
+This branch starts at `8142a9c76663bf117b3583eea5c25f170f9e47f6` and targets one request at a time on a 32 GB Jetson AGX Xavier with CUDA 12.6. The settings below apply to the named workloads. Building llama.cpp does not select either model preset.
+
+The Qwen4 35B A3B runs below use a 32,768-token slot, F16 KV, full GPU offload and lazy access to the second GGUF shard. Keep both shards together. A 32,640-token prompt leaves room for at most 128 generated tokens.
 
 For the dense text model, see [Muse Glimmer 1.5 on Xavier](MUSE.md). Its guide includes prefill and DFlash2 switches, kernel checks and paired accuracy measurements.
 
@@ -37,17 +39,20 @@ For fused INT8 gate, up and down products with 32-column tiles, `GGML_CUDA_SM72_
 
 Compare hashes for the same routes and weights, then time the whole prompt. In a separate CUDA trace look for one `sm72_split_tiles` launch and four `sm72_imma_moe` launches per eligible chain. Check the GPU time for all five kernels together. The best group depends on the distribution of expert loads.
 
-## Single-stream server
+## Single-stream Qwen4
 
-Set `MODEL` to the first local GGUF file. The grouped expert kernels are opt-in. Set `GGML_CUDA_SM72_MMA=7` to enable the tested expert paths. The draft limit affects proposals only. The target still scores the full vocabulary. To test direct generation omit the draft settings and speculative options.
+Set `MODEL` to the first local GGUF file. For the Q4_K_XL build with the Q8 table, start with grouped expert products and a 2,048-token microbatch for prompt processing. Smaller 512-token batches are useful on tighter memory budgets and were used for the early MTP tests. The following Bash example runs a single loopback slot.
 
 ```bash
-export GGML_CUDA_SM72_MMA=7 GGML_CUDA_SM72_DRAFT=65536
-build/bin/llama-server -m "$MODEL" -ngl 99 -lm dio -lzm on -fit off \
-    -c 32768 -np 1 -t 4 -fa on -b 512 -ub 512 --temp 0 -s 72 \
-    --ctx-checkpoints 0 --cache-ram 0 --no-cache-prompt --no-mmproj \
+export GGML_CUDA_SM72_MMA=7 GGML_CUDA_SM72_MOE_ORDER=4
+options=(-m "$MODEL" -ngl 99 -lm dio -lzm on -fit off
+    -c 32768 -np 1 -t 4 -fa on -b 2048 -ub 2048 --temp 0 -s 72
+    --ctx-checkpoints 0 --cache-ram 0 --no-cache-prompt --no-mmproj)
+LLAMA_QWEN4_MTP_ROWS=65536 build/bin/llama-server "${options[@]}" \
     --spec-type draft-mtp --spec-draft-n-min 1 --spec-draft-n-max 2 --spec-draft-p-min 0
 ```
+
+For direct generation use `build/bin/llama-server "${options[@]}"`. For full-vocabulary MTP leave both `LLAMA_QWEN4_MTP_ROWS` and the older `GGML_CUDA_SM72_DRAFT` unset. The former takes precedence. The model policy applies to single-token draft projections with the expected 248,320-entry vocabulary. It looks back up to 48 tokens, widens the shortlist for high IDs and uses all rows for short histories, transformed outputs, adapters and unsupported layouts. It never truncates the target projection.
 
 For the Qwen4 prefill breakdown and the controlled expert replay, see [Qwen4 routing and grouped products](QWEN_PREFILL.md).
 
