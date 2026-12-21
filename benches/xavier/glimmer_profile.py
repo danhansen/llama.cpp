@@ -6,6 +6,7 @@ checks. Launches outside the Xavier client do not inherit these defaults.
 from dataclasses import dataclass
 import hashlib
 import os
+import subprocess
 from pathlib import Path
 
 TARGET = "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
@@ -177,6 +178,17 @@ def sha256(path):
         for block in iter(lambda: src.read(2**20), b""):
             result.update(block)
     return result.hexdigest()
+
+
+def verify_provider(server):
+    """Ask the actual server/backend pair before hashing or loading a model."""
+    try:
+        result = subprocess.run([str(server), "--list-devices"], stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError("Timeout checking CUDA device support") from exc
+    if result.returncode or b"SM72 provider: glimmer-dla-v1" not in result.stdout.splitlines():
+        raise ValueError("DLA requires one SM72 GPU and a server built with -DLLAMA_XAVIER_DLA=ON")
 
 
 def verify_assets(model, path, layers):

@@ -83,6 +83,21 @@ class Preset(unittest.TestCase):
             self.assertTrue(all(not Path(f).is_absolute() and ".." not in f for f in files))
         self.assertTrue(set(settings.assets(28)).issubset(settings.assets(39)))
 
+    @patch.object(settings.subprocess, "run")
+    def test_dla_provider(self, run):
+        server = Path("/opt/xavier/bin/llama-server")
+        good = b"SM72 provider: glimmer-dla-v1\n"
+        for message, status in [(b"", 0), (good, 1), (good.replace(b"v1", b"v12"), 0)]:
+            run.return_value = SimpleNamespace(stdout=message, returncode=status)
+            with self.assertRaisesRegex(ValueError, "LLAMA_XAVIER_DLA"):
+                settings.verify_provider(server)
+        run.return_value = SimpleNamespace(stdout=good, returncode=0)
+        settings.verify_provider(server)
+        self.assertEqual(run.call_args.args[0], [str(server), "--list-devices"])
+        run.side_effect = settings.subprocess.TimeoutExpired("probe", 60)
+        with self.assertRaisesRegex(ValueError, "Timeout"):
+            settings.verify_provider(server)
+
     def test_identity(self):
         with tempfile.TemporaryDirectory() as name:
             root = Path(name)

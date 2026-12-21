@@ -35,6 +35,8 @@ extern "C" {
 // value indicates a setup failure before submission. For a positive plan,
 // the provider receives exactly one end call on the same stream. The callback
 // must release all per-graph hooks before end returns.
+// A stable versioned capability name for device discovery. No work is submitted.
+extern "C" const char * sm72_provider_name();
 extern "C" int sm72_provider_start(ggml_cgraph * graph, cudaStream_t stream);
 extern "C" void sm72_provider_end(int plan, cudaStream_t stream);
 #endif

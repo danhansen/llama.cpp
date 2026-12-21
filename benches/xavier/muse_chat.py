@@ -251,6 +251,7 @@ def main():
         args.batch = args.profile.batch
         if args.dla_dir:
             layers = int(args.profile.env["LLAMA_XAVIER_GLIMMER_BANK"])
+            glimmer_profile.verify_provider(args.server)
             glimmer_profile.verify_assets(args.model, args.dla_dir, layers)
     except (OSError, ValueError) as exc:
         p.error(str(exc))

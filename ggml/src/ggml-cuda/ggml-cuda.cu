@@ -280,6 +280,12 @@ static int ggml_cuda_parse_id(const char * devName) {
 }
 #endif // defined(GGML_USE_HIP)
 
+#if defined(GGML_CUDA_SM72_PROVIDER)
+static bool sm72_provider_available(const ggml_cuda_device_info & info) {
+    return info.device_count == 1 && info.physical_device_count == 1 && sm72_compiled(info.devices[0].cc);
+}
+#endif
+
 static ggml_cuda_device_info ggml_cuda_init() {
     ggml_cuda_device_info info = {};
 
@@ -518,6 +524,12 @@ static ggml_cuda_device_info ggml_cuda_init() {
     for (int id = 0; id < info.device_count; ++id) {
         info.default_tensor_split[id] /= total_vram;
     }
+
+#if defined(GGML_CUDA_SM72_PROVIDER)
+    if (sm72_provider_available(info)) {
+        GGML_LOG_INFO("SM72 provider: %s\n", sm72_provider_name());
+    }
+#endif
 
     // configure logging to stdout
     // CUBLAS_CHECK(cublasLoggerConfigure(1, 1, 0, nullptr));
@@ -3631,8 +3643,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     // bypass replay for graphs that actually use such a submission plan.
     int external_plan = 0;
 #if defined(GGML_CUDA_SM72_PROVIDER)
-    if (ggml_cuda_info().device_count == 1 && ggml_cuda_info().devices[cuda_ctx->device].cc == 720 &&
-            sm72_can_submit(cuda_ctx->stream())) {
+    if (sm72_provider_available(ggml_cuda_info()) && sm72_can_submit(cuda_ctx->stream())) {
         external_plan = sm72_provider_start(cgraph, cuda_ctx->stream());
         if (external_plan < 0) {
             cuda_ctx->convert_scratch_clear();

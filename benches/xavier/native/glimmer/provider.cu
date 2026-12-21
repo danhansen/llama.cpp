@@ -99,6 +99,10 @@ static int begin(ggml_cgraph * g, cudaStream_t stream) {
 }  // namespace
 }  // namespace glimmer
 
+extern "C" const char * sm72_provider_name() {
+    return "glimmer-dla-v1";
+}
+
 extern "C" int sm72_provider_start(ggml_cgraph * g, cudaStream_t stream) try {
     return glimmer::begin(g, stream);
 } catch (const std::exception & e) {
