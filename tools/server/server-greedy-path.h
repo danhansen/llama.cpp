@@ -37,7 +37,11 @@ struct server_greedy_path {
         const auto * vocab = llama_model_get_vocab(llama_get_model(target));
         result.rows = n;
         result.gather = branching;
-        result.check = mode == 2;
+        // Odd modes return compact decisions. Even modes additionally
+        // compare every selected token with the full sampler.
+        result.check = mode % 2 == 0;
+        result.defer_cap = mode >= 3;
+        result.cooperative = mode >= 5;
         for (int i = 0; i < n; ++i) {
             const auto & row = batch.tokens[i];
             if (!row.output || (n > 1 && indices[i] != i) ||

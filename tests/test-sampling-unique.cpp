@@ -139,7 +139,12 @@ static void test_sampler_state() {
         GGML_ASSERT(!server.prepare(ctx.get(), greedy.get(), view, {4,3}, {0,1,2}, tree));
         common_batch single(ctx.get());
         single.add(3, 1, 0, true);
-        path = server.prepare(ctx.get(), greedy.get(), single, {}, {}, {});
+        for (int i : {3, 4, 5, 6, 1, 2}) {
+            server.mode = i;
+            path = server.prepare(ctx.get(), greedy.get(), single, {}, {}, {});
+            GGML_ASSERT(path && path->check == (i % 2 == 0));
+            GGML_ASSERT(path->defer_cap == (i >= 3) && path->cooperative == (i >= 5));
+        }
         GGML_ASSERT(path && !path->gather && path->rows == 1 && path->parent[0] == -1);
         path->count = 1;
         path->accepted[0] = {0, 4};

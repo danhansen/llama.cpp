@@ -1449,7 +1449,7 @@ private:
 
         try {
             verifier.configure(params_base);
-            const double mode = server_dflash_tree::option("LLAMA_GREEDY_PATH", 0, 0, 2);
+            const double mode = server_dflash_tree::option("LLAMA_GREEDY_PATH", 0, 0, 6);
             if (mode != int(mode)) {
                 throw std::invalid_argument("LLAMA_GREEDY_PATH must be an integer");
             }
