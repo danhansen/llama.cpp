@@ -162,4 +162,135 @@ static __global__ void proposal_select(const float * lattice, int stride, int ro
     }
 }
 
+// Precompute the independent distributions for every (depth, predecessor)
+// before the dependent tree walk. Keep the two terms separate to preserve
+// the rounding of prefix + delta - log(sum) + bias.
+struct alignas(16) transition {
+    double delta;
+    int id;
+    int rank;
+};
+
+struct alignas(16) normalizer {
+    double log_sum;
+    int greedy;
+    int token;
+};
+
+// K threads per predecessor, K predecessors per position. The grid covers
+// positions 1 through rows-1. All partial input rows are checked in full.
+template<int K>
+static __global__ void proposal_prepare(const float * lattice, int stride, int rows, int vocab, double temperature,
+                                         transition * choices, normalizer * norms) {
+    static_assert(K == 8 || K == 16);
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int index = tid / K;
+    const int depth = index/K+1;
+    if (depth >= rows) {
+        return;
+    }
+    const unsigned mask = ((1u << K)-1u) << ((tid & 31) & ~(K-1));
+    const int c = tid % K;
+    const float * ids = lattice + size_t(depth)*stride;
+    const float s = ids[(index%K+1)*K+c];
+    const bool invalid = __any_sync(mask, !isfinite(s) || !valid_id(ids[c], vocab));
+    const auto mx = best<K>({s,c}, mask);
+    const double delta = (double(s)-mx.score) / temperature;
+    const double w = exp(delta);
+    int rank = 0;
+    double sum = 0.0;
+#pragma unroll
+    for (int j=0; j<K; ++j) {
+        const float other = __shfl_sync(mask, s, j, K);
+        rank += other > s || (other == s && j < c);
+        sum += __shfl_sync(mask, w, j, K);
+    }
+    choices[tid] = { delta, invalid ? -1 : int(ids[c]), rank };
+    if (c == 0) {
+        norms[index] = { log(sum), mx.index, invalid ? -1 : int(ids[mx.index]) };
+    }
+}
+
+// Lane i retains the best unconsumed child of prefix i. In each round only
+// two parents change: the new node and the previous winner. The two halves
+// of the warp can therefore refresh the whole queue without a block barrier.
+template<int K>
+static __global__ void proposal_walk(const transition * choices, const normalizer * norms, int rows, int anchor,
+                                      int limit, double bias, row * output) {
+    static_assert(K == 8 || K == 16);
+    const int lane = threadIdx.x;
+    const int slot = lane & 15;
+    row mine = {anchor, -1, 0, 0, 0, 0, anchor};
+    unsigned used = 0;
+    double prefix = 0;
+    int last = -1;
+    int leaves = 1;
+    int linear = 0;
+    winner pending{empty, 0};
+    int payload = 0;
+
+    for (int i=0; i<rows-1; ++i) {
+        // Predecessor IDs are the candidate indices at the previous depth.
+        const int parent = lane < 16 ? i : max(0, last);
+        const int set = __shfl_sync(full, mine.depth*K + mine.candidate, parent);
+        const auto norm = norms[set];
+        const auto chain = norms[i*K+linear];
+        const auto t = choices[set*K + slot%K];
+        if (__any_sync(full, norm.token < 0 || chain.token < 0)) {
+            if (lane < rows) {
+                output[lane] = {};
+            }
+            return;
+        }
+        linear = chain.greedy;
+        const double base = __shfl_sync(full, prefix, parent);
+        const unsigned skip = __shfl_sync(full, used, parent);
+        const bool live = slot < K && !(skip & (1u << slot)) && (limit > 1 || t.rank == 0);
+        const double score = base + t.delta - norm.log_sum + bias;
+        const winner group = best<16>({live ? score : empty, slot});
+        const int meta = __shfl_sync(full, t.id | (t.rank << 24), group.index, 16);
+        const int old_meta = __shfl_sync(full, meta, 16);
+        const double old_score = __shfl_sync(full, group.score, 16);
+        const int old_index = __shfl_sync(full, group.index, 16);
+        if (lane == i || lane == last) {
+            payload = lane == i ? meta : old_meta;
+            pending.score = lane == i ? group.score : old_score;
+            pending.index = lane*K + (lane == i ? group.index : old_index);
+        }
+        if (used && leaves >= limit) {
+            pending.score = empty;
+        }
+
+        // Every new prefix has at least one child and depth <= i. There
+        // is always a valid candidate until the requested budget is full.
+        const winner next = best(pending);
+        last = next.index / K;
+        const int id_rank = __shfl_sync(full, payload, last);
+        const int depth = __shfl_sync(full, mine.depth, last) + 1;
+        leaves += __shfl_sync(full, used, last) != 0;
+        if (lane == last) {
+            used |= 1u << (next.index % K);
+        }
+        if (lane == i+1) {
+            mine = {id_rank & 0xffffff, last, depth, next.index % K, id_rank >> 24, 0, chain.token};
+            prefix = next.score;
+        }
+    }
+
+    // Descending leaf indices and the union of child sequence masks are
+    // the exact membership policy of the reference verifier.
+    const unsigned leaf = __ballot_sync(full, lane < rows && !used);
+    mine.mask = (leaf & (1u << lane)) ? 1 << __popc((leaf >> lane) >> 1) : 0;
+    for (int child=rows-1; child>0; --child) {
+        const int id = __shfl_sync(full, mine.parent, child);
+        const int bits = __shfl_sync(full, mine.mask, child);
+        if (lane == id) {
+            mine.mask |= bits;
+        }
+    }
+    if (lane < rows) {
+        output[lane] = mine;
+    }
+}
+
 } // namespace sm72_proposal
