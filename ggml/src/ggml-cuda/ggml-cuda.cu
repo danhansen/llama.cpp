@@ -5193,7 +5193,18 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
         return (void *) ggml_cuda_draft_tree;
     }
     if (strcmp(name, "ggml_backend_greedy_cap_v1") == 0) {
-        return (void *) ggml_cuda_greedy_cap;
+        // Advertising this procedure changes the shape of the output
+        // graph. Avoid the speculative rebuild on unsupported systems.
+        static const bool available = [] {
+            const auto & info = ggml_cuda_info();
+            for (int i = 0; i < info.device_count; ++i) {
+                if (sm72_compiled(info.devices[i].cc)) {
+                    return true;
+                }
+            }
+            return false;
+        }();
+        return available ? (void *) ggml_cuda_greedy_cap : nullptr;
     }
     if (strcmp(name, "ggml_backend_greedy_path_v1") == 0) {
         return (void *) ggml_cuda_greedy_path;
