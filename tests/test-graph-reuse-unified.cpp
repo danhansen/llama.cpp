@@ -1,6 +1,7 @@
 // Graph shapes and logits for a unified target verifier. No external model required.
 #include "llama-graph.h"
 #include "llama-feature-view.h"
+#include "llama-logit-cap.h"
 
 #include "llama-cpp.h"
 #include "ggml-backend.h"
@@ -11,6 +12,40 @@
 #include <cstdint>
 #include <cstdlib>
 #include <vector>
+
+static void test_deferred_cap() {
+    ggml_context_ptr ctx(ggml_init({ 128 * ggml_tensor_overhead() + ggml_graph_overhead_custom(32, false), nullptr, true }));
+    auto * c = ctx.get();
+    auto * gf = ggml_new_graph_custom(c, 32, false);
+    auto * w = ggml_new_tensor_2d(c, GGML_TYPE_F32, 8, 64);
+    auto * x = ggml_new_tensor_2d(c, GGML_TYPE_F32, 8, 3);
+    auto * raw = ggml_mul_mat(c, w, x);
+    auto * scaled = ggml_scale(c, raw, 0.25f);
+    auto * inner = ggml_scale(c, scaled, 0.05f);
+    auto * scores = ggml_scale(c, ggml_tanh(c, inner), 20.0f);
+    ggml_backend_logit_cap op{};
+    GGML_ASSERT(llama_defer_logit_cap(gf, scores, op) == raw);
+    GGML_ASSERT(op.multiplier == 0.25f && op.inverse_cap == 0.05f && op.cap == 20.0f);
+    auto reject = [&](ggml_tensor * t) {
+        ggml_backend_logit_cap empty{};
+        GGML_ASSERT(!llama_defer_logit_cap(gf, t, empty));
+        GGML_ASSERT(!empty.cap && !empty.inverse_cap && !empty.multiplier);
+    };
+    auto cap = [&](ggml_tensor * v) { return ggml_scale(c, ggml_tanh(c, v), 20.0f); };
+    reject(nullptr);
+    reject(raw);
+    reject(cap(scaled));
+    reject(cap(ggml_scale_bias(c, scaled, 0.05f, 0.25f)));
+    reject(cap(ggml_scale(c, scaled, -0.05f)));
+    reject(cap(ggml_scale(c, scaled, INFINITY)));
+    reject(cap(ggml_scale(c, scaled, NAN)));
+    reject(cap(ggml_scale(c, scaled, 0.0f)));
+    reject(cap(ggml_scale_inplace(c, scaled, 0.05f)));
+    reject(ggml_scale(c, ggml_silu(c, inner), 20.0f));
+    reject(ggml_scale_inplace(c, ggml_tanh(c, inner), 20.0f));
+    ggml_build_forward_expand(gf, scaled);
+    reject(scores);
+}
 
 // Compare changing path masks to a context which has to rebuild its graph
 // after every width change. Both contexts use the same in-memory weights.
@@ -186,6 +221,7 @@ int main() {
                 GGML_ASSERT(!p.allow_reuse(q, true));
                 GGML_ASSERT(!q.allow_reuse(p, true));
             };
+            reject([](auto & q) { q.defer_logit_cap = true; });
             reject([](auto & q) { q.cparams.kv_unified = false; });
             reject([](auto & q) { q.cparams.causal_attn = false; });
             reject([](auto & q) { q.cparams.embeddings = true; });
@@ -216,6 +252,7 @@ int main() {
     auto other = p;
     other.ubatch.n_seqs_unq = 2;
     GGML_ASSERT(!p.allow_reuse(other, true));
+    test_deferred_cap();
     compare_logits();
     return 0;
 }

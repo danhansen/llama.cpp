@@ -1,4 +1,5 @@
 #include "llama-graph.h"
+#include "llama-logit-cap.h"
 #include "llama-replay.h"
 
 #include "llama-impl.h"
@@ -1634,6 +1635,7 @@ void llm_graph_result::set_max_nodes(int64_t max_nodes) {
 
 void llm_graph_result::reset() {
     seq_count_in_mask = false;
+    logit_cap = {};
 
     t_inp_tokens  = nullptr;
     t_inp_embd    = nullptr;
@@ -4763,7 +4765,7 @@ void llm_graph_context::build_pooling(
     ggml_build_forward_expand(gf, cur);
 }
 
-void llm_graph_context::build_logits() const {
+void llm_graph_context::build_logits(bool defer_logit_cap) const {
     // a pooled embeddings context outputs one vector per sequence, so its graph skips the LM head
     // the dense modules mark an embedding model: its outputs are the projected rows, see build_dense_out()
     const bool has_dense = model.dense_2_out_layers || model.dense_2_out_layers_b || model.dense_3_out_layers;
@@ -4773,6 +4775,11 @@ void llm_graph_context::build_logits() const {
 
     // the models declare t_logits without expanding it, so the LM head is computed only when it is expanded here
     if (res->t_logits != nullptr) {
+        if (defer_logit_cap && samplers.empty() && !cparams.embeddings && !cparams.training && !cparams.cb_eval) {
+            if (auto * projection = llama_defer_logit_cap(gf, res->t_logits, res->logit_cap)) {
+                res->t_logits = projection;
+            }
+        }
         ggml_build_forward_expand(gf, res->t_logits);
     }
 }

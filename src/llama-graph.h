@@ -4,6 +4,7 @@
 #include "llama-batch.h"
 #include "llama-hparams.h"
 #include "llama-adapter.h"
+#include "ggml-backend.h"
 
 #include <cstdint>
 #include <cstdlib>
@@ -933,6 +934,8 @@ struct llm_graph_params {
 
     llm_graph_result * res;
 
+    bool defer_logit_cap = false;
+
     // A device-feature verifier can have different logical paths on each
     // pass. In a unified token batch, path membership is mask data. The
     // model builder must also certify that no other graph shape depends on
@@ -951,6 +954,9 @@ struct llm_graph_params {
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
     bool allow_reuse(const llm_graph_params & other, bool seq_count_in_mask = false) const {
+        if (defer_logit_cap != other.defer_logit_cap) {
+            return false;
+        }
         // first check the ubatch
         bool can_reuse_ubatch =
             ubatch.equal_seqs() == other.ubatch.equal_seqs() &&
@@ -1086,6 +1092,9 @@ public:
     // Only graph builders without sequence-sized tensors may opt in.
     // Each input (including both KV masks) still has to accept the new batch.
     bool seq_count_in_mask = false;
+
+    // Nonzero cap means t_logits is a private projection awaiting selection.
+    ggml_backend_logit_cap logit_cap{};
 
     // important graph nodes
     ggml_tensor * t_inp_tokens  = nullptr;
@@ -1637,7 +1646,7 @@ struct llm_graph_context {
     // logits
     //
 
-    void build_logits() const;
+    void build_logits(bool defer_logit_cap) const;
 
     //
     // sampling (backend sampling)
