@@ -20,6 +20,9 @@ struct llama_greedy_path {
     bool gather = false; // consume the device features in accepted order
     bool check = false;  // retain the complete scores for the reference sampler
 
+    bool defer_cap = false;    // fuse an eligible terminal cap into the score scan
+    bool cooperative = false;  // prefer a grid barrier when the whole grid can reside
+
     bool submitted = false;
     int32_t count = 0;
     step accepted[limit] = {};

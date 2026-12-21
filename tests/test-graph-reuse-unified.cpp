@@ -2,6 +2,7 @@
 #include "llama-graph.h"
 #include "llama-feature-view.h"
 #include "llama-logit-cap.h"
+#include "llama-greedy.h"
 
 #include "llama-cpp.h"
 #include "ggml-backend.h"
@@ -61,7 +62,8 @@ static void compare_logits() {
     gguf_set_val_u32(meta.get(), "muse-glimmer.attention.head_count", 1);
     gguf_set_val_u32(meta.get(), "muse-glimmer.attention.sliding_window", 32);
     gguf_set_val_f32(meta.get(), "muse-glimmer.attention.layer_norm_rms_epsilon", 1e-5f);
-    gguf_set_val_f32(meta.get(), "muse-glimmer.logit_scale", 1.0f);
+    gguf_set_val_f32(meta.get(), "muse-glimmer.logit_scale", 0.75f);
+    gguf_set_val_f32(meta.get(), "muse-glimmer.final_logit_softcapping", 2.0f);
     auto mp = llama_model_default_params();
     ggml_backend_dev_t devices[] = { nullptr };
     mp.devices = devices;
@@ -115,7 +117,22 @@ static void compare_logits() {
                 GGML_ASSERT(llama_batch_ext_set_pos(batch.get(), j, &pos));
                 GGML_ASSERT(llama_batch_ext_set_output_logits(batch.get(), j, true));
             }
-            GGML_ASSERT(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
+            if (ctx == rebuilt.get() && (pass % 2 == 0)) {
+                // CPU has no cap procedure. Rebuild before execution and
+                // compare every score and KV position to an ordinary decode.
+                llama_greedy_path path{};
+                path.rows = 16;
+                path.defer_cap = true;
+                path.cooperative = pass % 4 == 0;
+                for (int j = 0; j < path.rows; ++j) {
+                    path.parent[j] = j-1;
+                    path.token[j] = (pass*7 + j)%64;
+                }
+                GGML_ASSERT(llama_decode_greedy_path(ctx, batch.get(), &path) == 0);
+                GGML_ASSERT(!path.count && !path.submitted);
+            } else {
+                GGML_ASSERT(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
+            }
         }
         for (int j = 0; j < 16; ++j) {
             const auto * a = llama_get_logits_ith(cached.get(), j);

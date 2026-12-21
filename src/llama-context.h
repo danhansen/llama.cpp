@@ -163,7 +163,8 @@ struct llama_context {
                 const llama_ubatch & ubatch,
                     llm_graph_type   gtype,
             llama_memory_context_i * mctx,
-                       ggml_status & ret);
+                       ggml_status & ret,
+           const llama_greedy_path * candidate = nullptr);
 
     int encode(const llama_batch_ext & batch_inp);
     int decode(const llama_batch_ext & batch_inp, llama_greedy_path * path = nullptr);
@@ -302,6 +303,7 @@ public:
 
 private:
     llm_graph_result * get_gf_res_prev();
+    llm_graph_result * prepare_ubatch_graph(const llm_graph_params & gparams, ggml_status & ret);
 
     llm_graph_params graph_params(
                         llm_graph_result * res,
