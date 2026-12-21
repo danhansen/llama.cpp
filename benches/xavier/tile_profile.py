@@ -54,13 +54,18 @@ def projections(db, label):
         m = gx * by * 16
         tables = 1
         gate = False
+        flag_index = {"sm72_tile_q4": 8, "sm72_pair_q4": 3}.get(name)
+        if flag_index and len(values) > flag_index and values[flag_index] not in ("0", "1", "true", "false"):
+            raise ValueError("unrecognized column flag")
         if name == "sm72_tile_q4":
             # The optional eighth template parameter selects a gated write.
-            if len(values) not in (7, 8):
+            # A ninth flag makes the single-column count static. It
+            # does not turn this projection into an in-place gate.
+            if len(values) not in (7, 8, 9):
                 raise ValueError("unexpected tile parameters")
             if int(values[2]) != 15:
                 continue   # header-only and partial tables read the original codes
-            flag = values[7] if len(values) == 8 else "false"
+            flag = values[7] if len(values) >= 8 else "false"
             if flag not in ("0", "1", "true", "false"):
                 raise ValueError("unrecognized epilogue")
             gate = flag in ("1", "true")
@@ -69,7 +74,7 @@ def projections(db, label):
                 raise ValueError("unexpected split schedule")
             m = gx * 16
         else:
-            if len(values) != 3 or by % 2 or int(values[2]) not in (0, 1, 2):
+            if len(values) not in (3, 4) or by % 2 or int(values[2]) not in (0, 1, 2):
                 raise ValueError("unexpected pair schedule")
             # In sibling mode each pair of warps shares one output tile.
             if int(values[2]) == 2:

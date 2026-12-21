@@ -24,7 +24,11 @@ class TileProfile(unittest.TestCase):
                 (8, 'void sm72_dense_pack<256>(...)'),
                 (9, 'sm72_pair_q4'), (10, 'void sm72_pair_q4<(int)2, (int)6, (int)0>(...)'),
                 (11, 'void sm72_pair_q4<4,4,2>(...)'),
-                (12, 'sm72_split_q4'), (13, 'void sm72_split_q4<13,2,1>(...)');
+                (12, 'sm72_split_q4'), (13, 'void sm72_split_q4<13,2,1>(...)'),
+                (14, 'void sm72_pair_q4<2,6,0,(bool)1>(...)'),
+                (15, 'void sm72_tile_q4<4,5,15,1,1,0,-1,(bool)0,(bool)1>(...)'),
+                (16, 'void sm72_tile_q4<4,5,15,1,1,0,-1,true,false>(...)'),
+                (17, 'void sm72_tile_q4<4,5,15,1,1,0,-1,false,2>(...)');
         """)
 
     def kernel(self, start, end, symbol, stream=1, width=None, threads=32, graph=1):
@@ -49,9 +53,20 @@ class TileProfile(unittest.TestCase):
         self.assertEqual(gate["input_pack_ms"], 0)
         self.assertEqual(gate["median_delay_us"], .2)
 
+    def test_column_flag(self):
+        self.kernel(200, 300, 4)
+        self.kernel(310, 500, 15)
+        self.kernel(510, 700, 16)
+        self.assertEqual({r["producer"] for r in summarize(self.db, "generate")}, {"pack", "up"})
+        self.kernel(720, 850, 4)
+        self.kernel(870, 990, 17)
+        with self.assertRaisesRegex(ValueError, "column flag"):
+            list(summarize(self.db, "generate"))
+
     def test_pair_and_split(self):
         for symbol, name, grid, warps, width, tables, producer in (
                 (10, 9, 624, 2, 19968, 2, "pack_pair"),
+                (14, 9, 624, 2, 19968, 2, "pack_pair"),
                 (11, 9, 624, 4, 19968, 2, "pack_pair"),
                 (13, 12, 16, 13, 256, 1, "pack_split")):
             with self.subTest(symbol=symbol):
