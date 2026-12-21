@@ -1,0 +1,99 @@
+"""Host checks for the local Xavier preset. Never launch an inference server."""
+from pathlib import Path
+from types import SimpleNamespace
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import glimmer_profile as settings
+import muse_chat
+
+
+def options(**kwargs):
+    args = dict(server=Path("llama-server"), context=32768, batch=None, model=Path(settings.TARGET),
+                draft=Path(settings.DRAFT), draft_tokens=15, mmproj=None, chat=False, preset="auto",
+                effort="low", global_kv="auto", dla_dir=None, dla_layers=None)
+    args.update(kwargs)
+    return SimpleNamespace(**args)
+
+
+def launch(**kwargs):
+    args = options(**kwargs)
+    args.profile = settings.select(args, {}, True)
+    args.batch = args.profile.batch
+    return args.profile.env, muse_chat.command(args, "private.sock")
+
+
+class Preset(unittest.TestCase):
+    def test_draft(self):
+        env, argv = launch(global_kv="f16")
+        self.assertNotIn("--backend-sampling", argv)
+        self.assertEqual(argv[argv.index("-ctk") + 1], "f16")
+        self.assertEqual(argv[argv.index("--spec-draft-n-ubatch") + 1], "2048")
+        self.assertEqual(argv[argv.index("-ub") + 1], "2048")
+        self.assertEqual(env["GGML_CUDA_SM72_LT8_OUTLIERS"], "7")
+        self.assertEqual(env["LLAMA_DFLASH_TREE"], "12")
+        self.assertEqual(env["LLAMA_DFLASH_PROPOSAL"], "1")
+        self.assertEqual(env["GGML_CUDA_SM72_VERIFY_MIB"], "704")
+        self.assertFalse(set(settings.PACKED).intersection(env))
+
+    def test_mixed_cache(self):
+        env, argv = launch(global_kv="q4_1", context=131584)
+        self.assertEqual(env["LLAMA_SWA_CACHE_F16"], "1")
+        self.assertEqual(env["GGML_CUDA_SM72_Q4_KV"], "3")
+        for key in ("-ctk", "-ctv", "-ctkd", "-ctvd"):
+            self.assertEqual(argv.count(key), 1)
+            self.assertEqual(argv[argv.index(key) + 1], "f16" if key.endswith("d") else "q4_1")
+
+    def test_direct(self):
+        env, argv = launch(draft=None)
+        self.assertFalse(set(settings.DRAFT_SETTINGS).intersection(env))
+        self.assertNotIn("--spec-type", argv)
+        self.assertNotIn("-md", argv)
+        self.assertNotIn("--backend-sampling", argv)
+        self.assertEqual(env["LLAMA_GREEDY_PATH"], "5")
+
+    def test_manual(self):
+        for args, board, env in [
+            (options(), False, {}),
+            (options(model=Path("other")), True, {}),
+            (options(mmproj=Path("vision")), True, {}),
+            (options(draft_tokens=4), True, {}),
+            (options(), True, {"LLAMA_DFLASH_TREE": "0"}),
+            (options(), True, {"GGML_CUDA_SM72_DQ4": "0"}),
+        ]:
+            self.assertEqual(settings.select(args, env, board), settings.Profile(512, {}, (), "manual"))
+
+    def test_incompatible(self):
+        for override in (dict(draft_tokens=3), dict(mmproj=Path("vision")), dict(dla_layers=28),
+                         dict(dla_dir=Path("models"), batch=512)):
+            with self.assertRaises(ValueError):
+                settings.select(options(preset="balanced", **override), {}, True)
+        with self.assertRaises(ValueError):
+            settings.select(options(preset="balanced"), {"LLAMA_DFLASH_TREE": "1"}, True)
+
+    def test_assets(self):
+        for layers, count in ((28, 1243), (39, 1419)):
+            env, argv = launch(dla_dir=Path("models"), dla_layers=layers)
+            self.assertEqual(env["LLAMA_XAVIER_GLIMMER_BANK"], str(layers))
+            self.assertTrue(Path(env["LLAMA_XAVIER_GLIMMER_DLA"]).is_absolute())
+            files = list(settings.assets(layers))
+            self.assertEqual(len(set(files)), count)
+            self.assertEqual(len(files), count)
+            self.assertTrue(all(not Path(f).is_absolute() and ".." not in f for f in files))
+        self.assertTrue(set(settings.assets(28)).issubset(settings.assets(39)))
+
+    def test_identity(self):
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            target = root / settings.TARGET
+            target.write_bytes(b"wrong target")
+            with self.assertRaisesRegex(ValueError, "reference target"):
+                settings.verify_assets(target, root, 28)
+            with patch.object(settings, "sha256", return_value=settings.TARGET_SHA):
+                with self.assertRaisesRegex(ValueError, "program or scale mismatch"):
+                    settings.verify_assets(target, root, 28)
+
+
+if __name__ == "__main__":
+    unittest.main()

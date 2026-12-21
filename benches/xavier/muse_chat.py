@@ -14,6 +14,8 @@ import sys
 import tempfile
 import time
 
+import glimmer_profile
+
 
 class UnixHTTP(http.client.HTTPConnection):
     def __init__(self, path, timeout):
@@ -53,7 +55,10 @@ def command(args, sock):
         cmd[i:i+1] = ["--mmproj", str(projector)]
         if getattr(args, "video_ffmpeg_dir", None):
             cmd.extend(("--video-ffmpeg-dir", str(args.video_ffmpeg_dir)))
-    if not projector and os.environ.get("LLAMA_DFLASH_TREE", "0") in ("0", "1"):
+    profile = getattr(args, "profile", None)
+    if profile and profile.name == "balanced":
+        cmd.extend(profile.args)
+    elif not projector and os.environ.get("LLAMA_DFLASH_TREE", "0") in ("0", "1"):
         cmd.append("--backend-sampling")
     if args.draft:
         cmd += ["--spec-type", "draft-dflash2", "-md", str(args.draft), "-ngld", "99",
@@ -70,6 +75,7 @@ def serve(args):
         sock = Path(d) / "chat.sock"
         with (Path(d) / "server.log").open("w+b") as log:
             proc = subprocess.Popen(command(args, sock), stdin=subprocess.DEVNULL,
+                                    env={**os.environ, **args.profile.env},
                                     stdout=log, stderr=subprocess.STDOUT)
             try:
                 started = time.monotonic()
@@ -195,10 +201,16 @@ def main():
     media = p.add_mutually_exclusive_group()
     media.add_argument("--video", type=Path, help="Attach one local MP4, MOV, WebM or MKV clip to the first message.")
     media.add_argument("--image", type=Path, help="Attach a local PNG or JPEG to the initial user message.")
-    p.add_argument("--context", type=int, choices=(32768, 65536), default=32768)
+    p.add_argument("--context", type=int, choices=(32768, 65536, 131072, 131584), default=32768)
+    p.add_argument("--preset", choices=("auto", "balanced", "manual"), default="auto",
+                   help="Auto tunes the known text GGUFs on Xavier when no manual tuning is set.")
+    p.add_argument("--global-kv", choices=("auto", "f16", "q4_1"), default="auto",
+                   help="Target full-attention cache type. Rolling and draft caches remain F16.")
+    p.add_argument("--dla-dir", type=Path, help="Use a trusted local directory of verified Glimmer DLA programs.")
+    p.add_argument("--dla-layers", type=int, choices=(28, 39), help="Number of warm expansion layers.")
     p.add_argument("--draft", type=Path, help="DFlash2 GGUF. Omit for direct generation.")
     p.add_argument("--draft-tokens", type=int, choices=range(1, 16), default=15)
-    p.add_argument("--batch", type=int, choices=(256, 512, 1024, 2048), default=512)
+    p.add_argument("--batch", type=int, choices=(256, 512, 1024, 2048))
     p.add_argument("--tokens", type=int, default=2048)
     p.add_argument("--effort", choices=("low", "medium", "high"), default="low")
     p.add_argument("--timings", action="store_true", help="Print server rates, including reasoning tokens, to stderr.")
@@ -234,11 +246,21 @@ def main():
     except ValueError as exc:
         p.error(str(exc))
     args.server = args.server.resolve()
+    try:
+        args.profile = glimmer_profile.select(args)
+        args.batch = args.profile.batch
+        if args.dla_dir:
+            layers = int(args.profile.env["LLAMA_XAVIER_GLIMMER_BANK"])
+            glimmer_profile.verify_assets(args.model, args.dla_dir, layers)
+    except (OSError, ValueError) as exc:
+        p.error(str(exc))
+    if args.timings:
+        print(f"Xavier preset {args.profile.name}, batch {args.batch}", file=sys.stderr)
     if args.serve is not None:
         args.chat = True
         cmd = command(args, "127.0.0.1")
         cmd.extend(("--port", str(args.serve), "--alias", "muse-glimmer"))
-        os.execv(cmd[0], cmd)
+        os.execve(cmd[0], cmd, {**os.environ, **args.profile.env})
     if args.prompt == "-":
         args.prompt = sys.stdin.read()
     if not args.chat and not args.prompt.strip():
