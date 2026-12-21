@@ -788,6 +788,21 @@ The forward-ported Xavier driver used here faulted when enabling CUPTI hardware 
 
 ### Checking verification projection rates
 
+Run these probes from the repository root on Xavier. Set `NVTX_INCLUDE` to the directory containing `nvtx3/nvToolsExt.h` and `MODEL` to a Glimmer text GGUF with uniform Q4_K blocks. These commands use the shared `libggml-base` from `build/bin`.
+
+```bash
+nvcc -O3 --use_fast_math -arch=sm_72 -std=c++17 -Iggml/include -I"$NVTX_INCLUDE" \
+    benches/xavier/tile_probe.cu -Lbuild/bin -lggml-base -lcublas -ldl \
+    -Xlinker -rpath -Xlinker "$PWD/build/bin" -o tile_probe
+./tile_probe time "$MODEL" --cache
+nsys profile --capture-range=cudaProfilerApi --capture-range-end=stop \
+    --trace=cuda,nvtx --sample=none -o weight-cache ./tile_probe profile "$MODEL" --cache
+```
+
+[The cache sweep](weight_cache.cuh) varies how each warp loads the packed weight codes. It compares five load policies, L2 prefetches one, two or four blocks ahead and two combined policies. Coefficients and arithmetic stay fixed. Inspect the SASS to see which load policies produce distinct instructions. `read_bytes` counts logical weight table bytes. Actual DRAM traffic depends on cache hits and prefetches.
+
+At layers 8 and 41, the sweep checks the paired up and gate projections with SwiGLU, down, attention query and output projections, and the first 65,536 rows of the vocabulary projection. It reverses trial order on the second sweep. Each of the ten fixtures should report `checked=60` across 4, 7, 13, 15 and 16 input columns, including production controls before and after each sweep. Only the 16-column launches with synthetic activations are timed. Check the `load_` ranges in the separate trace.
+
 ### Persistent verification experiment
 
 Run `tile_probe time MODEL --grid` and then `tile_probe profile MODEL --grid` under Nsight Systems with CUDA graph node tracing. This checks a full dense feed-forward block (two input projections, SwiGLU, activation packing and the down projection) on real Q4_K weights. The control replays four kernels in a CUDA graph. The compact control omits per-group sums only for verified full tables. The single-kernel trials keep a fixed set of blocks resident, alternating packing and matrix work through three grid synchronizations.
@@ -815,6 +830,41 @@ This isolates the boundary after the output projection. Use the host wall times 
 Changing inputs on captured graphs exercise exact per-row decisions, tie handling after the soft cap, non-finite scores, terminal edges, padding, and out-of-place and in-place feature selection. An invalid selected row requires fallback before any feature write.
 
 Pass `--raw` to both probe commands to time the alternative reduction layouts on already transformed scores. This covers one through 32 rows at six selected widths, with and without 33,280-column feature gathering. The in-place tests restore device state outside the measured interval and the named profile range for each replay. Transposing the partial maxima makes adjacent lanes read adjacent records. A separate variant splits the reduction over two lanes for up to 16 rows.
+
+### Wide top-k selection
+
+```bash
+nvcc -O3 -std=c++17 -arch=sm_72 -I"$NVTX_INCLUDE" benches/xavier/topk_probe.cu -ldl -o topk_probe
+./topk_probe time
+nsys profile --capture-range=cudaProfilerApi --capture-range-end=stop \
+    --trace=cuda,nvtx --sample=none -o wide-topk ./topk_probe profile
+```
+
+[The standalone probe](topk_probe.cu) compares ordered column IDs to a CPU reference for K of 8 and 16. The full run checks tails, concentrated winners, ties, signed zeros, nonfinite bit patterns and both ends of the dispatch range. Expect `verified=602`. The profile replay checks only the 14 timed cases, each with 16 synthetic rows of 202,048 scores. Look for `top_k_peak_groups` followed by `top_k_select_groups`. The opt-in backend uses groups of 128 and 256 threads in the second kernel. Confirm tree membership and generated IDs separately when changing selection order.
+
+### Full Glimmer target pass
+
+[The cooperative probe](mega_probe.cu) requires cooperative launch on SM72 and checks for at least 19 GiB of free device memory before loading the model. Set `TOKEN_IDS` to a text file with 32 to 8,208 whitespace-separated Glimmer token IDs in complete blocks of 16. The probe builds a real FP16 KV history from all but the last block. It then processes the first token of that block and the whole block in separate trials at the same history depth. The supplied tokens are fixed. The measurements exclude prompt processing, drafting, tree acceptance and serving.
+
+```bash
+nvcc -O3 --use_fast_math -arch=sm_72 -std=c++17 -Iggml/include -I"$NVTX_INCLUDE" \
+    benches/xavier/mega_probe.cu -Lbuild/bin -lggml-base -ldl \
+    -Xlinker -rpath -Xlinker "$PWD/build/bin" -o mega_probe
+./mega_probe time "$MODEL" "$TOKEN_IDS"
+nsys profile --cuda-graph-trace=node --capture-range=cudaProfilerApi --capture-range-end=stop \
+    --trace=cuda,nvtx --sample=none -o full-target ./mega_probe profile "$MODEL" "$TOKEN_IDS"
+```
+
+| Path | Work submitted for each pass |
+| --- | --- |
+| `graph` | CUDA graph of 524 kernels with a separate grid size for each stage |
+| `grid` | Same stages with the cooperative grid size throughout |
+| `tuned` | CUDA graph of 681 kernels using the specialized projection kernels |
+| `mega3` | One cooperative kernel with 523 grid barriers |
+
+Before timing, compare all four paths at each width. The probe checks scratch, scores, greedy IDs, new KV rows and preservation of earlier and unused KV slots. Changing only the last 15 inputs must leave the first row of scores and the first new row of all 104 KV planes unchanged while affecting later scores. Expect eight `verified` and four `causal` lines. The paths share arithmetic. To compare capped scores against an independent reference, append an unused filename prefix such as `check-` to the time command. It writes `check-1.f32` and `check-16.f32` in row-major order with 202,048 floats per row.
+
+Use `gpu_ms` for the CUDA event median. The host times also include copying the chosen IDs and waiting for the stream. Filter the profile by path, width and iteration in NVTX to separate measured passes from validation and warm-up. Each width also has a diagnostic cooperative pass that prints `stage` rows with width, stage index, first start, last end, mean warp duration and longest warp duration in nanoseconds. The timestamps are relative to the start of that replay. Instrumentation can change register use and grid size.
 
 ### Projection switches
 
