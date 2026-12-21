@@ -69,13 +69,20 @@ def command(args, sock):
     return cmd
 
 
+def environment(args):
+    # The registry and scoring scripts supply their own manual environment
+    # and use command() and serve() without going through this CLI parser.
+    profile = getattr(args, "profile", None)
+    return {**os.environ, **profile.env} if profile else os.environ.copy()
+
+
 @contextlib.contextmanager
 def serve(args):
     with tempfile.TemporaryDirectory(prefix="sm72-text-") as d:
         sock = Path(d) / "chat.sock"
         with (Path(d) / "server.log").open("w+b") as log:
             proc = subprocess.Popen(command(args, sock), stdin=subprocess.DEVNULL,
-                                    env={**os.environ, **args.profile.env},
+                                    env=environment(args),
                                     stdout=log, stderr=subprocess.STDOUT)
             try:
                 started = time.monotonic()
@@ -261,7 +268,7 @@ def main():
         args.chat = True
         cmd = command(args, "127.0.0.1")
         cmd.extend(("--port", str(args.serve), "--alias", "muse-glimmer"))
-        os.execve(cmd[0], cmd, {**os.environ, **args.profile.env})
+        os.execve(cmd[0], cmd, environment(args))
     if args.prompt == "-":
         args.prompt = sys.stdin.read()
     if not args.chat and not args.prompt.strip():

@@ -53,6 +53,21 @@ class Preset(unittest.TestCase):
         self.assertNotIn("--backend-sampling", argv)
         self.assertEqual(env["LLAMA_GREEDY_PATH"], "5")
 
+    @patch.dict(muse_chat.os.environ, {"LLAMA_DFLASH_TREE": "0"}, clear=True)
+    def test_legacy_scoring_scripts(self):
+        # check_registry, muse_answers and muse_workbook never parse a preset.
+        args = SimpleNamespace(server=Path("llama-server"), model=Path(settings.TARGET),
+                               draft=None, batch=512, chat=False, effort="low")
+        with patch.object(muse_chat.subprocess, "Popen", side_effect=OSError("stub")) as popen:
+            with self.assertRaisesRegex(OSError, "stub"):
+                with muse_chat.serve(args):
+                    self.fail("unexpected server")
+        self.assertEqual(popen.call_args.kwargs["env"], {"LLAMA_DFLASH_TREE": "0"})
+        self.assertIn("--backend-sampling", popen.call_args.args[0])
+        args.profile = settings.select(options(), {}, True)
+        self.assertEqual(muse_chat.environment(args)["LLAMA_DFLASH_TREE"], "12")
+        self.assertEqual(muse_chat.os.environ["LLAMA_DFLASH_TREE"], "0")
+
     def test_manual(self):
         for args, board, env in [
             (options(), False, {}),
