@@ -1,0 +1,451 @@
+// One Muse Glimmer target pass on Xavier. Keep the device stages shared
+// between the graph and the single cooperative grid so the same arithmetic,
+// buffers and attention boundaries are compared at every depth.
+#pragma once
+
+namespace mega {
+
+constexpr int layers = 52;
+constexpr int hidden = 6656;
+constexpr int expanded = 19968;
+constexpr int head_dim = 128;
+constexpr int heads = 32;
+constexpr int kv_heads = 2;
+constexpr int channels = heads * head_dim;
+constexpr int kv = kv_heads * head_dim;
+constexpr int vocab = 202048;
+constexpr int width = 16;
+constexpr int window = 2048;
+
+struct layer {
+    const uint4 * q;
+    const uint4 * k;
+    const uint4 * v;
+    const uint4 * gate;
+    const uint4 * out;
+    const uint4 * up;
+    const uint4 * ffn_gate;
+    const uint4 * down;
+    const float * pre_a;
+    const float * post_a;
+    const float * pre_f;
+    const float * post_f;
+    const float * q_norm;
+    const float * k_norm;
+};
+
+struct model {
+    const block_q4_K * embedding;
+    const layer * weights;
+    const uint4 * output;
+    const float * final_norm;
+    const float * freq;
+    float scale;
+    float cap;
+    float eps;
+};
+
+struct alignas(16) scratch {
+    float residual[width*hidden];
+    float projected[width*hidden];
+    float norm[width*hidden];
+    float q[width*channels];
+    float k[width*kv];
+    float v[width*kv];
+    float gate[width*channels];
+    float attention[width*channels];
+    float ff[width*expanded];
+    sm72_dense_inputs packed[expanded/256];
+    float logits[width*vocab];
+    int best[width];
+};
+
+struct pass {
+    model net;
+    scratch * tmp;
+    half * cache;            // [layer, K or V, capacity, kv_head, head_dim]
+    const int * ids;         // one input ID per active row
+    int position;            // committed prefix length
+    int capacity;
+    int rows;
+};
+
+enum stage {
+    embed, prepare_qkv, project_qkv, write_kv, attend, pack_attention, project_out,
+    prepare_ffn, swiglu, pack_ffn, project_down, prepare_head, project_head, choose,
+};
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 720
+
+static __device__ __forceinline__ int lane_id() { return threadIdx.x; }
+static __device__ __forceinline__ int warp_id() { return blockIdx.x*blockDim.y + threadIdx.y; }
+static __device__ __forceinline__ int warps()   { return gridDim.x*blockDim.y; }
+static __device__ __forceinline__ int tid()     { return threadIdx.y*32 + lane_id(); }
+
+static __device__ __forceinline__ float sum_warp(float s) {
+#pragma unroll
+    for (int d = 16; d; d >>= 1) {
+        s += __shfl_xor_sync(0xffffffffu, s, d);
+    }
+    return s;
+}
+
+// The CTA owns one row until all threads have consumed the reduction.
+// Always use the same number of threads for graph and persistent RMS.
+template<int W>
+static __device__ __forceinline__ float rms(const float * x, float eps) {
+    __shared__ float partial[W];
+    float s = 0.0f;
+    for (int i = tid(); i < hidden; i += W*32) {
+        const float v = x[i];
+        s = fmaf(v, v, s);
+    }
+    s = sum_warp(s);
+    if (!lane_id()) {
+        partial[threadIdx.y] = s;
+    }
+    __syncthreads();
+    s = sum_warp(lane_id() < W ? partial[lane_id()] : 0.0f);
+    __syncthreads();
+    return rsqrtf(s*(1.f/hidden) + eps);
+}
+
+// The GGUF loader accepts only Q4_K blocks with a uniform affine transform.
+template<int W>
+static __device__ __forceinline__ void load_embedding(pass p) {
+    for (int r = blockIdx.x; r < p.rows; r += gridDim.x) {
+        const auto * src = p.net.embedding + p.ids[r]*(hidden/256);
+        float * x = p.tmp->residual + r*hidden;
+        for (int i = tid(); i < hidden; i += W*32) {
+            const auto & b = src[i/256];
+            const auto h = *reinterpret_cast<const uint4 *>(&b);
+            const float2 dm = sm72_dense_dm(h,0);
+            const unsigned c = b.qs[(i%256)/64*32 + i%32];
+            const int code = (c >> (4*((i/32)&1))) & 15;
+            x[i] = dm.x*code - dm.y;
+        }
+        __syncthreads();
+        const float inv = rms<W>(x,p.net.eps);
+        for (int i = tid(); i < hidden; i += W*32) {
+            x[i] *= inv;
+        }
+        __syncthreads();
+    }
+}
+
+// A layer adds its attention and FFN results after post-normalizing them,
+// then pre-normalizes for the next product. The first layer has no FFN predecessor.
+template<int W, stage S>
+static __device__ __forceinline__ void prepare(pass p, int il) {
+    const auto * w = p.net.weights;
+    const float * pre = S == prepare_head ? p.net.final_norm :
+                        S == prepare_ffn ? w[il].pre_f : w[il].pre_a;
+    const float * post = S == prepare_ffn ? w[il].post_a : il ? w[il-1].post_f : nullptr;
+    for (int r = blockIdx.x; r < p.rows; r += gridDim.x) {
+        float * x = p.tmp->residual + r*hidden;
+        if (post) {
+            const float * z = p.tmp->projected + r*hidden;
+            const float inv = rms<W>(z,1e-8f);
+            for (int i = tid(); i < hidden; i += W*32) {
+                x[i] += __fmul_rn(z[i]*inv,post[i]);
+            }
+            __syncthreads();
+        }
+        const float inv = rms<W>(x,p.net.eps);
+        for (int i = tid(); i < hidden; i += W*32) {
+            p.tmp->norm[r*hidden+i] = (x[i]*inv)*pre[i];
+        }
+        __syncthreads();
+        for (int j = threadIdx.y; j < hidden/256; j += W) {
+            sm72_pack_warp<32,false>(reinterpret_cast<const float4 *>(p.tmp->norm),
+                                     p.tmp->packed,hidden/256,p.rows,j,r);
+        }
+        __syncthreads();
+    }
+}
+
+template<stage S>
+static __device__ __forceinline__ void pack(pass p) {
+    constexpr int blocks = (S == pack_ffn ? expanded : channels)/256;
+    const auto * x = reinterpret_cast<const float4 *>(S == pack_ffn ? p.tmp->ff : p.tmp->attention);
+    for (int i = warp_id(); i < blocks*p.rows; i += warps()) {
+        sm72_pack_warp<32,false>(x,p.tmp->packed,blocks,p.rows,i%blocks,i/blocks);
+    }
+}
+
+template<stage S>
+static __device__ __forceinline__ void project(pass p, int il) {
+    constexpr int m = S == project_qkv ? 2*(channels+kv) :
+                      S == project_head ? vocab : S == swiglu ? expanded : hidden;
+    constexpr int k = S == project_out ? channels : S == project_down ? expanded : hidden;
+    constexpr int sides = S == swiglu ? 2 : 1;
+    auto * t = p.tmp;
+    const int lane = lane_id();
+    for (int id = warp_id(); id < m/16; id += warps()) {
+        int tile = id;
+        int stride = m;
+        float * y;
+        const uint4 * table[sides];
+        if constexpr (S == project_head) {
+            table[0] = p.net.output;
+            y = t->logits;
+        } else {
+            const auto & w = p.net.weights[il];
+            if constexpr (S == project_qkv) {
+                if (id < 2*channels/16) {
+                    const bool gate = id >= channels/16;
+                    table[0] = gate ? w.gate : w.q;
+                    y = gate ? t->gate : t->q;
+                    stride = channels;
+                    tile -= gate ? channels/16 : 0;
+                } else {
+                    const bool value = id >= (2*channels+kv)/16;
+                    table[0] = value ? w.v : w.k;
+                    y = value ? t->v : t->k;
+                    stride = kv;
+                    tile -= (2*channels+(value ? kv : 0))/16;
+                }
+            } else if constexpr (S == swiglu) {
+                table[0] = w.up;
+                table[1] = w.ffn_gate;
+                y = t->ff;
+            } else {
+                table[0] = S == project_out ? w.out : w.down;
+                y = t->projected;
+            }
+        }
+        float a[sides][8] = {};
+        sm72_q4_accumulate<sides>(table,t->packed,tile,k/256,a);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int col = 2*(lane%4) + 8*(i/4) + i%2;
+            if (col < p.rows) {
+                float result = a[0][i];
+                if constexpr (S == swiglu) {
+                    result *= ggml_cuda_op_silu_single(a[1][i]);
+                }
+                if constexpr (S == project_head) {
+                    result = p.net.cap*tanhf((result*p.net.scale)*(1.f/p.net.cap));
+                }
+                y[col*stride+tile*16+lane/4+8*((i/2)%2)] = result;
+            }
+        }
+    }
+}
+
+// One warp normalizes each Q or K head. The three rolling layers in each
+// group of four use adjacent-pair RoPE. The global layer has no rotation.
+static __device__ __forceinline__ void rotate_and_store(pass p, int il) {
+    const int lane = lane_id();
+    const auto & w = p.net.weights[il];
+    for (int id = warp_id(); id < p.rows*(heads+kv_heads); id += warps()) {
+        const int r = id/(heads+kv_heads);
+        const int h = id%(heads+kv_heads);
+        const bool key = h >= heads;
+        const int offset = r*kv + (h-heads)*head_dim;
+        const int pos = p.position+r;
+        float * x = key ? p.tmp->k+offset : p.tmp->q+(r*heads+h)*head_dim;
+        const float * gain = key ? w.k_norm : w.q_norm;
+        const int i = lane*4;
+        float4 u = reinterpret_cast<const float4 *>(x)[lane];
+        const float inv = rsqrtf(sum_warp((u.x*u.x+u.y*u.y)+(u.z*u.z+u.w*u.w))/head_dim + p.net.eps);
+        u.x = (u.x*inv)*gain[i];
+        u.y = (u.y*inv)*gain[i+1];
+        u.z = (u.z*inv)*gain[i+2];
+        u.w = (u.w*inv)*gain[i+3];
+        if (il%4 != 3) {
+            float s0,c0,s1,c1;
+            sincosf(pos*p.net.freq[2*lane], &s0,&c0);
+            sincosf(pos*p.net.freq[2*lane+1], &s1,&c1);
+            u = make_float4(u.x*c0-u.y*s0,u.x*s0+u.y*c0,u.z*c1-u.w*s1,u.z*s1+u.w*c1);
+        }
+        if (key) {
+            const float4 v = reinterpret_cast<const float4 *>(p.tmp->v+offset)[lane];
+            half * base = p.cache + ((2*il)*p.capacity+pos)*kv + (h-heads)*head_dim+i;
+            reinterpret_cast<half2 *>(base)[0] = __floats2half2_rn(u.x,u.y);
+            reinterpret_cast<half2 *>(base)[1] = __floats2half2_rn(u.z,u.w);
+            base += p.capacity*kv;
+            reinterpret_cast<half2 *>(base)[0] = __floats2half2_rn(v.x,v.y);
+            reinterpret_cast<half2 *>(base)[1] = __floats2half2_rn(v.z,v.w);
+        } else {
+            reinterpret_cast<float4 *>(x)[lane] = u;
+        }
+    }
+}
+
+// Streaming FP32 softmax over the true causal prefix. One warp owns a
+// query. Each lane takes four consecutive channels. Fuse the sigmoid
+// attention gate into the store that feeds the output projection.
+static __device__ __forceinline__ void attention(pass p, int il) {
+    const int i = lane_id()*4;
+    for (int id = warp_id(); id < p.rows*heads; id += warps()) {
+        const int head = (id%heads)/(heads/kv_heads);
+        const int pos = p.position+id/heads;
+        const int start = il%4 == 3 ? 0 : max(0,pos-window+1);
+        const int qi = id*head_dim + i;
+        const float4 q = *reinterpret_cast<const float4 *>(p.tmp->q+qi);
+        float4 a = make_float4(0,0,0,0);
+        float hi = -CUDART_INF_F;
+        float z = 0;
+        for (int j = start; j <= pos; ++j) {
+            const half * k = p.cache + (il*2*p.capacity+j)*kv + head*head_dim+i;
+            const half * v = k + p.capacity*kv;
+            const float2 k0 = __half22float2(reinterpret_cast<const half2 *>(k)[0]);
+            const float2 k1 = __half22float2(reinterpret_cast<const half2 *>(k)[1]);
+            const float2 v0 = __half22float2(reinterpret_cast<const half2 *>(v)[0]);
+            const float2 v1 = __half22float2(reinterpret_cast<const half2 *>(v)[1]);
+            const float dot = (q.x*k0.x+q.y*k0.y)+(q.z*k1.x+q.w*k1.y);
+            const float score = sum_warp(dot)*0.08838834764831845f;  // 1/sqrt(128)
+            const float next = fmaxf(hi,score);
+            const float before = expf(hi-next);
+            const float now = expf(score-next);
+            a.x = a.x*before + v0.x*now;
+            a.y = a.y*before + v0.y*now;
+            a.z = a.z*before + v1.x*now;
+            a.w = a.w*before + v1.y*now;
+            z = z*before + now;
+            hi = next;
+        }
+        const float4 gate = *reinterpret_cast<const float4 *>(p.tmp->gate+qi);
+        *reinterpret_cast<float4 *>(p.tmp->attention+qi) = make_float4(
+                (a.x/z)/(1.f+expf(-gate.x)),(a.y/z)/(1.f+expf(-gate.y)),
+                (a.z/z)/(1.f+expf(-gate.z)),(a.w/z)/(1.f+expf(-gate.w)));
+    }
+}
+
+static __device__ __forceinline__ void combine(float & score, int & id, float x, int j) {
+    if (x > score || (x == score && j < id)) {
+        score = x;
+        id = j;
+    }
+}
+
+static __device__ __forceinline__ void reduce(float & score, int & id) {
+#pragma unroll
+    for (int d = 16; d; d >>= 1) {
+        combine(score,id,__shfl_down_sync(0xffffffffu,score,d),__shfl_down_sync(0xffffffffu,id,d));
+    }
+}
+
+template<int W>
+static __device__ __forceinline__ void greedy(pass p) {
+    __shared__ float scores[W];
+    __shared__ int ids[W];
+    for (int r = blockIdx.x; r < p.rows; r += gridDim.x) {
+        float value = -CUDART_INF_F;
+        int id = vocab;
+        for (int j = tid(); j < vocab; j += 32*W) {
+            combine(value,id,p.tmp->logits[r*vocab+j],j);
+        }
+        reduce(value,id);
+        if (!lane_id()) {
+            scores[threadIdx.y] = value;
+            ids[threadIdx.y] = id;
+        }
+        __syncthreads();
+        if (!threadIdx.y) {
+            value = lane_id() < W ? scores[lane_id()] : -CUDART_INF_F;
+            id = lane_id() < W ? ids[lane_id()] : vocab;
+            reduce(value,id);
+            if (!lane_id()) {
+                p.tmp->best[r] = id;
+            }
+        }
+        __syncthreads();
+    }
+}
+
+template<int W, stage S>
+static __device__ __forceinline__ void execute(pass p, int il) {
+    if constexpr (S == embed) {
+        load_embedding<W>(p);
+    } else if constexpr (S == prepare_qkv || S == prepare_ffn || S == prepare_head) {
+        prepare<W,S>(p,il);
+    } else if constexpr (S == write_kv) {
+        rotate_and_store(p,il);
+    } else if constexpr (S == attend) {
+        attention(p,il);
+    } else if constexpr (S == pack_attention || S == pack_ffn) {
+        pack<S>(p);
+    } else if constexpr (S == choose) {
+        greedy<W>(p);
+    } else {
+        project<S>(p,il);
+    }
+}
+#endif
+
+template<int W, stage S>
+static __global__ void mega_stage(pass p, int il) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 720
+    execute<W,S>(p,il);
+#endif
+}
+
+template<int W, stage S>
+static inline void submit(pass p, int il, cudaStream_t stream) {
+    // Graph baseline. Independent warps get an unrestricted grid. Use the
+    // same per-row thread count and reduction order as the persistent grid.
+    const int work = S == project_qkv ? 2*(channels+kv)/16 :
+                     S == project_out || S == project_down ? hidden/16 :
+                     S == swiglu ? expanded/16 :
+                     S == project_head ? vocab/16 :
+                     S == write_kv ? p.rows*(heads+kv_heads) :
+                     S == attend ? p.rows*heads :
+                     S == pack_attention ? p.rows*(channels/256) :
+                     S == pack_ffn ? p.rows*(expanded/256) : p.rows*W;
+    mega_stage<W,S><<<(work+W-1)/W, dim3(32,W), 0, stream>>>(p,il);
+}
+
+template<int W>
+static inline void forward(pass p, cudaStream_t stream) {
+    submit<W,embed>(p,0,stream);
+    for (int i = 0; i < layers; ++i) {
+        submit<W,prepare_qkv>(p,i,stream);
+        submit<W,project_qkv>(p,i,stream);
+        submit<W,write_kv>(p,i,stream);
+        submit<W,attend>(p,i,stream);
+        submit<W,pack_attention>(p,i,stream);
+        submit<W,project_out>(p,i,stream);
+        submit<W,prepare_ffn>(p,i,stream);
+        submit<W,swiglu>(p,i,stream);
+        submit<W,pack_ffn>(p,i,stream);
+        submit<W,project_down>(p,i,stream);
+    }
+    submit<W,prepare_head>(p,layers,stream);
+    submit<W,project_head>(p,layers,stream);
+    submit<W,choose>(p,layers,stream);
+}
+
+template<int W, stage S>
+static __device__ __forceinline__ void step(pass p, int il) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 720
+    execute<W,S>(p,il);
+    if constexpr (S != choose) {
+        cooperative_groups::this_grid().sync();
+    }
+#endif
+}
+
+template<int W, int R>
+static __global__ void __launch_bounds__(32*W,R) mega_forward(pass p) {
+    step<W,embed>(p,0);
+#pragma unroll 1
+    for (int i = 0; i < layers; ++i) {
+        step<W,prepare_qkv>(p,i);
+        step<W,project_qkv>(p,i);
+        step<W,write_kv>(p,i);
+        step<W,attend>(p,i);
+        step<W,pack_attention>(p,i);
+        step<W,project_out>(p,i);
+        step<W,prepare_ffn>(p,i);
+        step<W,swiglu>(p,i);
+        step<W,pack_ffn>(p,i);
+        step<W,project_down>(p,i);
+    }
+    step<W,prepare_head>(p,layers);
+    step<W,project_head>(p,layers);
+    step<W,choose>(p,layers);
+}
+
+} // namespace mega

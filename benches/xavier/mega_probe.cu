@@ -1,0 +1,322 @@
+// Standalone SM72 full forward pass with real Glimmer Q4_K weights.
+// See MUSE.md for the graph comparison, validation and limitations.
+#include "ggml.h"
+#include "gguf.h"
+#include <cuda_runtime.h>
+#include <cuda_fp16.h>
+#include <math_constants.h>
+#include <mma.h>
+#include <cooperative_groups.h>
+#include <nvtx3/nvToolsExt.h>
+#include "nsys_range.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "layout_ref.cuh"
+#include "verify_q4.cuh"
+#include "tile_q4.cuh"
+
+static __device__ __forceinline__ float ggml_cuda_op_silu_single(float x) {
+    return x/(1.0f+expf(-x));
+}
+#include "../../ggml/src/ggml-cuda/sm72-verify.cuh"
+#include "mega_pass.cuh"
+
+#include "mega_model.cuh"
+
+namespace mega {
+constexpr int threads_y = 4;
+using clock_type = std::chrono::steady_clock;
+
+struct stream_owner {
+    cudaStream_t s;
+    stream_owner() { gpu(cudaStreamCreateWithFlags(&s,cudaStreamNonBlocking)); }
+    ~stream_owner() { cudaStreamDestroy(s); }
+};
+
+// The captured graph launches exactly the same stage bodies as the
+// cooperative kernel, with grids sized independently for each stage.
+struct graph_owner {
+    cudaGraph_t graph;
+    cudaGraphExec_t exec;
+    graph_owner(pass p, cudaStream_t s) {
+        gpu(cudaStreamBeginCapture(s,cudaStreamCaptureModeThreadLocal));
+        forward<threads_y>(p,s);
+        gpu(cudaStreamEndCapture(s,&graph));
+        size_t n = 0;
+        gpu(cudaGraphGetNodes(graph,nullptr,&n));
+        require(n == 4+layers*10,"graph stage count");
+        gpu(cudaGraphInstantiate(&exec,graph,nullptr,nullptr,0));
+    }
+    ~graph_owner() {
+        cudaGraphExecDestroy(exec);
+        cudaGraphDestroy(graph);
+    }
+};
+
+struct approach {
+    const char * name;
+    const void * fn;
+    int grid;
+    int registers;
+    int local;
+    int per_sm;
+    void launch(pass p, cudaStream_t stream, const graph_owner & graph) const {
+        if (!fn) {
+            gpu(cudaGraphLaunch(graph.exec,stream));
+        } else {
+            void * args[] = {&p};
+            gpu(cudaLaunchCooperativeKernel(fn,dim3(grid),dim3(32,threads_y),args,0,stream));
+        }
+    }
+};
+
+template<int R>
+static approach make_mega(const char * label, int sms) {
+    auto fn = mega_forward<threads_y,R>;
+    cudaFuncAttributes attrs{};
+    gpu(cudaFuncGetAttributes(&attrs,fn));
+    int blocks = 0;
+    gpu(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks,fn,32*threads_y,0));
+    require(blocks > 0 && attrs.binaryVersion == 72,"resident cooperative launch");
+    return {label,reinterpret_cast<const void *>(fn),sms*blocks,attrs.numRegs,
+            int(attrs.localSizeBytes),blocks};
+}
+
+struct result {
+    std::vector<unsigned char> scratch_bytes;
+    std::vector<unsigned char> history;
+    std::vector<float> logits;
+    std::vector<int> ids;
+};
+
+static void equal(const std::vector<unsigned char> & a, const std::vector<unsigned char> & b, const char * label) {
+    require(a.size()==b.size(),"result size");
+    if (memcmp(a.data(),b.data(),a.size()) != 0) {
+        const auto i = std::mismatch(a.begin(),a.end(),b.begin()).first-a.begin();
+        throw std::runtime_error(std::string(label)+" mismatch at byte "+std::to_string(i));
+    }
+}
+
+static result read_back(pass p, const std::vector<unsigned char> & prefix) {
+    result r;
+    const auto * t = p.tmp;
+    r.scratch_bytes.resize(sizeof(scratch));
+    r.history.resize(prefix.size());
+    r.logits.resize(size_t(p.rows)*vocab);
+    r.ids.resize(p.rows);
+    gpu(cudaMemcpy(r.scratch_bytes.data(),t,sizeof(scratch),cudaMemcpyDeviceToHost));
+    gpu(cudaMemcpy(r.history.data(),p.cache,prefix.size(),cudaMemcpyDeviceToHost));
+    gpu(cudaMemcpy(r.logits.data(),t->logits,r.logits.size()*sizeof(float),cudaMemcpyDeviceToHost));
+    gpu(cudaMemcpy(r.ids.data(),t->best,p.rows*sizeof(int),cudaMemcpyDeviceToHost));
+    for (int i = 0; i < 2*layers; ++i) {
+        const size_t stride = p.capacity*kv*sizeof(half);
+        const size_t offset = i*stride;
+        const size_t begin = p.position*kv*sizeof(half);
+        const size_t end = (p.position+p.rows)*kv*sizeof(half);
+        const auto * before = prefix.data()+offset;
+        const auto * after = r.history.data()+offset;
+        require(!memcmp(before,after,begin) && !memcmp(before+end,after+end,stride-end),"prefix or tail changed");
+        // The unused rows start with all bits set. A skipped row or a bad
+        // reduction cannot silently validate against another missing write.
+        for (size_t j = begin; j < end; j += sizeof(uint16_t)) {
+            uint16_t v;
+            memcpy(&v,after+j,sizeof(v));
+            if ((v&0x7c00u) == 0x7c00u) {
+                throw std::runtime_error("nonfinite KV at plane "+std::to_string(i));
+            }
+        }
+    }
+    for (int i = 0; i < p.rows; ++i) {
+        const float * a = r.logits.data()+i*vocab;
+        require(std::all_of(a,a+vocab,[](float x){return std::isfinite(x);}),"nonfinite output");
+        const auto limits = std::minmax_element(a,a+vocab);
+        require(*limits.second-*limits.first > 1.f && *limits.second <= p.net.cap+1e-4f &&
+                *limits.first >= -p.net.cap-1e-4f,"logit range");
+        require(std::max_element(a,a+vocab)-a == r.ids[i],"greedy choice");
+    }
+    return r;
+}
+
+static void compare(const result & actual, const result & expected) {
+    const bool same = !memcmp(actual.logits.data(),expected.logits.data(),expected.logits.size()*sizeof(float));
+    if (!same) {
+        double max_error = 0;
+        size_t changed = 0;
+        for (size_t i = 0; i < expected.logits.size(); ++i) {
+            if (expected.logits[i] != actual.logits[i]) {
+                ++changed;
+                max_error = std::max(max_error,fabs(double(expected.logits[i])-actual.logits[i]));
+            }
+        }
+        fprintf(stderr,"changed=%zu max_abs=%.8f ids_same=%d\n",changed,max_error,actual.ids==expected.ids);
+    }
+    equal(actual.history,expected.history,"KV");
+    equal(actual.scratch_bytes,expected.scratch_bytes,"scratch");
+    require(same && actual.ids==expected.ids,"output mismatch");
+}
+
+static void study(pass p, int sms, bool profile, cudaStream_t s, const std::string & output) {
+    graph_owner graph(p,s);
+    std::vector<approach> cases = {
+        {"graph",nullptr,0,0,0,0},
+        make_mega<2>("mega2",sms), make_mega<3>("mega3",sms), make_mega<4>("mega4",sms),
+    };
+    std::vector<unsigned char> prefix(size_t(2)*layers*p.capacity*kv*sizeof(half));
+    gpu(cudaMemcpy(prefix.data(),p.cache,prefix.size(),cudaMemcpyDeviceToHost));
+    result expected;
+    for (const auto & v : cases) {
+        fprintf(stderr,"check rows=%d path=%s grid=%d registers=%d local=%d\n",
+                p.rows,v.name,v.grid,v.registers,v.local);
+        gpu(cudaMemsetAsync(p.tmp,0,sizeof(scratch),s));
+        gpu(cudaMemsetAsync(p.tmp->logits,0xff,sizeof(p.tmp->logits),s));
+        gpu(cudaMemcpyAsync(p.cache,prefix.data(),prefix.size(),cudaMemcpyHostToDevice,s));
+        v.launch(p,s,graph);
+        gpu(cudaStreamSynchronize(s));
+        auto current = read_back(p,prefix);
+        if (!v.fn) {
+            expected = std::move(current);
+        } else {
+            compare(current,expected);
+        }
+        fprintf(stderr,"verified rows=%d path=%s logits=%zu kv_planes=%d first=%d last=%d\n",
+                p.rows,v.name,expected.logits.size(),2*layers,expected.ids.front(),expected.ids.back());
+    }
+    if (!output.empty()) {
+        const auto path = output+std::to_string(p.rows)+".f32";
+        require(!std::ifstream(path).good(),"refuse to overwrite score dump");
+        std::ofstream f(path,std::ios::binary);
+        f.write(reinterpret_cast<const char *>(expected.logits.data()),expected.logits.size()*sizeof(float));
+        f.close();
+        require(bool(f),"score dump");
+    }
+
+    cudaEvent_t start,stop;
+    gpu(cudaEventCreate(&start));
+    gpu(cudaEventCreate(&stop));
+    int * sample;
+    gpu(cudaMallocHost(&sample,sizeof(int)*p.rows));
+    std::vector<std::vector<float>> events(cases.size()), wall(cases.size());
+    const int rounds = profile ? 2 : 9;
+    // Counterbalance scheduling and temperature drift. One ID copy, one
+    // completion per pass in both paths. Validation and I/O stay outside.
+    for (int i = -2; i < rounds; ++i) {
+        for (int j = 0; j < int(cases.size()); ++j) {
+            const int k = i%2 ? int(cases.size())-1-j : j;
+            const auto & v = cases[k];
+            const auto label = std::string(v.name)+"_"+std::to_string(p.rows)+"_"+std::to_string(i);
+            if (i >= 0 && profile) {
+                nvtxRangePushA(label.c_str());
+            }
+            const auto before = clock_type::now();
+            gpu(cudaEventRecord(start,s));
+            v.launch(p,s,graph);
+            gpu(cudaEventRecord(stop,s));
+            gpu(cudaMemcpyAsync(sample,p.tmp->best,p.rows*sizeof(int),cudaMemcpyDeviceToHost,s));
+            gpu(cudaStreamSynchronize(s));
+            const auto after = clock_type::now();
+            if (i >= 0 && profile) {
+                nvtxRangePop();
+            }
+            require(std::equal(expected.ids.begin(),expected.ids.end(),sample),"changed prediction");
+            float ms = 0;
+            gpu(cudaEventElapsedTime(&ms,start,stop));
+            if (i >= 0) {
+                events[k].push_back(ms);
+                wall[k].push_back(std::chrono::duration<float,std::milli>(after-before).count());
+            }
+        }
+    }
+    for (size_t i = 0; i < cases.size(); ++i) {
+        const auto & v = cases[i];
+        auto & e = events[i];
+        auto & w = wall[i];
+        std::sort(e.begin(),e.end());
+        std::sort(w.begin(),w.end());
+        printf("%s,%d,%d,%d,%d,%d,%d,%d,%d,%.6f,%.6f,%.6f,%.6f\n",v.name,p.position,p.rows,
+               v.grid,32*threads_y,v.per_sm,v.registers,v.local,rounds,
+               e[rounds/2],w[rounds/2],w[0],w[rounds*9/10]);
+    }
+    fflush(stdout);
+    gpu(cudaMemcpy(p.cache,prefix.data(),prefix.size(),cudaMemcpyHostToDevice));
+    gpu(cudaFreeHost(sample));
+    gpu(cudaEventDestroy(start));
+    gpu(cudaEventDestroy(stop));
+}
+
+static void run(const char * model_path, const char * tokens, bool profile, const std::string & output) {
+    cudaDeviceProp info{};
+    gpu(cudaGetDeviceProperties(&info,0));
+    require(info.major == 7 && info.minor == 2 && info.cooperativeLaunch,"requires cooperative SM72");
+    std::ifstream file(tokens);
+    std::vector<int> ids;
+    int t;
+    while (file >> t) {
+        require(t >= 0 && t < vocab && ids.size() < 8192+width,"ID range");
+        ids.push_back(t);
+    }
+    require(file.eof() && ids.size() >= 2*width && ids.size()%width==0,"expected full blocks of token IDs");
+    const int n = int(ids.size())-width;
+    size_t free_bytes,total;
+    gpu(cudaMemGetInfo(&free_bytes,&total));
+    require(free_bytes >= (size_t(19)<<30),"insufficient free device memory");
+    allocations memory;
+    const auto net = loader(model_path,memory).load();
+    const auto * sequence = memory.upload(ids.data(),ids.size());
+    auto * cache = memory.reserve<half>(size_t(2)*layers*kv*ids.size());
+    auto * tmp = memory.reserve<scratch>(1);
+    stream_owner stream;
+    auto s = stream.s;
+    gpu(cudaMemsetAsync(tmp,0,sizeof(scratch),s));
+    gpu(cudaMemsetAsync(cache,0xff,2*layers*kv*ids.size()*sizeof(half),s));
+    pass p{net,tmp,cache,sequence,0,int(ids.size()),width};
+    // Build a real causal history with the same arithmetic. These passes
+    // are outside all measured ranges, as are graph capture and warm-up.
+    for (int pos = 0; pos < n; pos += width) {
+        p.position = pos;
+        p.ids = sequence+pos;
+        forward<threads_y>(p,s);
+        gpu(cudaGetLastError());
+        gpu(cudaStreamSynchronize(s));
+    }
+    int first;
+    gpu(cudaMemcpy(&first,tmp->best+width-1,sizeof(int),cudaMemcpyDeviceToHost));
+    fprintf(stderr,"prefix=%d first_prediction=%d supplied=%d allocation=%zu\n",n,first,ids[n],memory.bytes);
+    p.position = n;
+    p.ids = sequence+n;
+    puts("path,prefix,rows,grid,threads,blocks_per_sm,registers,local_bytes,repeats,gpu_ms,median_ms,min_ms,p90_ms");
+    if (profile) {
+        gpu(cudaProfilerStart());
+    }
+    for (int active : {1, width}) {
+        p.rows = active;
+        study(p,info.multiProcessorCount,profile,s,output);
+    }
+    if (profile) {
+        gpu(cudaProfilerStop());
+    }
+}
+} // namespace mega
+
+int main(int argc, char ** argv) {
+    try {
+        mega::require((argc == 4 || argc == 5) &&
+                      (std::string(argv[1])=="time" || std::string(argv[1])=="profile"),
+                      "time|profile model.gguf token-ids.txt [score-file-prefix]");
+        mega::run(argv[2],argv[3],std::string(argv[1])=="profile",argc == 5 ? argv[4] : "");
+        return 0;
+    } catch (const std::exception & e) {
+        fprintf(stderr,"error: %s\n",e.what());
+        return 1;
+    }
+}
