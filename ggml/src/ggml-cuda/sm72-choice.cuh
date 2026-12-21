@@ -39,11 +39,25 @@ __device__ __forceinline__ pick merge(pick a, pick b) {
     return { max(a.key, b.key), a.key == b.key ? -1 : id };
 }
 
+__device__ __forceinline__ float capped(float value, transform op) {
+    // Keep the two rounding points of SCALE -> SCALE -> TANH -> SCALE.
+    const float scaled = __fmaf_rn(op.multiplier, value, 0.0f);
+    return tanhf(op.inverse_cap * scaled) * op.cap;
+}
+
+// The projection is private. Only a comparison or an ambiguous path needs
+// ordinary scores. The fast path never writes this matrix back to memory.
+static __global__ void choice_materialize(float * logits, int n, transform op) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < unsigned(n)) {
+        logits[i] = capped(logits[i], op);
+    }
+}
+
 template<bool ApplyCap>
 __device__ __forceinline__ pick rank(float value, int id, transform op) {
     if constexpr (ApplyCap) {
-        // Preserve both rounding points in SCALE -> SCALE -> TANH -> SCALE.
-        value = tanhf(op.inverse_cap * (value * op.multiplier)) * op.cap;
+        value = capped(value, op);
     }
     const unsigned u = __float_as_uint(value);
     const unsigned exponent = u & 0x7f800000u;

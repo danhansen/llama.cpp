@@ -9,6 +9,7 @@
 #include "sm72-arch.cuh"
 #if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 #include "sm72-choice.cuh"
+#include <cmath>
 #endif
 #include "sm72-dense.cuh"
 #include "sm72-rows.cuh"
@@ -4979,8 +4980,9 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
 #if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 // The plan is passed by value. Keep both device tensors and the host
 // destination (two int32 values per row) live until the stream completes.
-static bool ggml_cuda_greedy_path(ggml_backend_t backend, const ggml_tensor * logits,
-        const int32_t * parent, const int32_t * token, ggml_tensor * features, void * host_pairs) {
+static bool ggml_cuda_greedy_work(ggml_backend_t backend, const ggml_tensor * logits,
+        const int32_t * parent, const int32_t * token, ggml_tensor * features, void * host_pairs,
+        const ggml_backend_logit_cap * cap, bool cooperative, ggml_backend_greedy_action action) {
     if (!backend || !ggml_backend_is_cuda(backend) || !logits || !parent || !token || !host_pairs) {
         return false;
     }
@@ -5029,20 +5031,78 @@ static bool ggml_cuda_greedy_path(ggml_backend_t backend, const ggml_tensor * lo
     if (capture != cudaStreamCaptureStatusNone) {
         return false;
     }
-    const int groups = std::min(128, 512 / plan.rows);
-    const int width = features ? int(features->ne[0]) : 0;
+    const transform op = cap ? transform{cap->multiplier, cap->inverse_cap, cap->cap} : transform{};
+    if (cap && (!(op.multiplier > 0 && op.inverse_cap > 0 && op.cap > 0) ||
+            !std::isfinite(op.multiplier) || !std::isfinite(op.inverse_cap) || !std::isfinite(op.cap) ||
+            logits->view_src || logits->op != GGML_OP_MUL_MAT ||
+            ggml_backend_buffer_get_usage(logits->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS)) {
+        return false;
+    }
+    if (action == GGML_BACKEND_GREEDY_PROBE) {
+        return true;
+    }
+    if (action == GGML_BACKEND_GREEDY_RESTORE && cap) {
+        const unsigned n = plan.rows * cols;
+        choice_materialize<<<(n + 255)/256, 256, 0, stream>>>(static_cast<float *>(logits->data), n, op);
+        CUDA_CHECK(cudaGetLastError());
+        return true;
+    }
+    if (action != GGML_BACKEND_GREEDY_SUBMIT) {
+        return false;
+    }
+
+    // Grid sync requires every block to be resident. Fall back to an
+    // ordinary kernel boundary on devices without room for a complete grid.
+    constexpr int threads = 256;
+    auto kernel = choice_cooperative<true, threads>;
+    int grid_groups = 0;
+    if (cap && cooperative) {
+        int supported = 0;
+        CUDA_CHECK(cudaDeviceGetAttribute(&supported, cudaDevAttrCooperativeLaunch, ctx.device));
+        if (supported) {
+            int active = 0;
+            CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&active, kernel, threads, 0));
+            grid_groups = std::min(128, active * ggml_cuda_info().devices[ctx.device].nsm / plan.rows);
+        }
+    }
+    const int groups = grid_groups ? grid_groups : std::min(128, 512 / plan.rows);
+    int width = features ? int(features->ne[0]) : 0;
     auto * state = features ? static_cast<float *>(features->data) : nullptr;
-    const auto * scores = static_cast<const float *>(logits->data);
+    auto * scores = static_cast<const float *>(logits->data);
     ggml_cuda_pool_alloc<pick> partial(ctx.pool(), plan.rows * groups);
     ggml_cuda_pool_alloc<int2> output(ctx.pool(), plan.rows);
-    choice_scan<false, 128><<<dim3(groups, plan.rows), 128, 0, stream>>>(scores, cols, {}, partial.ptr);
-    CUDA_CHECK(cudaGetLastError());
-    choice_finish<128><<<width ? (width + 127)/128 : 1, 128, 0, stream>>>(
-            partial.ptr, groups, plan, output.ptr, state, state, width);
-    CUDA_CHECK(cudaGetLastError());
+    const dim3 grid(groups, plan.rows);
+    if (grid_groups) {
+        int columns = cols;
+        transform params = op;
+        void * args[] = { &scores, &columns, &params, &partial.ptr, &plan, &output.ptr, &state, &state, &width };
+        CUDA_CHECK(cudaLaunchCooperativeKernel((void *)kernel, grid, dim3(threads), args, 0, stream));
+    } else {
+        if (cap) {
+            choice_scan<true, 128><<<grid, 128, 0, stream>>>(scores, cols, op, partial.ptr);
+        } else {
+            choice_scan<false, 128><<<grid, 128, 0, stream>>>(scores, cols, {}, partial.ptr);
+        }
+        CUDA_CHECK(cudaGetLastError());
+        choice_finish<128><<<width ? (width + 127)/128 : 1, 128, 0, stream>>>(
+                partial.ptr, groups, plan, output.ptr, state, state, width);
+        CUDA_CHECK(cudaGetLastError());
+    }
     static_assert(sizeof(int2) == 2*sizeof(int32_t));
     CUDA_CHECK(cudaMemcpyAsync(host_pairs, output.ptr, plan.rows*sizeof(int2), cudaMemcpyDeviceToHost, stream));
     return true;
+}
+static bool ggml_cuda_greedy_cap(ggml_backend_t backend, ggml_tensor * projection,
+        const int32_t * parent, const int32_t * token, ggml_tensor * features, void * host_pairs,
+        const ggml_backend_logit_cap * cap, bool cooperative, ggml_backend_greedy_action action) {
+    return cap && ggml_cuda_greedy_work(backend, projection, parent, token, features, host_pairs, cap, cooperative, action);
+}
+static_assert(std::is_same_v<decltype(&ggml_cuda_greedy_cap), ggml_backend_greedy_cap_t>);
+
+static bool ggml_cuda_greedy_path(ggml_backend_t backend, const ggml_tensor * logits,
+        const int32_t * parent, const int32_t * token, ggml_tensor * features, void * host_pairs) {
+    return ggml_cuda_greedy_work(backend, logits, parent, token, features, host_pairs,
+                                 nullptr, false, GGML_BACKEND_GREEDY_SUBMIT);
 }
 static_assert(std::is_same_v<decltype(&ggml_cuda_greedy_path), ggml_backend_greedy_path_t>);
 
@@ -5072,6 +5132,9 @@ static_assert(std::is_same_v<decltype(&ggml_cuda_attn_rows), ggml_backend_dev_at
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
 #if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (strcmp(name, "ggml_backend_greedy_cap_v1") == 0) {
+        return (void *) ggml_cuda_greedy_cap;
+    }
     if (strcmp(name, "ggml_backend_greedy_path_v1") == 0) {
         return (void *) ggml_cuda_greedy_path;
     }

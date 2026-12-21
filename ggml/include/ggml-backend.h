@@ -263,6 +263,26 @@ extern "C" {
     // place into path order with root padding. False queues no operation.
     typedef bool (*ggml_backend_greedy_path_t)(ggml_backend_t backend, const struct ggml_tensor * logits,
             const int32_t * parent, const int32_t * token, struct ggml_tensor * features, void * host_pairs);
+    // Optional "ggml_backend_greedy_cap_v1". Same path contract for a
+    // private, writable projection before SCALE -> SCALE -> TANH -> SCALE.
+    // PROBE validates the allocated tensors without enqueueing anything.
+    // SUBMIT ranks transformed scores without storing the score matrix.
+    // If the sampler needs scores on a miss or for a comparison, RESTORE
+    // materializes them in place exactly once. Keep the probe arguments,
+    // allocations and stream valid through submission and any restoration.
+    struct ggml_backend_logit_cap {
+        float multiplier;
+        float inverse_cap;
+        float cap;
+    };
+    enum ggml_backend_greedy_action {
+        GGML_BACKEND_GREEDY_PROBE,
+        GGML_BACKEND_GREEDY_SUBMIT,
+        GGML_BACKEND_GREEDY_RESTORE,
+    };
+    typedef bool (*ggml_backend_greedy_cap_t)(ggml_backend_t backend, struct ggml_tensor * projection,
+            const int32_t * parent, const int32_t * token, struct ggml_tensor * features, void * host_pairs,
+            const struct ggml_backend_logit_cap * cap, bool cooperative, enum ggml_backend_greedy_action action);
     // Set the abort callback for the backend
     typedef void                         (*ggml_backend_set_abort_callback_t)(ggml_backend_t backend, ggml_abort_callback abort_callback, void * abort_callback_data);
     // Get a list of feature flags supported by the backend (returns a NULL-terminated array)
