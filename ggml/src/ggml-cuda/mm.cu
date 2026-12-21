@@ -1030,12 +1030,16 @@ static __global__ void sm72_t_prepare(const block_q4_K * __restrict__ w, uint4 *
 #endif
 }
 
-template<int Warps,int Residency,int Bits,int Convert,int Stripe,int Order,int Preload, bool ApplyGate = false>
+template<int Warps,int Residency,int Bits,int Convert,int Stripe,int Order,int Preload, bool ApplyGate = false,
+         bool Single = false>
 static __global__ void __launch_bounds__(32*Warps,Residency) sm72_tile_q4(
         const block_q4_K * __restrict__ w, const uint4 * __restrict__ table,
         const sm72_dense_inputs * __restrict__ x, float * __restrict__ y, int blocks,int m,int n) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 720
     const int lane=threadIdx.x,g=lane/4,p=lane%4;
+    if constexpr (Single) {
+        n = 1;
+    }
     const int tile=blockIdx.x*Warps+threadIdx.y, row=tile*16;
     if(row>=m) return;
     constexpr int size=sm72_t_size<Bits>::words;
@@ -1172,6 +1176,11 @@ void sm72_verify_prepare(const ggml_tensor * w, uint4 * dst, int * status, bool 
     }
 }
 
+bool sm72_direct_imma(int64_t rows) {
+    static const bool enabled = ggml_cuda_env_flag("GGML_CUDA_SM72_DIRECT_IMMA");
+    return enabled && rows == 1;
+}
+
 static bool sm72_verify_mat(const ggml_tensor * w, const sm72_dense_inputs * x, float * y,
                             int blocks, int m, int n, cudaStream_t stream) {
     if (n>16 || m%64!=0) return false;
@@ -1183,12 +1192,17 @@ static bool sm72_verify_mat(const ggml_tensor * w, const sm72_dense_inputs * x, 
         // One CTA per 16 outputs for small grids. Keep up to 32 KiB of
         // block contributions in shared memory and sum in original order.
         static const bool split_k = ggml_cuda_env_flag("GGML_CUDA_SM72_VERIFY_SPLIT_K");
-        if (split_k && m <= 256 && blocks >= 13 && blocks <= 32 && n >= 4) {
+        const bool single = sm72_direct_imma(n) && sm72_resident_packed(w);
+        if (((split_k && n >= 4) || single) && m <= 256 && blocks >= 13 && blocks <= 32) {
             sm72_split_q4<13, 2, 1><<<m/16, dim3(32, 13), blocks*256*sizeof(float), stream>>>(
                 data, x, y, blocks, m, n);
             return true;
         }
-        sm72_tile_q4<4,5,15,1,1,0,-1><<<m/64,dim3(32,4),0,stream>>>(src,data,x,y,blocks,m,n);
+        if (single) {
+            sm72_tile_q4<4,5,15,1,1,0,-1,false,true><<<m/64,dim3(32,4),0,stream>>>(src,data,x,y,blocks,m,n);
+        } else {
+            sm72_tile_q4<4,5,15,1,1,0,-1><<<m/64,dim3(32,4),0,stream>>>(src,data,x,y,blocks,m,n);
+        }
     } else {
         sm72_tile_q4<4,4,0,1,1,0,1><<<m/64,dim3(32,4),0,stream>>>(src,data,x,y,blocks,m,n);
     }
@@ -1201,7 +1215,8 @@ static int sm72_dense_group() {
     return group;
 }
 
-static bool sm72_dense_supported(const ggml_tensor * w, const ggml_tensor * x, const ggml_tensor * y, int cc) {
+static bool sm72_dense_supported(const ggml_tensor * w, const ggml_tensor * x, const ggml_tensor * y,
+                                 int cc, bool single = false) {
     const int group = sm72_dense_group();
     static const int lo = ggml_cuda_env_int("GGML_CUDA_SM72_DA8_MIN", 4);
     static const int hi = ggml_cuda_env_int("GGML_CUDA_SM72_DA8_MAX", 16);
@@ -1210,7 +1225,7 @@ static bool sm72_dense_supported(const ggml_tensor * w, const ggml_tensor * x, c
         !ggml_is_matrix(w) || !ggml_is_matrix(x) || !ggml_is_matrix(y) ||
         !ggml_is_contiguous(w) || !ggml_is_contiguous(x) || !ggml_is_contiguous(y) ||
         (uintptr_t(w->data)|uintptr_t(x->data))%16 || w->ne[0]%256 || w->ne[1]%16 ||
-        w->ne[0]>65536 || w->ne[1]>524288 || x->ne[1]<lo || x->ne[1]>hi || x->ne[1]>1024 ||
+        w->ne[0]>65536 || w->ne[1]>524288 || (!single && x->ne[1]<lo) || x->ne[1]>hi || x->ne[1]>1024 ||
         ggml_get_src_scale(y,0) || ggml_get_src_scale(y,1)) return false;
     return true;
 }
@@ -1256,7 +1271,13 @@ bool sm72_resident_supported(const ggml_tensor * y, int cc) {
 static bool sm72_try_dense_imma(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * x,
                                 ggml_tensor * y, int cc) {
     const int group = sm72_dense_group();
-    if (!sm72_dense_supported(w, x, y, cc)) return false;
+    // Leave admission and storage unchanged. Only bypass the configured
+    // minimum width after this weight has a complete, validated table.
+    bool single = false;
+#if CUDART_VERSION >= 11080
+    single = sm72_direct_imma(x->ne[1]) && group == 32 && w->ne[1]%64 == 0 && sm72_resident_packed(w);
+#endif
+    if (!sm72_dense_supported(w, x, y, cc, single)) return false;
 
     const int nb = int(w->ne[0]/256), m = int(w->ne[1]), n = int(x->ne[1]), tiles = (n+15)/16;
     auto stream = ctx.stream();
@@ -2179,8 +2200,9 @@ bool sm72_verify_pair(ggml_backend_cuda_context & ctx, const ggml_tensor * up,
     const auto * x = up->src[1];
     const auto * a = up->src[0];
     const auto * b = gate->src[0];
-    if (x->ne[1] < 4 || x->ne[1] > 16 || sm72_dense_group() != 32 ||
-        !sm72_dense_supported(a, x, up, cc) || !sm72_dense_supported(b, x, gate, cc) ||
+    const bool single = sm72_direct_imma(x->ne[1]);
+    if ((!single && x->ne[1] < 4) || x->ne[1] > 16 || sm72_dense_group() != 32 ||
+        !sm72_dense_supported(a, x, up, cc, single) || !sm72_dense_supported(b, x, gate, cc, single) ||
         !sm72_resident_supported(up, cc) || !sm72_resident_supported(gate, cc) ||
         !sm72_resident_packed(a) || !sm72_resident_packed(b)) {
         return false;
@@ -2195,6 +2217,12 @@ bool sm72_verify_pair(ggml_backend_cuda_context & ctx, const ggml_tensor * up,
     sm72_dense_pack<32><<<dim3(blocks, 4), dim3(32, 4), 0, stream>>>(
         static_cast<const float4 *>(x->data), packed.get(), blocks, n);
     static const bool paired = ggml_cuda_env_flag("GGML_CUDA_SM72_VERIFY_PAIR");
+    if (single) {
+        sm72_pair_q4<2, 6, 0, true><<<m/32, dim3(32, 2), 0, stream>>>(
+            static_cast<const uint4 *>(a->data), static_cast<const uint4 *>(b->data), packed.get(), dst, blocks, m, n);
+        CUDA_CHECK(cudaGetLastError());
+        return true;
+    }
     if (paired) {
         // Both tables use the same tile geometry. One warp keeps the
         // two 16x16 accumulators live and stores only the final product.

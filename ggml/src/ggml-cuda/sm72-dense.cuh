@@ -76,6 +76,8 @@ void sm72_verify_prepare(const ggml_tensor * w, uint4 * dst, int * status, bool 
 
 // Reversible, GPU-only tables. All readers must support the current
 // tensor and arithmetic policy before the graph can retain a table.
+// Only the one-row projections on existing packed tables are eligible.
+bool sm72_direct_imma(int64_t rows);
 bool sm72_resident_supported(const ggml_tensor * y, int cc);
 bool sm72_resident_packed(const ggml_tensor * w);
 void sm72_resident_export(const ggml_tensor * w, void * dst, cudaStream_t stream);

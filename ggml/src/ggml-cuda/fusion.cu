@@ -2398,7 +2398,7 @@ static bool sm72_try_product(ggml_backend_cuda_context & ctx, ggml_cgraph * grap
 static bool sm72_try_verify_fusion(ggml_backend_cuda_context & ctx, const ggml_cgraph * graph, int i) {
     static const bool enabled = ggml_cuda_env_flag("GGML_CUDA_SM72_VERIFY_SWIGLU");
     const auto * first = graph->nodes[i];
-    if (!enabled || first->ne[1] < 4 || first->ne[1] > 16 ||
+    if ((!sm72_direct_imma(first->ne[1]) && (!enabled || first->ne[1] < 4 || first->ne[1] > 16)) ||
         !ggml_can_fuse_subgraph(graph, i, { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU }, { i + 2 })) {
         return false;
     }

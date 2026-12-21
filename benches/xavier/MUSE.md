@@ -887,6 +887,23 @@ Both optional file prefixes must be unused. The ID files include the initial pre
 
 ### Projection switches
 
+#### One-row target experiment
+
+To test single-token generation in a fresh process, start with the resident group-32 configuration above and set `GGML_CUDA_SM72_DIRECT_IMMA=1`. Each eligible packed Q4_K matrix uses only the live column of the projection tile. Compatible gate and up pairs share an activation pack and a register-resident result. Short matrices can split the reduction across warps. The one-row path controls these choices independently of the switches for 4–16 rows. It requires SM72, `GGML_CUDA_SM72_DA8=32` and a valid resident table. Other matrices keep their existing dispatch.
+
+`GGML_CUDA_SM72_RESIDENT_VECTOR=1` permits one-row reads from tables that already exist. Set it to `2` to let those reads also request a table. On this direct workload the last layer reduces to one token after attention. Admitting that case brought six additional weights into the packed layout, including the output vocabulary. Check startup conversion time on short requests.
+
+| Resident Q4_K matrices | Direct target | 4,096 input | 8,192 input |
+| ---: | --- | ---: | ---: |
+| 411 | Vector | 6.05 | 6.07 |
+| 411 | One-column IMMA | 6.68 | 6.66 |
+| 417 | Vector | 6.14 | 6.09 |
+| 417 | One-column IMMA | 6.78 | 6.74 |
+
+Each cell is one unprofiled server result in tok/s with a separate traced replay. The same two coding prompts used Balanced prefill, FP16 KV, a 131,584-token slot, 2,048-row batches, no draft, and greedy output capped at 64 tokens. The server counts 63 timed steps. The one-row IMMA path uses different activation scaling and accumulation from the vector path. Greedy answers first differed at output 54 and 36 respectively. Treat this as a speed experiment pending task validation. The default dispatch is unchanged.
+
+#### Multi-row verification
+
 For narrow projections, `GGML_CUDA_SM72_VERIFY_SPLIT_K=1` distributes the 256-weight blocks among 13 warps and retires their contributions in order. It applies to packed group-32 projections with at most 256 outputs, 13–32 blocks and 4–16 input rows. Each CTA uses 1 KiB of shared memory per block. Verify the `sm72_split_q4` grid has one CTA per 16 outputs.
 
 Use a fresh process for each setting. `GGML_CUDA_SM72_VERIFY_SWIGLU=1` opts into sharing a group-32 activation pack between two resident Q4_K feed-forward projections at 4 to 16 rows. The second projection applies SiLU and multiplies by the first result. Graph eligibility, weight layout and the activation policy still have to match. The toggle is independent of the cuBLASLt prefill setting. Add `GGML_CUDA_SM72_VERIFY_PAIR=1` to keep both projections in registers and write only the final product. A qualifying pair then has one `sm72_dense_pack` and one `sm72_pair_q4` launch. In both modes the global KV cache can independently use FP16 or Q4_1.
