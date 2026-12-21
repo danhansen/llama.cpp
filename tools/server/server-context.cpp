@@ -1782,6 +1782,11 @@ private:
                 if (verifier.leaves) {
                     SRV_INF("DFlash2 tree: branched passes = %d, leaves = %d, accepted alternatives = %d\n",
                             verifier.rounds, verifier.forks, verifier.alternates);
+                    if (verifier.proposal.mode) {
+                        const auto & p = verifier.proposal;
+                        SRV_INF("DFlash2 proposal mode=%d attempted=%d submitted=%d completed=%d checked=%d\n",
+                                p.mode, p.attempted, p.submitted, p.completed, p.checked);
+                    }
                     if (verifier.greedy_mode) {
                         SRV_INF("DFlash2 greedy mode=%d hits=%" PRId64 " misses=%" PRId64 " scan_us=%" PRId64 "\n",
                                 verifier.greedy_mode, verifier.greedy_hits, verifier.greedy_misses, verifier.greedy_us);
@@ -4266,6 +4271,12 @@ private:
                             /* .seed     = */ slot.task->params.sampling.seed,
                         };
 
+                        if (verifier.proposal.mode && !spec_reject) {
+                            auto & dp = common_speculative_get_draft_params(spec.get(), slot.id);
+                            dp.proposal = verifier.proposal.request(verifier.width, verifier.top_k, verifier.leaves,
+                                    verifier.vocab, verifier.temperature, verifier.bias, dp.id_last, dp.pos0,
+                                    dp.n_max, dp.temp);
+                        }
                         drafting.push_back(&slot);
                     }
                 }
@@ -4276,6 +4287,9 @@ private:
         if (!drafting.empty()) {
             queue_tasks.yield_to_queue([&]() {
                 common_speculative_draft(spec.get());
+                if (verifier.proposal.mode) {
+                    verifier.proposal.submitted += verifier.proposal.result.submitted;
+                }
             });
         }
 

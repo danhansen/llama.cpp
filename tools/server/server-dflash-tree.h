@@ -8,6 +8,7 @@
 #include "sampling.h"
 #include "sampling-unique.h"
 #include "server-greedy-path.h"
+#include "server-draft-proposal.h"
 #include "speculative.h"
 
 #include <cstdlib>
@@ -35,6 +36,7 @@ struct server_dflash_tree {
     double bias = 0.0;
     llama_pos start = 0;
     xavier_tree::plan plan;
+    server_draft_proposal proposal;
 
     static double option(const char * key, double fallback, double lower, double upper) {
         const char * value = std::getenv(key);
@@ -86,6 +88,9 @@ struct server_dflash_tree {
         const double greedy = option("LLAMA_DFLASH_TREE_GREEDY", 0, 0, 2);
         greedy_mode = int(greedy);
         if (greedy_mode != greedy) throw std::invalid_argument("LLAMA_DFLASH_TREE_GREEDY must be an integer");
+        const double mode = option("LLAMA_DFLASH_PROPOSAL", 0, 0, 2);
+        if (mode != int(mode)) throw std::invalid_argument("LLAMA_DFLASH_PROPOSAL must be an integer");
+        proposal.mode = int(mode);
         leaves = count;
         reuse = !p.ctx_shift;
         width = d.n_max + 1;
@@ -122,11 +127,17 @@ struct server_dflash_tree {
     bool active() const { return !plan.rows.empty(); }
 
     void render(llama_context * target, llama_context * draft, common_batch & view) {
-        const auto * scores = llama_get_embeddings_nextn(draft);
         const auto & root = view.tokens.front();
         start = root.pos[0];
-        plan = xavier_tree::propose(scores, stride, top_k, width, width, root.id, vocab,
-                                   leaves, temperature, bias);
+        const bool device = proposal.result.count > 0;
+        if (!device || proposal.result.check) {
+            const auto * scores = llama_get_embeddings_nextn(draft);
+            plan = xavier_tree::propose(scores, stride, top_k, width, width, root.id, vocab,
+                                       leaves, temperature, bias);
+        }
+        if (device) {
+            plan = proposal.take(view, proposal.result.check ? &plan : nullptr);
+        }
         if (int(plan.rows.size()) != width || plan.leaves == 1) {
             plan = {};
             return;
@@ -179,6 +190,7 @@ struct server_dflash_tree {
         if (clear) high = 1;
         if (finish) {
             rounds = forks = alternates = 0;
+            proposal.clear();
             greedy_hits = greedy_misses = greedy_us = 0;
         }
         plan = {};

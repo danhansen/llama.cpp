@@ -1,6 +1,7 @@
 #include "sampling-unique.h"
 #include "../src/llama-greedy.h"
 #include "../tools/server/server-greedy-path.h"
+#include "../tools/server/server-draft-proposal.h"
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
 #include "gguf.h"
@@ -269,6 +270,52 @@ static void test_draft_table() {
     d.tree[2] = {9, 0,1,3,1,2,6};
     d.tree[3] = {6, 1,2,1,0,1,7};
     GGML_ASSERT(d.valid());
+
+    server_draft_proposal pending{};
+    common_batch view;
+    for (int i = 0; i < d.rows; ++i) {
+        view.add(d.tree[i].linear, d.start+i, 0, true);
+    }
+    auto request = [&](float temp, int budget) {
+        return pending.request(4, 16, 2, 100, 1.0, 0.0, d.anchor, d.start, budget, temp);
+    };
+    GGML_ASSERT(!request(0, 3));
+    pending.mode = 1;
+    GGML_ASSERT(!request(0, 2));
+    GGML_ASSERT(!request(0.7f, 3));
+    auto * p = request(0, 3);
+    GGML_ASSERT(p && !p->check);
+    d.count = 4;
+    d.submitted = true;
+    *p = d;
+    auto ref = pending.take(view, nullptr);
+    GGML_ASSERT(ref.leaves == 2 && ref.child(1, 6) == 3 && ref.rows[2].mask == 2);
+    GGML_ASSERT(pending.take(view, nullptr).rows.empty());
+    pending.mode = 2;
+    GGML_ASSERT(request(0, 3)->check);
+    d.check = true;
+    pending.result = d;
+    GGML_ASSERT(pending.take(view, &ref).leaves == 2);
+    GGML_ASSERT(pending.checked == 1 && pending.completed == 2);
+    auto stale = [&](auto change) {
+        pending.result = d;
+        change(pending.result);
+        bool failed = false;
+        try {
+            pending.take(view, &ref);
+        } catch (const std::runtime_error &) {
+            failed = true;
+        }
+        GGML_ASSERT(failed && !pending.result.count);
+    };
+    stale([](auto & v) { ++v.start; });
+    stale([](auto & v) { ++v.tree[2].candidate; });
+    stale([](auto & v) { ++v.tree[1].linear; });
+    stale([](auto & v) { ++v.tree[3].rank; });
+    stale([](auto & v) { ++v.tree[1].mask; });
+    pending.clear();
+    GGML_ASSERT(!pending.attempted && !pending.completed && !pending.checked && pending.mode == 2);
+
     auto reject = [&](auto change) {
         auto other = d;
         change(other);
