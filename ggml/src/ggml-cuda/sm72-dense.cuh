@@ -51,6 +51,8 @@ struct sm72_tail_entry {
 
 static constexpr int sm72_tail_limit = 64;
 static constexpr int sm72_tail_ready = GGML_CUDA_CONVERT_PARAM_TYPE + 1;
+// Per-evaluation states: 0 ordinary only, 1 both views, 2 corrected only.
+static constexpr int sm72_tail_only = 2;
 
 static inline size_t sm72_tail_bytes(int k, int rows) {
     return size_t(rows)*(2*(k + sizeof(float)) + sm72_tail_limit*sizeof(sm72_tail_entry) + sizeof(int));
@@ -62,9 +64,9 @@ bool sm72_verify_pair(ggml_backend_cuda_context & ctx, const ggml_tensor * up, c
 bool sm72_lt_pair(ggml_backend_cuda_context & ctx, ggml_tensor * up, const ggml_tensor * gate, ggml_tensor * glu);
 bool sm72_rms_can_pack(const ggml_backend_cuda_context & ctx, const ggml_tensor * x);
 bool sm72_lt_norm(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_tensor * mul,
-                  ggml_tensor * dst, ggml_tensor * scratch, float eps);
+                  ggml_tensor * dst, ggml_tensor * scratch, float eps, bool prefer_tail);
 bool sm72_rms_sequence(ggml_backend_cuda_context & ctx, ggml_tensor * post, ggml_tensor * weighted,
-                       ggml_tensor * sum, ggml_tensor * pre, ggml_tensor * dst);
+                       ggml_tensor * sum, ggml_tensor * pre, ggml_tensor * dst, bool prefer_tail);
 
 const unsigned char * sm72_compact_lookup(
         const ggml_tensor * w, const ggml_tensor * gate, cudaStream_t stream);

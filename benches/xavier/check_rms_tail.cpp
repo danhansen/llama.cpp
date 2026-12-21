@@ -1,0 +1,192 @@
+// Compare the SM72 RMS input packer with the separate, corrected quantizer.
+// Execute with and without GGML_CUDA_SM72_RMS_TAIL in fresh processes, then
+// compare the binary results. The scheduler supplies real conversion scratch.
+#include "ggml.h"
+#include "ggml-alloc.h"
+#include "ggml-backend.h"
+#include "ggml-cpu.h"
+#include "ggml-cuda.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <stdexcept>
+#include <vector>
+
+namespace {
+
+void check(bool ok, const char * message) {
+    if (!ok) {
+        throw std::runtime_error(message);
+    }
+}
+
+uint32_t next(uint32_t & state) {
+    state ^= state << 13;
+    state ^= state >> 17;
+    state ^= state << 5;
+    return state;
+}
+
+void weights(ggml_tensor * w, uint32_t & seed) {
+    std::vector<uint8_t> bytes(ggml_nbytes(w));
+    check(bytes.size() == size_t(ggml_nelements(w)/256)*144, "Q4_K size");
+    for (size_t i = 0; i < bytes.size(); i += 144) {
+        auto * p = bytes.data()+i;
+        const ggml_fp16_t scale = ggml_fp32_to_fp16(1.0f/(64u << (next(seed)%4)));
+        std::memcpy(p, &scale, 2);
+        std::memcpy(p+2, &scale, 2);
+        std::memset(p+4, 1, 4);
+        std::memset(p+8, 8, 4);
+        std::memset(p+12, 0x81, 4);
+        for (int j = 16; j < 144; ++j) {
+            p[j] = uint8_t(next(seed));
+        }
+    }
+    ggml_backend_tensor_set(w, bytes.data(), 0, bytes.size());
+}
+
+size_t exercise(ggml_backend_t gpu, ggml_backend_t cpu, FILE * out, int k, int n, bool pair, bool mixed) {
+    constexpr int width = 256;
+    auto * data = ggml_init({1<<20, nullptr, true});
+    auto * ctx  = ggml_init({4<<20, nullptr, true});
+    check(data && ctx, "context");
+    auto * x = ggml_new_tensor_2d(data, GGML_TYPE_F32, k, n);
+    auto * gain = ggml_new_tensor_1d(data, GGML_TYPE_F32, k);
+    auto * post = ggml_new_tensor_1d(data, GGML_TYPE_F32, k);
+    auto * skip = ggml_new_tensor_2d(data, GGML_TYPE_F32, k, n);
+    ggml_tensor * w[4];
+    for (auto & matrix : w) {
+        matrix = ggml_new_tensor_2d(data, GGML_TYPE_Q4_K, k, width);
+    }
+    auto * buf = ggml_backend_alloc_ctx_tensors(data, gpu);
+    check(buf, "CUDA input buffer");
+    uint32_t seed = 31971;
+    for (auto * matrix : w) {
+        weights(matrix, seed);
+    }
+    for (auto * s : {gain, post}) {
+        std::vector<float> v(k);
+        for (float & f : v) {
+            f = 0.75f + (next(seed)%257)/512.0f;
+        }
+        ggml_backend_tensor_set(s, v.data(), 0, ggml_nbytes(s));
+    }
+    std::vector<float> inputs(size_t(n)*k);
+    for (auto & f : inputs) {
+        f = (int(next(seed)%8193)-4096)/8192.0f;
+    }
+    ggml_backend_tensor_set(skip, inputs.data(), 0, ggml_nbytes(skip));
+
+    auto * src = x;
+    if (pair) {
+        auto * weighted = ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-5f), post);
+        src = ggml_add(ctx, weighted, skip);
+        // Keep the skip result alive when the normalized output is
+        // written, as it would be at the following residual addition.
+        ggml_set_output(src);
+    }
+    auto * act = ggml_mul(ctx, ggml_rms_norm(ctx, src, 1e-6f), gain);
+    // Exercise both a full, zero-offset view and the original tensor.
+    // The optional gate requires the ordinary, uncorrected encoding.
+    auto * view = ggml_reshape_2d(ctx, act, k, n);
+    std::vector<ggml_tensor *> outputs;
+    outputs.push_back(ggml_mul_mat(ctx, w[0], act));
+    outputs.push_back(ggml_mul_mat(ctx, w[1], view));
+    auto * up = ggml_mul_mat(ctx, w[2], act);
+    if (mixed) {
+        auto * gate = ggml_mul_mat(ctx, w[3], act);
+        outputs.push_back(ggml_swiglu_split(ctx, gate, up));
+    } else {
+        outputs.push_back(up);
+        outputs.push_back(ggml_mul_mat(ctx, w[3], act));
+    }
+    auto * graph = ggml_new_graph(ctx);
+    for (auto * y : outputs) {
+        ggml_set_output(y);
+        ggml_build_forward_expand(graph, y);
+    }
+    ggml_backend_t backends[] = {gpu,cpu};
+    auto * sched = ggml_backend_sched_new(backends, nullptr, 2, GGML_DEFAULT_GRAPH_SIZE, false, true);
+    check(sched && ggml_backend_sched_alloc_graph(sched, graph), "scheduler");
+    check(ggml_backend_sched_get_n_splits(sched)==1 && ggml_backend_sched_get_tensor_backend(sched,act)==gpu,
+          "unexpected split");
+    check(act->extra, "no conversion scratch");
+
+    size_t count = 0;
+    std::vector<float> previous;
+    for (int pass = 0; pass < 3; ++pass) {
+        if (pass < 2) {
+            for (int i = 0; i < n; ++i) {
+                float * row = inputs.data()+size_t(i)*k;
+                for (int j = 0; j < k; ++j) {
+                    row[j] = i%6 ? (int(next(seed)%8193)-4096)/4096.0f : 0.0f;
+                }
+                // Include zero, ordinary and sparse rows and both sides
+                // of the 64-entry limit. Spread indices across warps.
+                const int sizes[] = {0,0,1,7,64,65};
+                for (int j = 0; j < sizes[i%6]; ++j) {
+                    row[(i+pass+51*j)%k] = j%2 ? -512.0f : 512.0f;
+                }
+            }
+            ggml_backend_tensor_set(x, inputs.data(), 0, ggml_nbytes(x));
+        }
+        check(ggml_backend_sched_graph_compute(sched,graph)==GGML_STATUS_SUCCESS, "graph compute");
+        const size_t count_out = outputs.size()*n*width;
+        std::vector<float> current(count_out + (pair ? size_t(n)*k : 0));
+        if (pair) {
+            ggml_backend_tensor_get(src, current.data()+count_out, 0, ggml_nbytes(src));
+        }
+        for (size_t j = 0; j < outputs.size(); ++j) {
+            auto * y = outputs[j];
+            ggml_backend_tensor_get(y, current.data()+j*n*width, 0, ggml_nbytes(y));
+        }
+        check(std::all_of(current.begin(), current.end(), [](float v) { return std::isfinite(v); }), "nonfinite output");
+        if (pass == 1) {
+            check(current != previous, "stale input");
+        }
+        if (pass == 2) {
+            check(!std::memcmp(previous.data(), current.data(), current.size()*sizeof(float)), "replay changed");
+        } else {
+            check(std::fwrite(current.data(), sizeof(float), current.size(), out)==current.size(), "write");
+            count += current.size();
+        }
+        previous.swap(current);
+    }
+    ggml_backend_sched_free(sched);
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+    ggml_free(data);
+    return count;
+}
+}
+
+int main(int argc, char ** argv) try {
+    check(argc==2, "usage: check_rms_tail OUTPUT.f32");
+    FILE * out = std::fopen(argv[1], "wbx");
+    check(out, "create a fresh output file");
+    auto * gpu = ggml_backend_cuda_init(0);
+    auto * cpu = ggml_backend_cpu_init();
+    check(gpu && cpu, "backends");
+    size_t total = 0;
+    for (int k : {4352,6656,8192}) {
+        for (bool pair : {false,true}) {
+            for (bool mixed : {false,true}) {
+                for (int n : {129,256}) {
+                    total += exercise(gpu,cpu,out,k,n,pair,mixed);
+                }
+            }
+        }
+    }
+    total += exercise(gpu,cpu,out,6656,2048,true,false);
+    check(std::fclose(out)==0, "output file");
+    ggml_backend_free(cpu);
+    ggml_backend_free(gpu);
+    std::printf("Compared replay and recorded %zu FP32 samples\n",total);
+    return 0;
+} catch (const std::exception & e) {
+    std::fprintf(stderr,"check_rms_tail: %s\n",e.what());
+    return 1;
+}

@@ -1587,22 +1587,18 @@ static __global__ void __launch_bounds__(Threads) sm72_lt_quad(
 // activations separately. Codes of carried values are zero. The same
 // quantized weight bytes are consumed by the main product and correction.
 template<int Threads, int Iters>
-static __global__ void __launch_bounds__(Threads) sm72_residual_pack(
-        const float4 * __restrict__ src, unsigned * __restrict__ out, float * __restrict__ scale,
-        sm72_tail_entry * __restrict__ tail, int * __restrict__ counts,
-        int k, int n, int valid, float cutoff) {
+static __device__ __forceinline__ void sm72_pack_corrected(
+        const float4 (&values)[Iters], unsigned * __restrict__ out, float * __restrict__ scale,
+        sm72_tail_entry * __restrict__ tail, int * __restrict__ counts, int k, int n, float cutoff) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 720
     constexpr int warps = Threads/32;
     const int t = threadIdx.x, r = blockIdx.x, warp = t/32, lane = t%32;
     __shared__ float peaks[warps], sums[warps];
     __shared__ int partial[warps];
-    float4 values[Iters];
     float top = 0.0f, ss = 0.0f;
 #pragma unroll
     for (int i = 0; i < Iters; ++i) {
-        const int j = t + i*Threads;
-        const float4 x = r < valid && j < k/4 ? src[r*(k/4)+j] : make_float4(0,0,0,0);
-        values[i] = x;
+        const float4 x = values[i];
         top = fmaxf(top, sm72_amax4(x));
         ss += x.x*x.x + x.y*x.y + x.z*x.z + x.w*x.w;
     }
@@ -1665,6 +1661,23 @@ static __global__ void __launch_bounds__(Threads) sm72_residual_pack(
             out[offset] = sm72_pack4_rn(x, inv);
         }
     }
+#endif
+}
+
+template<int Threads, int Iters>
+static __global__ void __launch_bounds__(Threads) sm72_residual_pack(
+        const float4 * __restrict__ src, unsigned * __restrict__ out, float * __restrict__ scale,
+        sm72_tail_entry * __restrict__ tail, int * __restrict__ counts,
+        int k, int n, int valid, float cutoff) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 720
+    const int t = threadIdx.x, r = blockIdx.x;
+    float4 values[Iters];
+#pragma unroll
+    for (int i = 0; i < Iters; ++i) {
+        const int j = t + i*Threads;
+        values[i] = r < valid && j < k/4 ? src[r*(k/4)+j] : make_float4(0,0,0,0);
+    }
+    sm72_pack_corrected<Threads>(values, out, scale, tail, counts, k, n, cutoff);
 #endif
 }
 
@@ -1766,75 +1779,132 @@ static __global__ void sm72_lt_swiglu(const int * __restrict__ up,const int * __
     }
 }
 
+// With 512 physical threads keep two independent partials per thread.
+// This preserves the 1024-thread RMS tree while the same registers also
+// have the four-vector order required by the sparse correction scan.
+template<int N>
+static __device__ __forceinline__ float sm72_rms_reduce(const float (&sum)[N], float * sums) {
+    if constexpr (N == 1) {
+        return block_reduce<block_reduce_method::SUM, 1024>(sum[0], sums);
+    } else {
+        static_assert(N == 2);
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            float v = warp_reduce_sum(sum[j]);
+            if (threadIdx.x % 32 == 0) {
+                sums[threadIdx.x/32 + j*16] = v;
+            }
+        }
+        __syncthreads();
+        return warp_reduce_sum(sums[threadIdx.x%32]);
+    }
+}
+
 // Keep the same sum order as the vectorized 1024-thread RMS kernel.
 // The FP32 result remains available to every graph consumer. In parallel,
 // produce one signed activation matrix in cuBLASLt COL4_4R2_8C layout.
-template<bool Pair>
-static __global__ void __launch_bounds__(1024) sm72_rms_pack(
+template<bool Pair, bool Corrected = false>
+static __global__ void __launch_bounds__(Corrected ? 512 : 1024) sm72_rms_pack(
         const float4 * x, const float4 * mul, float4 * y, unsigned * __restrict__ codes,
         float * __restrict__ gains, int k, int n, int valid, float eps,
-        const float4 * post_mul, const float4 * skip, float4 * residual, float next_eps) {
+        const float4 * post_mul, const float4 * skip, float4 * residual, float next_eps, float cutoff) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 720
     const int r = blockIdx.x, tid = threadIdx.x;
     const int offset = r*(k/4);
     __shared__ float sums[32], maxima[32];
-    float4 v[2];
-    float sum = 0.f;
+    constexpr int Threads = Corrected ? 512 : 1024;
+    constexpr int Parts = 1024/Threads;
+    float4 v[2*Parts] = {};
+    float sum[Parts] = {};
 #pragma unroll
-    for (int j = 0; j < 2; ++j) {
-        const int i = tid + j*1024;
+    for (int j = 0; j < 2*Parts; ++j) {
+        const int i = tid + j*Threads;
         if (r < valid && i < k/4) {
             const float4 f = x[offset+i];
             v[j] = f;
-            sum += f.x*f.x + f.y*f.y + f.z*f.z + f.w*f.w;
+            sum[j%Parts] += f.x*f.x + f.y*f.y + f.z*f.z + f.w*f.w;
         }
     }
-    sum = block_reduce<block_reduce_method::SUM, 1024>(sum, sums);
-    float scale = rsqrtf(sum / k + eps);
+    float scale = rsqrtf(sm72_rms_reduce(sum, sums) / k + eps);
     if constexpr (Pair) {
         // Preserve the residual as a second live output. The next
         // normalization can read it directly from registers.
-        float sq = 0.f;
+        float sq[Parts] = {};
 #pragma unroll
-        for (int j = 0; j < 2; ++j) {
-            const int i = tid + j*1024;
+        for (int j = 0; j < 2*Parts; ++j) {
+            const int i = tid + j*Threads;
             if (r < valid && i < k/4) {
                 const float4 a = post_mul[i], f = v[j], b = skip[offset+i];
                 const float4 u = make_float4(scale*f.x*a.x + b.x, scale*f.y*a.y + b.y,
                                              scale*f.z*a.z + b.z, scale*f.w*a.w + b.w);
                 residual[offset+i] = u;
                 v[j] = u;
-                sq += u.x*u.x + u.y*u.y + u.z*u.z + u.w*u.w;
+                sq[j%Parts] += u.x*u.x + u.y*u.y + u.z*u.z + u.w*u.w;
             }
         }
         __shared__ float squares[32];
-        sq = block_reduce<block_reduce_method::SUM, 1024>(sq, squares);
-        scale = rsqrtf(sq / k + next_eps);
+        scale = rsqrtf(sm72_rms_reduce(sq, squares) / k + next_eps);
     }
     float top = 0.f;
 #pragma unroll
-    for (int j = 0; j < 2; ++j) {
-        const int i = tid + j*1024;
+    for (int j = 0; j < 2*Parts; ++j) {
+        const int i = tid + j*Threads;
         if (r < valid && i < k/4) {
             const float4 a = mul[i], f = v[j];
             const float4 u = make_float4(scale*f.x*a.x, scale*f.y*a.y, scale*f.z*a.z, scale*f.w*a.w);
             y[offset+i] = u;
             v[j] = u;
-            top = fmaxf(top, sm72_amax4(u));
+            if constexpr (!Corrected) top = fmaxf(top, sm72_amax4(u));
         }
+    }
+    if constexpr (Corrected) {
+        auto * entries = reinterpret_cast<sm72_tail_entry *>(gains+n);
+        auto * counts = reinterpret_cast<int *>(entries+n*sm72_tail_limit);
+        sm72_pack_corrected<Threads>(v, codes, gains, entries, counts, k, n, cutoff);
+        return;
     }
     top = block_reduce<block_reduce_method::MAX, 1024>(top, maxima);
     const float inv = top ? __fdiv_rn(127.f, top) : 0.f;
     if (!tid) gains[r] = top*(1.f/127.f);
 #pragma unroll
-    for (int j = 0; j < 2; ++j) {
-        const int i = tid + j*1024;
+    for (int j = 0; j < 2*Parts; ++j) {
+        const int i = tid + j*Threads;
         if (i < k/4) {
             const int pos = (i/8*n+(r&~7))*8+((r%2)*8+i%8)*4+(r%8/2);
             codes[pos] = r < valid ? sm72_pack4_rn(v[j], inv) : 0u;
         }
     }
 #endif
+}
+
+static float sm72_tail_cutoff(int k) {
+    static const int sigma = ggml_cuda_env_int("GGML_CUDA_SM72_LT8_SIGMA", 0);
+    return sigma > 0 ? float(sigma) : k > 8192 ? 10.0f : 6.0f;
+}
+
+template<bool Pair>
+static void sm72_launch_rms(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_tensor * mul,
+                            ggml_tensor * dst, ggml_tensor * scratch, bool prefer_tail, float eps,
+                            const float4 * post_mul = nullptr, const float4 * skip = nullptr,
+                            float4 * residual = nullptr, float next_eps = 0.f) {
+    const int k = x->ne[0], valid = x->ne[1], n = GGML_PAD(valid, 32);
+    const bool corrected = prefer_tail && ggml_nbytes(scratch) >= sm72_tail_bytes(k,n);
+    const int words = n*(k/4);
+    auto * codes = static_cast<unsigned *>(scratch->data) + (corrected ? words+n : 0);
+    auto * gains = reinterpret_cast<float *>(codes + words);
+    const auto * src = static_cast<const float4 *>(x->data);
+    const auto * gain = static_cast<const float4 *>(mul->data);
+    auto * out = static_cast<float4 *>(dst->data);
+    if (corrected) {
+        sm72_rms_pack<Pair, true><<<n,512,0,ctx.stream()>>>(src, gain, out, codes, gains, k, n, valid, eps,
+                post_mul, skip, residual, next_eps, sm72_tail_cutoff(k));
+    } else {
+        sm72_rms_pack<Pair><<<n,1024,0,ctx.stream()>>>(src, gain, out, codes, gains, k, n, valid, eps,
+                post_mul, skip, residual, next_eps, 0.f);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    ggml_set_op_params_i32(scratch, sm72_tail_ready, corrected ? sm72_tail_only : 0);
+    ctx.convert_scratch_set(scratch, valid, GGML_TYPE_I8);
 }
 
 // Use only properties shared by all batch sizes during allocation.
@@ -1863,7 +1933,7 @@ static bool sm72_rms_valid(ggml_backend_cuda_context & ctx, const ggml_tensor * 
 }
 
 bool sm72_rms_sequence(ggml_backend_cuda_context & ctx, ggml_tensor * post, ggml_tensor * weighted,
-                       ggml_tensor * sum, ggml_tensor * pre, ggml_tensor * dst) {
+                       ggml_tensor * sum, ggml_tensor * pre, ggml_tensor * dst, bool prefer_tail) {
     static const int rms = ggml_cuda_env_int("GGML_CUDA_SM72_RMS", 0);
     if (rms != 2 || ctx.curr_stream_no != 0 || pre->src[0] != sum || weighted->src[0] != post ||
         sum->src[0] != weighted || dst->src[0] != pre || sum->ne[1] < 17) {
@@ -1893,33 +1963,18 @@ bool sm72_rms_sequence(ggml_backend_cuda_context & ctx, ggml_tensor * post, ggml
             }
         }
     }
-    const int k = x->ne[0], valid = x->ne[1], n = GGML_PAD(valid,32);
-    auto * codes = static_cast<unsigned *>(scratch->data);
-    sm72_rms_pack<true><<<n,1024,0,ctx.stream()>>>(
-        static_cast<const float4 *>(x->data), static_cast<const float4 *>(mul->data),
-        static_cast<float4 *>(dst->data), codes, reinterpret_cast<float *>(codes+n*(k/4)),
-        k, n, valid, ggml_get_op_params_f32(post,0), static_cast<const float4 *>(post_mul->data),
-        static_cast<const float4 *>(skip->data), static_cast<float4 *>(sum->data), ggml_get_op_params_f32(pre,0));
-    CUDA_CHECK(cudaGetLastError());
-    ggml_set_op_params_i32(scratch, sm72_tail_ready, 0);
-    ctx.convert_scratch_set(scratch, valid, GGML_TYPE_I8);
+    sm72_launch_rms<true>(ctx, x, mul, dst, scratch, prefer_tail, ggml_get_op_params_f32(post,0),
+            static_cast<const float4 *>(post_mul->data), static_cast<const float4 *>(skip->data),
+            static_cast<float4 *>(sum->data), ggml_get_op_params_f32(pre,0));
     return true;
 }
 
 bool sm72_lt_norm(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_tensor * mul,
-                  ggml_tensor * dst, ggml_tensor * scratch, float eps) {
+                  ggml_tensor * dst, ggml_tensor * scratch, float eps, bool prefer_tail) {
     if (!sm72_rms_valid(ctx, x, mul, dst, scratch)) {
         return false;
     }
-    const int k = x->ne[0], valid = x->ne[1], n = GGML_PAD(valid,32);
-    auto * codes = static_cast<unsigned *>(scratch->data);
-    sm72_rms_pack<false><<<n, 1024, 0, ctx.stream()>>>(
-        static_cast<const float4 *>(x->data), static_cast<const float4 *>(mul->data),
-        static_cast<float4 *>(dst->data), codes, reinterpret_cast<float *>(codes + n*(k/4)), k, n, valid, eps,
-        nullptr, nullptr, nullptr, 0.f);
-    CUDA_CHECK(cudaGetLastError());
-    ggml_set_op_params_i32(scratch, sm72_tail_ready, 0);
-    ctx.convert_scratch_set(scratch, valid, GGML_TYPE_I8);
+    sm72_launch_rms<false>(ctx, x, mul, dst, scratch, prefer_tail, eps);
     return true;
 }
 
@@ -1988,7 +2043,6 @@ template<bool Alternate,int Words>
 static bool sm72_lt_run(ggml_backend_cuda_context & ctx,const ggml_tensor * w,const ggml_tensor * x,ggml_tensor * y, const ggml_tensor * gate=nullptr) {
     const int k=w->ne[0],stride=w->ne[1],valid=x->ne[1],n=((valid+31)/32)*32;
     static const int mask = ggml_cuda_env_int("GGML_CUDA_SM72_LT8_OUTLIERS", 0);
-    static const int sigma = ggml_cuda_env_int("GGML_CUDA_SM72_LT8_SIGMA", 0);
     const int bucket = k > 8192 ? 1 : k <= 4096 ? 2 : 4;
     const bool carry = (mask & bucket) && !Alternate && !gate && !(uintptr_t(y->data) & 15) &&
                        k >= 2048 && k <= 20480;
@@ -2061,8 +2115,13 @@ static bool sm72_lt_run(ggml_backend_cuda_context & ctx,const ggml_tensor * w,co
                 ggml_cuda_convert_lookup(ctx, x, GGML_TYPE_I8));
         // Cache corrected rows on the same validated producer as the
         // ordinary rows. A full reshape or view has no scratch of its own.
-        auto * scratch = carry && ordinary ? ggml_cuda_convert_scratch(ggml_cuda_convert_producer(x)) : nullptr;
-        if (scratch && ggml_nbytes(scratch) < sm72_tail_bytes(k,n)) {
+        auto * scratch = ordinary ? ggml_cuda_convert_scratch(ggml_cuda_convert_producer(x)) : nullptr;
+        // The producer hint never determines consumer eligibility. A mixed
+        // or fused gate may need the ordinary encoding on this same input.
+        if (scratch && ggml_get_op_params_i32(scratch, sm72_tail_ready) == sm72_tail_only) {
+            ordinary = nullptr;
+        }
+        if (!carry || (scratch && ggml_nbytes(scratch) < sm72_tail_bytes(k,n))) {
             scratch = nullptr;
         }
         auto * cached = scratch ? static_cast<unsigned *>(scratch->data) + n*(k/4+1) : nullptr;
@@ -2082,7 +2141,7 @@ static bool sm72_lt_run(ggml_backend_cuda_context & ctx,const ggml_tensor * w,co
         sm72_tail_entry * entries = nullptr;
         int * sizes = nullptr;
         if (carry) {
-            const float cutoff = sigma > 0 ? float(sigma) : k > 8192 ? 10.0f : 6.0f;
+            const float cutoff = sm72_tail_cutoff(k);
             const auto * activations = static_cast<const float4 *>(x->data);
             auto * codes = cached ? cached : xt.get();
             auto * scale = cached ? reinterpret_cast<float *>(cached + n*(k/4)) : xg.get();

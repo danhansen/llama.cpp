@@ -557,6 +557,27 @@ Balanced also matched 8,788 of 8,849 stock top choices on the reference code, in
 
 In a direct comparison, FP16 reduced held-out English perplexity by 0.294% relative to Balanced (95% interval −0.476% to −0.113%). On the 8,849 Python labels, FP16 reduced perplexity by 0.130% (−0.222% to −0.036%). Both got 7,728 Python tokens right. Across 57 disagreements, 20 favored each mode and 17 were wrong in both. These short conditional scores say little about whether a complete generated program works.
 
+### Fuse activation correction with RMS
+
+On SM72, `GGML_CUDA_SM72_RMS_TAIL=1` lets a fused RMS and scaling operation produce the corrected INT8 input for a group of Q4_K projections. Use Balanced (`GGML_CUDA_SM72_LT8_OUTLIERS=7`) with the usual cuBLASLt and RMS switches. The dispatcher looks for three nearby matrix readers of the same full normalized input. That hint chooses a packer. The matrix operation still checks the actual input, scratch capacity, stream, graph evaluation and requested encoding. If an ordinary or gated reader cannot use the corrected layout, it repacks from the live FP32 result.
+
+The corrected kernel keeps two independent partial sums in each of 512 threads. The final RMS tree follows the original 1,024-thread order. Each thread then holds the same four vectors as in the separate correction scan. The sparse indices, 64-entry overflow fallback and output scaling stay the same. This targets wide prefill batches. It does not affect single-token generation.
+
+Build the [fan-out regression](check_rms_tail.cpp) against the same backend. This command assumes shared libraries under `build/bin`.
+
+```sh
+c++ -O3 -std=c++17 -Iggml/include benches/xavier/check_rms_tail.cpp \
+    -Lbuild/bin -Wl,-rpath,"$PWD/build/bin" -lggml-cuda -lggml-cpu -lggml-base -lggml -o build/bin/check_rms_tail
+export GGML_CUDA_SM72_RMS=2 GGML_CUDA_SM72_LT8=2 GGML_CUDA_SM72_LT8_MIN=129
+export GGML_CUDA_SM72_LT8_GLU=1 GGML_CUDA_SM72_LT8_OUTLIERS=7
+results="$(mktemp -d)"
+GGML_CUDA_SM72_RMS_TAIL=0 build/bin/check_rms_tail "$results/base.f32"
+GGML_CUDA_SM72_RMS_TAIL=1 build/bin/check_rms_tail "$results/fused.f32"
+cmp "$results/base.f32" "$results/fused.f32"
+```
+
+Check the Nsight symbols for both `sm72_rms_pack<false, true>` and `sm72_rms_pack<true, true>`. The test includes variable inputs, exact replay, a zero-offset view, a mixed gated reader, a partial final tile and a complete 2,048-row block. It also checks the live residual of each paired normalization.
+
 ### Wide prompt precision with constant decode settings
 
 The four modes use the same INT4 Q4_K target and DFlash2 draft. The floating-point controls disable the wide LT8 and fused GLU paths. FP16 here means half operands and FP32 accumulation in the wide projection product. FP32 means conversion to FP32 for those cuBLAS products. Narrow verification still uses the same quantized kernels. These measurements do not compare full-precision weights.

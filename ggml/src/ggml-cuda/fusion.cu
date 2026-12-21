@@ -2416,6 +2416,32 @@ static bool sm72_try_verify_fusion(ggml_backend_cuda_context & ctx, const ggml_c
 }
 #endif
 
+// This is only a dispatch hint. Narrow and gated consumers that cannot use
+// the corrected layout must still be able to pack their own rows from FP32.
+static bool sm72_prefers_tail(const ggml_cgraph * graph, int index) {
+#if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
+    static const bool enabled = ggml_cuda_env_flag("GGML_CUDA_SM72_RMS_TAIL") &&
+            (ggml_cuda_env_int("GGML_CUDA_SM72_LT8_OUTLIERS", 0) & 4);
+    const ggml_tensor * output = graph->nodes[index];
+    if (enabled && output->ne[1] >= 17) {
+        // Find a short fan-out such as Q/K/V. An up/gate pair normally
+        // consumes the ordinary encoding through its fused epilogue.
+        int projections = 0;
+        for (int i = index + 1; i < graph->n_nodes && i <= index + 24; ++i) {
+            const auto * next = graph->nodes[i];
+            if (next->op == GGML_OP_MUL_MAT && next->src[0]->type == GGML_TYPE_Q4_K &&
+                    ggml_cuda_convert_producer(next->src[1]) == output && ++projections == 3) {
+                return true;
+            }
+        }
+    }
+#else
+    GGML_UNUSED(graph);
+    GGML_UNUSED(index);
+#endif
+    return false;
+}
+
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
 #if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     if (sm72_try_product(*cuda_ctx, cgraph, i)) {
@@ -2994,7 +3020,8 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD }, {})) {
 #if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
         if (i+4 < cgraph->n_nodes && ggml_cuda_can_fuse(cgraph, i+3, { GGML_OP_RMS_NORM, GGML_OP_MUL }, {}) &&
-            sm72_rms_sequence(*cuda_ctx, node, cgraph->nodes[i+1], cgraph->nodes[i+2], cgraph->nodes[i+3], cgraph->nodes[i+4])) {
+            sm72_rms_sequence(*cuda_ctx, node, cgraph->nodes[i+1], cgraph->nodes[i+2], cgraph->nodes[i+3],
+                              cgraph->nodes[i+4], sm72_prefers_tail(cgraph, i+4))) {
             return 4;
         }
 #endif
@@ -3003,7 +3030,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL }, {})) {
-        ggml_cuda_op_rms_norm_fused(*cuda_ctx, node, cgraph->nodes[i + 1]);
+        ggml_cuda_op_rms_norm_fused(*cuda_ctx, node, cgraph->nodes[i + 1], sm72_prefers_tail(cgraph, i+1));
         return 1;
     }
 
