@@ -56,13 +56,17 @@ static __global__ void __launch_bounds__(Warps*32, Residency) sm72_split_q4(
 #endif
 }
 
+struct sm72_verify_read {
+    __device__ __forceinline__ uint4 operator()(const uint4 * p, int) const { return *p; }
+};
+
 // Consume one or two complete 16-row tables in a warp. No barrier is
 // needed inside a tile. A caller reusing the inputs within one grid must
 // establish producer visibility before entering this function.
-template<int Matrices, bool Interleave = false>
+template<int Matrices, bool Interleave = false, typename Read = sm72_verify_read>
 static __device__ __forceinline__ void sm72_q4_accumulate(
         const uint4 * const (&src)[Matrices], const sm72_dense_inputs * x,
-        int tile, int blocks, float (&result)[Matrices][8]) {
+        int tile, int blocks, float (&result)[Matrices][8], Read read = {}) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 720
     static_assert(Matrices == 1 || Matrices == 2);
     static_assert(!Interleave || Matrices == 2);
@@ -76,7 +80,7 @@ static __device__ __forceinline__ void sm72_q4_accumulate(
         for (int s = 0; s < 4*Matrices; ++s) {
             const int side = Interleave ? s%2 : s/4;
             const int z = Interleave ? s/2 : s%4;
-            const uint4 raw = src[side][index + z*32 + lane];
+            const uint4 raw = read(&src[side][index + z*32 + lane], blocks - j);
             sm72_v_group<0,1>(raw, inp.x[2*z  ][lane], inp.scale[2*z  ][p], partial[side]);
             sm72_v_group<4,1>(raw, inp.x[2*z+1][lane], inp.scale[2*z+1][p], partial[side]);
         }
