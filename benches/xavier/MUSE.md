@@ -866,6 +866,25 @@ Before timing, compare all four paths at each width. The probe checks scratch, s
 
 Use `gpu_ms` for the CUDA event median. The host times also include copying the chosen IDs and waiting for the stream. Filter the profile by path, width and iteration in NVTX to separate measured passes from validation and warm-up. Each width also has a diagnostic cooperative pass that prints `stage` rows with width, stage index, first start, last end, mean warp duration and longest warp duration in nanoseconds. The timestamps are relative to the start of that replay. Instrumentation can change register use and grid size.
 
+### Device-fed greedy continuation
+
+The default attention kernel uses FP16 tensor cores across the 16 query heads that share a KV head. It accumulates the softmax statistics and output in FP32. Compile with `-DXAVIER_MEGA_STRIPES=1` for the original scalar loop or 2, 4 or 8 for independent histories in each warp. Compare scores on the same prefixes. Conversion and reduction order can affect logits near a tie.
+
+Use `PROMPT_IDS` for just the prompt in this mode (32 through 8,192 IDs in complete 16-token blocks). The prompt predicts the first ID. Each subsequent forward pass consumes the last choice, advances the position and writes the next ID on the GPU. The benchmark always takes 32 steps, including past any end marker. It excludes tokenization and prompt time.
+
+```bash
+./mega_probe roll "$MODEL" "$PROMPT_IDS" continuation
+nsys profile --cuda-graph-trace=node --capture-range=cudaProfilerApi --capture-range-end=stop \
+    --trace=cuda,nvtx --sample=none -o greedy ./mega_probe roll-profile "$MODEL" "$PROMPT_IDS" replay
+cmp continuation.ids replay.ids
+```
+
+Both optional file prefixes must be unused. The ID files include the initial prediction followed by all 32 steps. A host-controlled loop supplies explicit positions and chooses the maximum score on the CPU. The captured graph and the cooperative kernel must reproduce every score, ID and final KV byte from that loop. They share projection and attention code with the control. Compare to an independent model separately.
+
+* In `bulk` mode the host enqueues all 32 passes, reads 128 bytes and waits once. In `stream` mode it reads each 4-byte ID and waits for it. Both modes feed back the ID internally.
+* Four counterbalanced, unprofiled rounds supply the median elapsed time and token rate. Both the stream events and the wall clock include the ID copies. Reset, validation and file I/O are excluded.
+* Each NVTX range covers a separate 32-step replay. Expect 21,792 GPU kernels for `tuned` and 32 for `mega3`. Check submission counts and copies separately. A GPU executing a kernel can still be waiting for memory or barriers.
+
 ### Projection switches
 
 For narrow projections, `GGML_CUDA_SM72_VERIFY_SPLIT_K=1` distributes the 256-weight blocks among 13 warps and retires their contributions in order. It applies to packed group-32 projections with at most 256 outputs, 13–32 blocks and 4–16 input rows. Each CTA uses 1 KiB of shared memory per block. Verify the `sm72_split_q4` grid has one CTA per 16 outputs.

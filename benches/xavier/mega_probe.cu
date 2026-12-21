@@ -160,7 +160,9 @@ static void equal(const std::vector<unsigned char> & a, const std::vector<unsign
     }
 }
 
-static result read_back(pass p, const std::vector<unsigned char> & prefix) {
+static result read_back(pass p, const std::vector<unsigned char> & prefix, int written = 0) {
+    const int count = written ? written : p.rows;
+    require(count >= p.rows && p.position+count <= p.capacity,"history extent");
     result r;
     const auto * t = p.tmp;
     r.scratch_bytes.resize(sizeof(scratch));
@@ -175,7 +177,7 @@ static result read_back(pass p, const std::vector<unsigned char> & prefix) {
         const size_t stride = p.capacity*kv*sizeof(half);
         const size_t offset = i*stride;
         const size_t begin = p.position*kv*sizeof(half);
-        const size_t end = (p.position+p.rows)*kv*sizeof(half);
+        const size_t end = (p.position+count)*kv*sizeof(half);
         const auto * before = prefix.data()+offset;
         const auto * after = r.history.data()+offset;
         require(!memcmp(before,after,begin) && !memcmp(before+end,after+end,stride-end),"prefix or tail changed");
@@ -420,7 +422,13 @@ static void study(pass p, int sms, bool profile, cudaStream_t s, const std::stri
     gpu(cudaEventDestroy(stop));
 }
 
-static void run(const char * model_path, const char * tokens, bool profile, const std::string & output) {
+} // namespace mega
+
+#include "mega_rollout.cuh"
+
+namespace mega {
+static void run(const char * model_path, const char * tokens, bool profile, bool generate,
+                const std::string & output) {
     cudaDeviceProp info{};
     gpu(cudaGetDeviceProperties(&info,0));
     require(info.major == 7 && info.minor == 2 && info.cooperativeLaunch,"requires cooperative SM72");
@@ -436,22 +444,25 @@ static void run(const char * model_path, const char * tokens, bool profile, cons
     }
     require(file.eof() && !file.bad() && ids.size() >= 2*width && ids.size()%width==0,
             "expected full blocks of token IDs");
-    const int n = int(ids.size())-width;
+    const int n = int(ids.size()) - (generate ? 0 : width);
+    require(n <= 8192,"prompt extent");
+    static_assert(rollout_steps%width == 0);
+    const int capacity = n + width + (generate ? rollout_steps : 0);
     size_t free_bytes,total;
     gpu(cudaMemGetInfo(&free_bytes,&total));
     require(free_bytes >= (size_t(19)<<30),"insufficient free device memory");
     allocations memory;
     const auto net = loader(model_path,memory).load();
     const auto * sequence = memory.upload(ids.data(),ids.size());
-    auto * cache = memory.reserve<half>(size_t(2)*layers*kv*ids.size());
+    auto * cache = memory.reserve<half>(size_t(2)*layers*kv*capacity);
     auto * tmp = memory.reserve<scratch>(1);
     stream_owner stream;
     auto s = stream.s;
     gpu(cudaMemsetAsync(tmp,0,sizeof(scratch),s));
     // Masked tail keys can share a WMMA tile with one current row. Keep
     // their sentinel finite so a zero probability times padding is zero.
-    gpu(cudaMemsetAsync(cache,0x5a,2*layers*kv*ids.size()*sizeof(half),s));
-    pass p{net,tmp,cache,sequence,0,int(ids.size()),width};
+    gpu(cudaMemsetAsync(cache,0x5a,size_t(2)*layers*kv*capacity*sizeof(half),s));
+    pass p{net,tmp,cache,sequence,0,capacity,width};
     // Build a real causal history with the same arithmetic. These passes
     // are outside all measured ranges, as are graph capture and warm-up.
     for (int pos = 0; pos < n; pos += width) {
@@ -463,8 +474,13 @@ static void run(const char * model_path, const char * tokens, bool profile, cons
     }
     int first;
     gpu(cudaMemcpy(&first,tmp->best+width-1,sizeof(int),cudaMemcpyDeviceToHost));
-    fprintf(stderr,"prefix=%d first_prediction=%d supplied=%d allocation=%zu\n",n,first,ids[n],memory.bytes);
+    fprintf(stderr,"prefix=%d first_prediction=%d supplied=%d allocation=%zu\n",n,first,generate ? -1 : ids[n],memory.bytes);
     p.position = n;
+    if (generate) {
+        p.rows = 1;
+        rollout(p,first,info.multiProcessorCount,profile,s,output);
+        return;
+    }
     p.ids = sequence+n;
     puts("path,prefix,rows,grid,threads,blocks_per_sm,registers,local_bytes,repeats,gpu_ms,median_ms,min_ms,p90_ms");
     if (profile) {
@@ -482,10 +498,11 @@ static void run(const char * model_path, const char * tokens, bool profile, cons
 
 int main(int argc, char ** argv) {
     try {
-        mega::require((argc == 4 || argc == 5) &&
-                      (std::string(argv[1])=="time" || std::string(argv[1])=="profile"),
-                      "time|profile model.gguf token-ids.txt [score-file-prefix]");
-        mega::run(argv[2],argv[3],std::string(argv[1])=="profile",argc == 5 ? argv[4] : "");
+        const std::string mode = argc >= 2 ? argv[1] : "";
+        const bool generate = mode=="roll" || mode=="roll-profile";
+        mega::require((argc == 4 || argc == 5) && (generate || mode=="time" || mode=="profile"),
+                      "time|profile|roll|roll-profile model.gguf token-ids.txt [output-prefix]");
+        mega::run(argv[2],argv[3],mode=="profile" || mode=="roll-profile",generate,argc == 5 ? argv[4] : "");
         return 0;
     } catch (const std::exception & e) {
         fprintf(stderr,"error: %s\n",e.what());

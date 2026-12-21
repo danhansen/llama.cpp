@@ -69,6 +69,15 @@ struct alignas(32) scratch {
     float2 statistics[slices*heads];
 };
 
+// Optional single-sequence greedy feedback. Only the final winner writes
+// count. The next pass observes it through stream order, including when
+// the same graph is launched repeatedly with no intervening host read.
+constexpr int rollout_steps = 32;
+struct feedback {
+    int count;
+    int ids[rollout_steps+1];
+};
+
 struct pass {
     model net;
     scratch * tmp;
@@ -78,6 +87,7 @@ struct pass {
     int capacity;
     int rows;
     ulonglong2 * trace = nullptr;
+    feedback * output = nullptr;
 };
 
 enum stage {
@@ -129,7 +139,9 @@ static __device__ __forceinline__ float rms(const float * x, float eps) {
 template<int W>
 static __device__ __forceinline__ void load_embedding(pass p) {
     for (int r = blockIdx.x; r < p.rows; r += gridDim.x) {
-        const auto * src = p.net.embedding + p.ids[r]*(hidden/256);
+        // All-invalid scores can return the sentinel vocab. Keep the
+        // embedding read in range until the ID check rejects the rollout.
+        const auto * src = p.net.embedding + min(p.ids[r],vocab-1)*(hidden/256);
         float * x = p.tmp->residual + r*hidden;
         for (int i = tid(); i < hidden; i += W*32) {
             const auto & b = src[i/256];
@@ -644,6 +656,11 @@ static __device__ __forceinline__ void greedy(pass p) {
             reduce(value,id);
             if (!lane_id()) {
                 p.tmp->best[r] = id;
+                if (p.output) {
+                    const int n = p.output->count+1;
+                    p.output->ids[n] = id;
+                    p.output->count = n;
+                }
             }
         }
         __syncthreads();
@@ -652,7 +669,15 @@ static __device__ __forceinline__ void greedy(pass p) {
 
 template<int W, stage S>
 static __device__ __forceinline__ void execute(pass p, int il) {
+    if constexpr (S == write_kv || S == attend) {
+        if (p.output) {
+            p.position += p.output->count;
+        }
+    }
     if constexpr (S == embed) {
+        if (p.output) {
+            p.ids = p.output->ids + p.output->count;
+        }
         load_embedding<W>(p);
     } else if constexpr (S == prepare_qkv || S == prepare_ffn || S == prepare_head) {
         prepare<W,S>(p,il);
