@@ -19,11 +19,14 @@ static void rollout(pass p, int first, int sms, bool profile, cudaStream_t s, co
     std::vector<unsigned char> prefix(size_t(2)*layers*p.capacity*kv*sizeof(half));
     gpu(cudaMemcpy(prefix.data(),p.cache,prefix.size(),cudaMemcpyDeviceToHost));
 
-    const auto reset = [&] {
-        // Only erase the uncommitted tail. Any corrupted prefix will be
-        // caught by read_back rather than repaired between trials.
-        gpu(cudaMemset2DAsync(p.cache+start*kv,p.capacity*kv*sizeof(half),0x5a,
-                              (p.capacity-start)*kv*sizeof(half),2*layers,s));
+    const auto reset = [&](bool alternate_fill = false) {
+        // WMMA reads whole tiles, so masked values must stay finite. Vary
+        // the fill on the device checks to expose missed elements and
+        // dependencies on future rows even when all paths share a kernel.
+        // Leave both the committed prefix and the guard rows untouched.
+        const int fill = alternate_fill ? 0x3c : 0x5a;
+        gpu(cudaMemset2DAsync(p.cache+start*kv,p.capacity*kv*sizeof(half),fill,
+                              n*kv*sizeof(half),2*layers,s));
         gpu(cudaMemsetAsync(p.tmp,0,sizeof(scratch),s));
         gpu(cudaMemsetAsync(p.tmp->logits,0xff,sizeof(p.tmp->logits),s));
         gpu(cudaMemcpyAsync(p.output,&seed,sizeof(seed),cudaMemcpyHostToDevice,s));
@@ -38,7 +41,7 @@ static void rollout(pass p, int first, int sms, bool profile, cudaStream_t s, co
     int * token = buffers.reserve<int>(1);
     result expected;
     for (int k = -1; k < 2; ++k) {
-        reset();
+        reset(k >= 0);
         pass ref = p;
         ref.output = nullptr;
         ref.ids = token;
