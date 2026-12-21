@@ -92,11 +92,14 @@ static bool ready(const ggml_cgraph * g, const xavier_dla::Candidate & op) {
     return sm72_provider_can_split(op.output, nullptr, nullptr);
 }
 
-static int begin(ggml_cgraph * g, cudaStream_t stream) {
+static int begin(ggml_cgraph * g, cudaStream_t stream, sm72_provider_plans & plans) {
     static const char * root = std::getenv("LLAMA_XAVIER_GLIMMER_DLA");
     if (!root || !*root || !g ||
         !xavier_dla::matches_graph<Layout>(ggml_graph_n_nodes(g), [g](int i) { return ggml_graph_node(g, i); },
                                            [g](const auto & op) { return ready(g, op); })) {
+        return 0;
+    }
+    if (!Layout::prepare_gpu(plans)) {
         return 0;
     }
     if (!live) {
@@ -118,8 +121,8 @@ extern "C" const char * sm72_provider_name() {
     return "glimmer-dla-v1";
 }
 
-extern "C" int sm72_provider_start(ggml_cgraph * g, cudaStream_t stream) try {
-    return glimmer::begin(g, stream);
+extern "C" int sm72_provider_start(ggml_cgraph * g, cudaStream_t stream, sm72_provider_plans & plans) try {
+    return glimmer::begin(g, stream, plans);
 } catch (const std::exception & e) {
     std::fprintf(stderr, "Glimmer DLA setup failed: %s\n", e.what());
     return -1;

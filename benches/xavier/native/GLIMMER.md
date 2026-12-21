@@ -14,6 +14,8 @@ Only complete 2,048-token microbatches with the expected graph can use the provi
 
 The bank keeps programs and filter weights ready between full microbatches. The smaller bank uses 28 expansion layers and the larger one uses 39. They have the same gates and contraction layers. The last transformer block can have fewer output rows and stays on the GPU. Short tails, direct decode, draft generation and verification use the ordinary GPU path. The two DLA queues do not participate in the decode loop.
 
+Before loading the bank, the backend checks fusion and input scales and selects zero-workspace INT8 tensor-core algorithms for the three GPU matrix shapes. Those algorithms live for one graph evaluation. If CUDA cannot run any required split, the complete graph stays on the GPU. Disabling CUDA fusion or scheduling the graph across concurrent CUDA streams also prevents DLA participation.
+
 ## Build the optional backend
 
 Run these commands from the llama.cpp root on a T194 Linux system. The native scheduler needs Rust 1.88 or newer. To cross-compile just the Rust archive use the [AArch64 instructions](README.md#streaming-on-xavier) and set `DLA_RUST_LIB` to its location on the board.

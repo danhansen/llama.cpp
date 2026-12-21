@@ -20,11 +20,19 @@ struct Layout {
     static constexpr int down_slices        = 12;
     static constexpr int input_channels     = hidden / slices;
     static_assert(hidden % slices == 0 && intermediate == down_slices * input_channels);
-    static_assert(input_channels % 64 == 0 && batch % 16 == 0);
+    static_assert(input_channels % 64 == 0 && batch % 32 == 0);
     static_assert(expansion_rows % 128 == 0 && expansion_rows < intermediate);
     static_assert(down_rows_per_core % 128 == 0 && 2 * down_rows_per_core < hidden);
     static_assert(attention % 128 == 0);
     static constexpr std::array<int, 7> down_layers = { 0, 1, 12, 24, 31, 37, 50 };
+
+    // The bank replaces the entire attention gate, so only the query,
+    // expansion prefix and contraction prefix need GPU algorithms.
+    template <class Plans> static bool prepare_gpu(Plans & plans) {
+        return plans.prepare(attention, batch, hidden) &&
+               plans.prepare(intermediate - expansion_rows, batch, hidden) &&
+               plans.prepare(hidden - 2 * down_rows_per_core, batch, intermediate);
+    }
 
     static constexpr int first_expansion(int count) { return 8 + (39 - count) / 2; }
 

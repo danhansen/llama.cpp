@@ -30,6 +30,28 @@ extern "C" {
 }
 
 #if defined(GGML_CUDA_SM72_PROVIDER)
+#include <memory>
+#include <vector>
+
+struct ggml_backend_cuda_context;
+struct sm72_lt_plan;
+
+// One graph owns the supported, zero-workspace GPU prefix algorithms.
+// Nothing is published to the hook thread until every shape is accepted.
+class sm72_provider_plans {
+    ggml_backend_cuda_context & owner;
+    std::vector<std::unique_ptr<sm72_lt_plan>> plans;
+
+  public:
+    explicit sm72_provider_plans(ggml_backend_cuda_context & ctx);
+    sm72_provider_plans(const sm72_provider_plans &) = delete;
+    ~sm72_provider_plans();
+
+    bool prepare(int m, int n, int k);
+    void activate();
+    const sm72_lt_plan * find(const ggml_backend_cuda_context & ctx, int m, int n, int k) const;
+};
+
 // Host-side dispatch checks shared with optional providers. A pair must
 // also satisfy the scheduler's actual fusion and memory-lifetime checks.
 bool sm72_provider_can_split(const ggml_tensor * mm, const ggml_tensor * gate, const ggml_tensor * glu);
@@ -42,6 +64,6 @@ bool sm72_provider_can_fuse(const ggml_cgraph * graph, int index, const ggml_ten
 // must release all per-graph hooks before end returns.
 // A stable versioned capability name for device discovery. No work is submitted.
 extern "C" const char * sm72_provider_name();
-extern "C" int sm72_provider_start(ggml_cgraph * graph, cudaStream_t stream);
+extern "C" int sm72_provider_start(ggml_cgraph * graph, cudaStream_t stream, sm72_provider_plans & plans);
 extern "C" void sm72_provider_end(int plan, cudaStream_t stream);
 #endif

@@ -146,6 +146,18 @@ struct Tiny {
     static constexpr int blocks = 3, hidden = 1024, intermediate = 1536, attention = 512, batch = 256;
 };
 
+struct Plans {
+    int reject;
+    int calls = 0;
+
+    bool prepare(int m, int n, int k) {
+        constexpr int rows[]  = { 4096, 11776, 4352 };
+        constexpr int width[] = { 6656, 6656, 19968 };
+        assert(calls < 3 && m == rows[calls] && n == 2048 && k == width[calls]);
+        return calls++ != reject;
+    }
+};
+
 int main() {
     assert(block_id("blk.0.head", ".head", 1) == 0);
     assert(block_id("blk.50.head", ".head", 51) == 50);
@@ -154,6 +166,11 @@ int main() {
         assert(block_id(name, ".head", 51) == -1);
     }
     using glimmer::Layout;
+    for (int reject = 0; reject <= 3; ++reject) {
+        Plans plans{ reject };
+        assert(Layout::prepare_gpu(plans) == (reject == 3));
+        assert(plans.calls == std::min(3, reject + 1));
+    }
     for (int i = 0; i <= Layout::blocks; ++i) {
         assert(Layout::has_expansion(i, 28) == (i >= 13 && i <= 40));
         assert(Layout::has_expansion(i, 39) == (i >= 8 && i <= 46));

@@ -17,6 +17,9 @@
 
 #include <cctype>
 #include <cstring>
+#if defined(GGML_CUDA_SM72_PROVIDER)
+#include <optional>
+#endif
 
 static __global__ void k_compute_batched_ptrs(
         const void * src0_as_f16, const void * src1_as_f16, char * dst,
@@ -2102,6 +2105,108 @@ static bool sm72_lt_corrected(int k, const ggml_tensor * y) {
     return (mask & bucket) && !(uintptr_t(y->data) & 15) && k >= 2048 && k <= 20480;
 }
 
+struct sm72_lt_plan {
+    const int m, n, k;
+    cublasLtMatmulDesc_t op;
+    cublasLtMatrixLayout_t a, b, c;
+    cublasLtMatmulHeuristicResult_t choice{};
+    bool supported = false;
+
+    sm72_lt_plan(const sm72_lt_plan &) = delete;
+    sm72_lt_plan(cublasLtHandle_t lt, int rows, int cols, int channels, bool alternate) :
+        m(rows), n(cols), k(channels) {
+        const int mr = alternate ? n : m, nr = alternate ? m : n;
+        const auto trans=CUBLAS_OP_T;
+        CUBLAS_CHECK(cublasLtMatmulDescCreate(&op,CUBLAS_COMPUTE_32I,CUDA_R_32I));
+        CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(op,CUBLASLT_MATMUL_DESC_TRANSB,&trans,sizeof trans));
+        CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&a,CUDA_R_8I,mr,k,32*mr));
+        CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&b,CUDA_R_8I,nr,k,32*nr));
+        CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&c,CUDA_R_32I,mr,nr,32*mr));
+        const auto col=CUBLASLT_ORDER_COL32, perm=CUBLASLT_ORDER_COL4_4R2_8C;
+        CUBLAS_CHECK(cublasLtMatrixLayoutSetAttribute(a,CUBLASLT_MATRIX_LAYOUT_ORDER,&col,sizeof col));
+        CUBLAS_CHECK(cublasLtMatrixLayoutSetAttribute(b,CUBLASLT_MATRIX_LAYOUT_ORDER,&perm,sizeof perm));
+        CUBLAS_CHECK(cublasLtMatrixLayoutSetAttribute(c,CUBLASLT_MATRIX_LAYOUT_ORDER,&col,sizeof col));
+        cublasLtMatmulPreference_t pref;
+        int count=0;
+        CUBLAS_CHECK(cublasLtMatmulPreferenceCreate(&pref));
+        const auto rc=cublasLtMatmulAlgoGetHeuristic(lt,op,a,b,c,c,pref,1,&choice,&count);
+        CUBLAS_CHECK(cublasLtMatmulPreferenceDestroy(pref));
+        uint64_t flags=0;
+        size_t got=0;
+        if (!rc && count==1 && !choice.state && !choice.workspaceSize) {
+            CUBLAS_CHECK(cublasLtMatmulAlgoCapGetAttribute(&choice.algo,CUBLASLT_ALGO_CAP_NUMERICAL_IMPL_FLAGS,
+                                                           &flags,sizeof(flags),&got));
+        }
+        if (!(flags & CUBLASLT_NUMERICAL_IMPL_FLAGS_IMMA)) {
+            return;
+        }
+        supported = true;
+        // On long rectangular projections, changing CTA order can reuse
+        // more of the weight panel while it is still in cache. Keep the
+        // selected algorithm unless the alternate order is supported.
+        static const bool reorder = ggml_cuda_env_flag("GGML_CUDA_SM72_SWIZZLE");
+        if (!alternate && reorder && n >= 768 && m >= 4096 && k >= 4096 && (m >= 2*k || k >= 2*m)) {
+            auto test = choice.algo;
+            const uint32_t swizzle = 1;
+            cublasLtMatmulHeuristicResult_t checked{};
+            if (cublasLtMatmulAlgoConfigSetAttribute(&test, CUBLASLT_ALGO_CONFIG_CTA_SWIZZLING,
+                                                     &swizzle, sizeof(swizzle)) == CUBLAS_STATUS_SUCCESS &&
+                cublasLtMatmulAlgoCheck(lt, op, a, b, c, c, &test, &checked) == CUBLAS_STATUS_SUCCESS &&
+                checked.state == CUBLAS_STATUS_SUCCESS && checked.workspaceSize == 0) {
+                choice.algo = test;
+            }
+        }
+    }
+
+    ~sm72_lt_plan() {
+        CUBLAS_CHECK(cublasLtMatrixLayoutDestroy(a));
+        CUBLAS_CHECK(cublasLtMatrixLayoutDestroy(b));
+        CUBLAS_CHECK(cublasLtMatrixLayoutDestroy(c));
+        CUBLAS_CHECK(cublasLtMatmulDescDestroy(op));
+    }
+};
+
+#if defined(GGML_CUDA_SM72_PROVIDER)
+static thread_local const sm72_provider_plans * sm72_active_plans = nullptr;
+
+sm72_provider_plans::sm72_provider_plans(ggml_backend_cuda_context & ctx) : owner(ctx) {}
+
+sm72_provider_plans::~sm72_provider_plans() {
+    if (sm72_active_plans == this) {
+        sm72_active_plans = nullptr;
+    }
+}
+
+bool sm72_provider_plans::prepare(int m, int n, int k) {
+    GGML_ASSERT(!sm72_active_plans);
+    if (find(owner, m, n, k)) {
+        return true;
+    }
+    auto plan = std::make_unique<sm72_lt_plan>(owner.cublaslt_handle(), m, n, k, false);
+    if (!plan->supported) {
+        return false;
+    }
+    plans.push_back(std::move(plan));
+    return true;
+}
+
+void sm72_provider_plans::activate() {
+    GGML_ASSERT(!sm72_active_plans && !plans.empty());
+    sm72_active_plans = this;
+}
+
+const sm72_lt_plan * sm72_provider_plans::find(const ggml_backend_cuda_context & ctx, int m, int n, int k) const {
+    if (&owner == &ctx) {
+        for (const auto & p : plans) {
+            if (p->m == m && p->n == n && p->k == k) {
+                return p.get();
+            }
+        }
+    }
+    return nullptr;
+}
+#endif
+
 template<bool Alternate,int Words>
 static bool sm72_lt_run(ggml_backend_cuda_context & ctx,const ggml_tensor * w,const ggml_tensor * x,ggml_tensor * y, const ggml_tensor * gate=nullptr) {
     const int k=w->ne[0],stride=w->ne[1],valid=x->ne[1],n=((valid+31)/32)*32;
@@ -2123,49 +2228,19 @@ static bool sm72_lt_run(ggml_backend_cuda_context & ctx,const ggml_tensor * w,co
     }
     GGML_ASSERT(side >= 0 && side < stride && side % 128 == 0);
     const int m = stride - side;
-    const int mr=Alternate?n:m,nr=Alternate?m:n;
-    const cublasLtHandle_t lt=ctx.cublaslt_handle();
-    cublasLtMatmulDesc_t op;
-    cublasLtMatrixLayout_t a,b,c;
-    const auto trans=CUBLAS_OP_T;
-    CUBLAS_CHECK(cublasLtMatmulDescCreate(&op,CUBLAS_COMPUTE_32I,CUDA_R_32I));
-    CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(op,CUBLASLT_MATMUL_DESC_TRANSB,&trans,sizeof trans));
-    CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&a,CUDA_R_8I,mr,k,32*mr));
-    CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&b,CUDA_R_8I,nr,k,32*nr));
-    CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&c,CUDA_R_32I,mr,nr,32*mr));
-    const auto col=CUBLASLT_ORDER_COL32, perm=CUBLASLT_ORDER_COL4_4R2_8C;
-    CUBLAS_CHECK(cublasLtMatrixLayoutSetAttribute(a,CUBLASLT_MATRIX_LAYOUT_ORDER,&col,sizeof col));
-    CUBLAS_CHECK(cublasLtMatrixLayoutSetAttribute(b,CUBLASLT_MATRIX_LAYOUT_ORDER,&perm,sizeof perm));
-    CUBLAS_CHECK(cublasLtMatrixLayoutSetAttribute(c,CUBLASLT_MATRIX_LAYOUT_ORDER,&col,sizeof col));
-    cublasLtMatmulPreference_t pref;
-    cublasLtMatmulHeuristicResult_t choice{};
-    int count=0;
-    CUBLAS_CHECK(cublasLtMatmulPreferenceCreate(&pref));
-    const auto rc=cublasLtMatmulAlgoGetHeuristic(lt,op,a,b,c,c,pref,1,&choice,&count);
-    CUBLAS_CHECK(cublasLtMatmulPreferenceDestroy(pref));
-    uint64_t flags=0;
-    size_t got=0;
-    if (!rc && count==1 && !choice.state && !choice.workspaceSize) {
-        CUBLAS_CHECK(cublasLtMatmulAlgoCapGetAttribute(&choice.algo,CUBLASLT_ALGO_CAP_NUMERICAL_IMPL_FLAGS,
-                                                       &flags,sizeof(flags),&got));
-    }
-    bool used=false;
-    if (flags&CUBLASLT_NUMERICAL_IMPL_FLAGS_IMMA) {
-        // On long rectangular projections, changing CTA order can reuse
-        // more of the weight panel while it is still in cache. Keep the
-        // selected algorithm unless the alternate order is supported.
-        static const bool reorder = ggml_cuda_env_flag("GGML_CUDA_SM72_SWIZZLE");
-        if (!Alternate && reorder && n >= 768 && m >= 4096 && k >= 4096 && (m >= 2*k || k >= 2*m)) {
-            auto test = choice.algo;
-            const uint32_t swizzle = 1;
-            cublasLtMatmulHeuristicResult_t checked{};
-            if (cublasLtMatmulAlgoConfigSetAttribute(&test, CUBLASLT_ALGO_CONFIG_CTA_SWIZZLING,
-                                                     &swizzle, sizeof(swizzle)) == CUBLAS_STATUS_SUCCESS &&
-                cublasLtMatmulAlgoCheck(lt, op, a, b, c, c, &test, &checked) == CUBLAS_STATUS_SUCCESS &&
-                checked.state == CUBLAS_STATUS_SUCCESS && checked.workspaceSize == 0) {
-                choice.algo = test;
-            }
-        }
+    const cublasLtHandle_t lt = ctx.cublaslt_handle();
+#if defined(GGML_CUDA_SM72_PROVIDER)
+    std::optional<sm72_lt_plan> local;
+    const auto * prepared = !Alternate && hook && sm72_active_plans ? sm72_active_plans->find(ctx, m, n, k) : nullptr;
+    GGML_ASSERT(!side || !sm72_active_plans || prepared);
+    const auto & plan = prepared ? *prepared : local.emplace(lt, m, n, k, Alternate);
+#else
+    const sm72_lt_plan plan(lt, m, n, k, Alternate);
+#endif
+    if (plan.supported) {
+        const auto op = plan.op;
+        const auto a = plan.a, b = plan.b, c = plan.c;
+        const auto & choice = plan.choice;
         cudaStream_t stream=ctx.stream();
         if (hook) GGML_ASSERT(hook(stream, SM72_SPLIT_SUBMIT, w, gate, x, y) == side);
         ggml_cuda_pool_alloc<float2> wg(ctx.pool(),m);
@@ -2243,13 +2318,8 @@ static bool sm72_lt_run(ggml_backend_cuda_context & ctx,const ggml_tensor * w,co
         }
         CUDA_CHECK(cudaGetLastError());
         if (hook) GGML_ASSERT(hook(stream, SM72_SPLIT_JOIN, w, gate, x, y) == side);
-        used=true;
     }
-    CUBLAS_CHECK(cublasLtMatrixLayoutDestroy(a));
-    CUBLAS_CHECK(cublasLtMatrixLayoutDestroy(b));
-    CUBLAS_CHECK(cublasLtMatrixLayoutDestroy(c));
-    CUBLAS_CHECK(cublasLtMatmulDescDestroy(op));
-    return used;
+    return plan.supported;
 }
 
 static bool sm72_lt_supports(const ggml_tensor * w, const ggml_tensor * x, const ggml_tensor * y, int cc, int policy) {
