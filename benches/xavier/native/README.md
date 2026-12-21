@@ -1,6 +1,6 @@
 # Xavier DLA runtime experiments
 
-This subdirectory builds on its own. It has no ggml or model dependency. The Rust module reader targets the fixed-pitch INT8 CHW32 programs used by the Xavier benchmarks. It materializes the submitted address list in task order and exposes a C interface in [dla_module.h](include/dla_module.h).
+The runtime builds independently of ggml and any model. The [optional Glimmer prefill adapter](GLIMMER.md) links it into this fork and requires the corresponding weights and DLA programs. The Rust module reader targets the fixed-pitch INT8 CHW32 programs used by the Xavier benchmarks. It materializes the submitted address list in task order and exposes a C interface in [dla_module.h](include/dla_module.h).
 
 ## Preparing filter constants offline
 
