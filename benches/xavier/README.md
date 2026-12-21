@@ -18,18 +18,18 @@ bash benches/xavier/build.sh build
 
 Set `CUDA_HOME` to the toolkit directory. Set `NVTX_INCLUDE` to the directory containing `nvtx3` if these headers are installed separately.
 
-### Checking expert and attention dispatch on the host
+### Check on a CPU host
 
-The host checks exercise GGUF types, strides, alignment, tile capacity and policy masks without allocating GPU memory. Run `build/bin/check_moe_policy` and `build/bin/check_attn_policy` after building the benchmarks. With a CPU-only build, compile both checks from the repository root.
+Run from the repository root. The checks cover grouped expert and indexed attention dispatch, DFlash2 tree construction, Glimmer graph matching and callback order, cache configuration and the Python launchers. They need a shared build of ggml-base, a C++17 compiler and Python 3.10 or newer. No GGUF, CUDA or driver is needed.
 
 ```bash
-cmake --build build --target ggml-base
-for unit in check_moe_policy check_attn_policy; do
-    c++ -std=c++17 -O2 -Iggml/include "benches/xavier/$unit.cpp" \
-        -Lbuild/bin -Wl,-rpath,"$PWD/build/bin" -lggml-base -o "build/bin/$unit"
-    "build/bin/$unit"
-done
+cmake -S . -B build-host -G Ninja -DGGML_CUDA=OFF -DLLAMA_BUILD_UI=OFF
+cmake --build build-host --target ggml-base test-graph-reuse-unified
+bash benches/xavier/check_host.sh build-host
+ctest --test-dir build-host --output-on-failure -R '^test-graph-reuse-unified$'
 ```
+
+The CTest also checks the Qwen4 draft vocabulary policy and graph reuse. See [the native runtime](native/README.md) for device tests.
 
 ### Scheduling routed experts
 
