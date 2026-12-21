@@ -9,6 +9,7 @@
 #include "sm72-arch.cuh"
 #if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 #include "sm72-choice.cuh"
+#include "sm72-proposal.cuh"
 #include <cmath>
 #endif
 #include "sm72-dense.cuh"
@@ -4978,6 +4979,62 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
 }
 
 #if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+static bool ggml_cuda_f32_rows(const ggml_tensor * t, int device, int64_t rows) {
+    if (!t || !t->buffer || !t->data || !ggml_backend_buffer_is_cuda(t->buffer) ||
+            t->type != GGML_TYPE_F32 || !ggml_is_matrix(t) || !ggml_is_contiguous(t) ||
+            rows < 1 || rows > sm72_choice::max_rows || t->ne[0] < 1 ||
+            t->ne[0] > INT32_MAX / sm72_choice::max_rows || t->ne[1] < rows) {
+        return false;
+    }
+    // A contiguous view can still start at a byte offset. Check the
+    // actual active span for both scalar reads and the in-place gather.
+    const auto * buf = static_cast<const ggml_backend_cuda_buffer_context *>(t->buffer->context);
+    const uintptr_t ptr = reinterpret_cast<uintptr_t>(t->data);
+    const uintptr_t offset = ptr - reinterpret_cast<uintptr_t>(buf->dev_ptr);
+    return buf->device == device && ptr % alignof(float) == 0 && offset <= t->buffer->size &&
+           size_t(t->ne[0]) * rows <= (t->buffer->size - offset)/sizeof(float);
+}
+
+static bool ggml_cuda_draft_tree(ggml_backend_t backend, const ggml_tensor * lattice, int32_t k,
+        int32_t anchor, int32_t vocab, int32_t leaves, double temperature, double bias, void * host_rows) {
+    if (!backend || !ggml_backend_is_cuda(backend) || !lattice || !host_rows ||
+            (k != 8 && k != 16) || lattice->ne[0] < k*(k+1) ||
+            lattice->ne[1] < 2 || lattice->ne[1] > 16 ||
+            vocab < k || vocab > (1 << 24) || anchor < 0 || anchor >= vocab ||
+            leaves < 1 || leaves > 16 || !(temperature >= 0.05 && temperature <= 10) ||
+            !(bias >= -2 && bias <= 2)) {
+        return false;
+    }
+    auto & ctx = *static_cast<ggml_backend_cuda_context *>(backend->context);
+    if (!sm72_compiled(ggml_cuda_info().devices[ctx.device].cc) ||
+            !ggml_cuda_f32_rows(lattice, ctx.device, lattice->ne[1])) {
+        return false;
+    }
+    ggml_cuda_set_device(ctx.device);
+    const auto stream = ctx.stream();
+    cudaStreamCaptureStatus capture;
+    CUDA_CHECK(cudaStreamIsCapturing(stream, &capture));
+    if (capture != cudaStreamCaptureStatusNone) {
+        return false;
+    }
+
+    using namespace sm72_proposal;
+    const int stride = int(lattice->ne[0]);
+    const int rows = int(lattice->ne[1]);
+    const float * scores = static_cast<const float *>(lattice->data);
+    ggml_cuda_pool_alloc<row> tree(ctx.pool(), rows);
+    if (k == 16) {
+        proposal_select<16, 16><<<1, 256, 0, stream>>>(scores, stride, rows, anchor, vocab, leaves, temperature, bias, tree.ptr);
+    } else {
+        proposal_select<8, 16><<<1, 128, 0, stream>>>(scores, stride, rows, anchor, vocab, leaves, temperature, bias, tree.ptr);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    static_assert(sizeof(row) == 7*sizeof(int32_t));
+    CUDA_CHECK(cudaMemcpyAsync(host_rows, tree.ptr, rows*sizeof(row), cudaMemcpyDeviceToHost, stream));
+    return true;
+}
+static_assert(std::is_same_v<decltype(&ggml_cuda_draft_tree), ggml_backend_draft_tree_t>);
+
 // The plan is passed by value. Keep both device tensors and the host
 // destination (two int32 values per row) live until the stream completes.
 static bool ggml_cuda_greedy_work(ggml_backend_t backend, const ggml_tensor * logits,
@@ -4991,21 +5048,8 @@ static bool ggml_cuda_greedy_work(ggml_backend_t backend, const ggml_tensor * lo
             logits->ne[1] < 1 || logits->ne[1] > sm72_choice::max_rows) {
         return false;
     }
-    auto valid = [&](const ggml_tensor * t) {
-        if (!t->buffer || !t->data || !ggml_backend_buffer_is_cuda(t->buffer) ||
-                t->type != GGML_TYPE_F32 || !ggml_is_matrix(t) || !ggml_is_contiguous(t) ||
-                t->ne[0] < 1 || t->ne[0] > INT32_MAX / sm72_choice::max_rows || t->ne[1] < logits->ne[1]) {
-            return false;
-        }
-        // A contiguous view can still have a byte offset. Scalar loads and
-        // the in-place gather both need complete, float-aligned active rows.
-        const auto * buf = static_cast<const ggml_backend_cuda_buffer_context *>(t->buffer->context);
-        const uintptr_t ptr = reinterpret_cast<uintptr_t>(t->data);
-        const uintptr_t offset = ptr - reinterpret_cast<uintptr_t>(buf->dev_ptr);
-        return buf->device == ctx.device && ptr % alignof(float) == 0 && offset <= t->buffer->size &&
-               size_t(t->ne[0]) * logits->ne[1] <= (t->buffer->size - offset)/sizeof(float);
-    };
-    if (!valid(logits) || (features && (!valid(features) || features->view_src ||
+    if (!ggml_cuda_f32_rows(logits, ctx.device, logits->ne[1]) ||
+            (features && (!ggml_cuda_f32_rows(features, ctx.device, logits->ne[1]) || features->view_src ||
             features->buffer == logits->buffer ||
             ggml_backend_buffer_get_usage(features->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS))) {
         return false;
@@ -5132,6 +5176,9 @@ static_assert(std::is_same_v<decltype(&ggml_cuda_attn_rows), ggml_backend_dev_at
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
 #if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (strcmp(name, "ggml_backend_draft_tree_v1") == 0) {
+        return (void *) ggml_cuda_draft_tree;
+    }
     if (strcmp(name, "ggml_backend_greedy_cap_v1") == 0) {
         return (void *) ggml_cuda_greedy_cap;
     }

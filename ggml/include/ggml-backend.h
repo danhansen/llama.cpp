@@ -283,6 +283,15 @@ extern "C" {
     typedef bool (*ggml_backend_greedy_cap_t)(ggml_backend_t backend, struct ggml_tensor * projection,
             const int32_t * parent, const int32_t * token, struct ggml_tensor * features, void * host_pairs,
             const struct ggml_backend_logit_cap * cap, bool cooperative, enum ggml_backend_greedy_action action);
+    // Optional "ggml_backend_draft_tree_v1". Each F32 row after the
+    // anchor contains k token IDs, k*k transition scores and optional
+    // padding. The caller provides seven int32 values per row for token,
+    // parent, depth, candidate, rank, sequence mask and linear draft ID.
+    // A zero root mask requests fallback. False queues nothing. A true
+    // return requires the caller to keep the host output alive until
+    // backend completion. The device lattice is never overwritten.
+    typedef bool (*ggml_backend_draft_tree_t)(ggml_backend_t backend, const struct ggml_tensor * lattice,
+            int32_t k, int32_t anchor, int32_t vocab, int32_t leaves, double temperature, double bias, void * host_rows);
     // Set the abort callback for the backend
     typedef void                         (*ggml_backend_set_abort_callback_t)(ggml_backend_t backend, ggml_abort_callback abort_callback, void * abort_callback_data);
     // Get a list of feature flags supported by the backend (returns a NULL-terminated array)
