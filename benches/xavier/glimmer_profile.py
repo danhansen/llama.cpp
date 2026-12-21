@@ -132,9 +132,9 @@ def select(args, environ=None, board=None):
     if args.draft:
         env.update(DRAFT_SETTINGS)
         extra += ["--spec-draft-n-ubatch", str(batch), "-ctkd", "f16", "-ctvd", "f16"]
-    kv = args.global_kv
-    if kv == "auto":
-        kv = "q4_1" if args.context > 65536 else "f16"
+    # Keep precision stable when a caller enlarges the context. Packed
+    # global KV is an explicit capacity tradeoff, including at 128K.
+    kv = "f16" if args.global_kv == "auto" else args.global_kv
     if kv == "q4_1":
         env.update(PACKED)
     extra += ["-ctk", kv, "-ctv", kv]

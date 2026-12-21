@@ -212,7 +212,7 @@ def main():
     p.add_argument("--preset", choices=("auto", "balanced", "manual"), default="auto",
                    help="Auto tunes the known text GGUFs on Xavier when no manual tuning is set.")
     p.add_argument("--global-kv", choices=("auto", "f16", "q4_1"), default="auto",
-                   help="Target full-attention cache type. Rolling and draft caches remain F16.")
+                   help="Balanced uses F16 at every context. Q4_1 packs only the target global cache.")
     p.add_argument("--dla-dir", type=Path, help="Use a trusted local directory of verified Glimmer DLA programs.")
     p.add_argument("--dla-layers", type=int, choices=(28, 39), help="Number of warm expansion layers.")
     p.add_argument("--draft", type=Path, help="DFlash2 GGUF. Omit for direct generation.")

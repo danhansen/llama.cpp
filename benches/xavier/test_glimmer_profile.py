@@ -37,6 +37,20 @@ class Preset(unittest.TestCase):
         self.assertEqual(env["GGML_CUDA_SM72_VERIFY_MIB"], "704")
         self.assertFalse(set(settings.PACKED).intersection(env))
 
+    def test_default_precision(self):
+        for ctx in (32768, 65536, 131072, 131584):
+            for draft in (None, Path(settings.DRAFT)):
+                with self.subTest(context=ctx, draft=draft):
+                    env, argv = launch(context=ctx, draft=draft)
+                    self.assertFalse(set(settings.PACKED).intersection(env))
+                    flags = ("-ctk", "-ctv") + (("-ctkd", "-ctvd") if draft else ())
+                    for flag in flags:
+                        self.assertEqual(argv.count(flag), 1)
+                        self.assertEqual(argv[argv.index(flag) + 1], "f16")
+        for layers in (28, 39):
+            _, argv = launch(context=131584, dla_dir=Path("bank"), dla_layers=layers)
+            self.assertEqual(argv[argv.index("-ctk") + 1], "f16")
+
     def test_mixed_cache(self):
         env, argv = launch(global_kv="q4_1", context=131584)
         self.assertEqual(env["LLAMA_SWA_CACHE_F16"], "1")
