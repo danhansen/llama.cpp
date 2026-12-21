@@ -24,7 +24,8 @@ void check(cudaError_t e) {
     }
 }
 
-constexpr int capacity = 16;
+constexpr int capacity = 32;
+constexpr int timed_rows = 16;
 constexpr int max_cols = sm72_topk::limit;
 struct study {
     float * src = nullptr;
@@ -153,8 +154,15 @@ struct study {
                     variants<K>(false, false);
                 }
             }
+            // Production dispatch boundaries. Put every winner in the
+            // final group at the lower bound, then tie across many groups
+            // at the largest supported batch and row width.
+            fill(2, 32768, 4, K);
+            variants<K>(false, false);
+            fill(capacity, max_cols, 7, K);
+            variants<K>(false, false);
         }
-        fill(capacity, 202048, 0, K);
+        fill(timed_rows, 202048, 0, K);
         variants<K>(true, profile);
     }
 };
