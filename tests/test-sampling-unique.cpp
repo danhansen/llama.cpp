@@ -246,6 +246,47 @@ static void test_sampler_state() {
     GGML_ASSERT(llama_get_logits_ith(ctx.get(), 0));
 }
 
+static void test_draft_table() {
+    llama_draft_proposal d{};
+    d.rows = 4;
+    d.k = 16;
+    d.start = 32;
+    d.anchor = 3;
+    d.vocab = 100;
+    d.leaves = 2;
+    const llama_token ids[] = { 3, 7, 7, 7 };
+    const llama_pos positions[] = { 32, 33, 34, 35 };
+    const int32_t order[] = { 0, 1, 2, 3 };
+    const int32_t reverse[] = { 0, 2, 1, 3 };
+    GGML_ASSERT(d.matches(4, ids, positions, order));
+    GGML_ASSERT(!d.matches(3, ids, positions, order));
+    GGML_ASSERT(!d.matches(4, ids, positions, reverse));
+    ++d.start;
+    GGML_ASSERT(!d.matches(4, ids, positions, order));
+    --d.start;
+    d.tree[0] = {3,-1,0,0,0,3,3};
+    d.tree[1] = {5, 0,1,2,0,1,5};
+    d.tree[2] = {9, 0,1,3,1,2,6};
+    d.tree[3] = {6, 1,2,1,0,1,7};
+    GGML_ASSERT(d.valid());
+    auto reject = [&](auto change) {
+        auto other = d;
+        change(other);
+        GGML_ASSERT(!other.valid());
+    };
+    reject([](auto & v) { v.tree[0].mask = 0; });
+    reject([](auto & v) { v.tree[1].mask = 3; });
+    reject([](auto & v) { v.tree[1].parent = 1; });
+    reject([](auto & v) { v.tree[1].depth = INT32_MAX; });
+    reject([](auto & v) { v.tree[2].parent = -1; });
+    reject([](auto & v) { v.tree[3].linear = -1; });
+    reject([](auto & v) { v.tree[3].id = v.vocab; });
+    reject([](auto & v) { v.tree[3].rank = v.k; });
+    reject([](auto & v) { v.tree[3].candidate = v.k; });
+    reject([](auto & v) { v.leaves = 1; });
+    reject([](auto & v) { v.anchor = 4; });
+}
+
 static void test_path() {
     llama_greedy_path path{};
     path.rows = 4;
@@ -304,6 +345,7 @@ static void test_path() {
 }
 
 int main(void) {
+    test_draft_table();
     test_path();
     test_unique_choice();
     llama_backend_init();

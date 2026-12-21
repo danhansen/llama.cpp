@@ -2538,7 +2538,31 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
     return false; // all sequences use backend sampling
 }
 
-int llama_context::decode(const llama_batch_ext & batch_inp, llama_greedy_path * path) {
+// Only an ordered, single-sequence noise block has this transition
+// lattice. Feature injection and other nextn users retain their own layout.
+static bool llama_queue_draft(const llama_draft_proposal & draft, ggml_backend_t backend,
+        const ggml_tensor * lattice, const llama_model & model, const llama_ubatch & ubatch, void * host_rows) {
+    if (llama_model_dflash_variant(&model) != LLAMA_DFLASH_VARIANT_DFLASH2 ||
+            model.hparams.dflash_block_size != ubatch.n_tokens || int(model.hparams.dflash_selector_top_k) != draft.k ||
+            int(model.vocab.n_tokens()) != draft.vocab || lattice->ne[1] != draft.rows ||
+            lattice->ne[0] != model.hparams.n_embd_out() || lattice->ne[0] < 7 ||
+            lattice->type != GGML_TYPE_F32 || !ggml_is_matrix(lattice) || !ggml_is_contiguous(lattice) ||
+            ubatch.n_seqs_unq != 1 || ubatch.n_pos != 1 || ubatch.is_mixed() ||
+            ubatch.embd || ubatch.embd_row || ubatch.embd_state || !ubatch.data ||
+            !ubatch.data->embd_state_row.empty() || ubatch.data->batch_idxs.size() != ubatch.n_tokens ||
+            !draft.matches(ubatch.n_tokens, ubatch.token, ubatch.pos, ubatch.data->batch_idxs.data())) {
+        return false;
+    }
+    auto dev = ggml_backend_get_device(backend);
+    auto reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    auto submit = reg ? reinterpret_cast<ggml_backend_draft_tree_t>(
+            ggml_backend_reg_get_proc_address(reg, "ggml_backend_draft_tree_v1")) : nullptr;
+    return submit && submit(backend, lattice, draft.k, draft.anchor, draft.vocab,
+                             draft.leaves, draft.temperature, draft.bias, host_rows);
+}
+
+int llama_context::decode(const llama_batch_ext & batch_inp, llama_greedy_path * path, llama_draft_proposal * draft) {
+    GGML_ASSERT(!path || !draft);
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
         const int ret = encode(batch_inp);
@@ -2738,6 +2762,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp, llama_greedy_path *
     ggml_backend_t path_backend = nullptr;
     ggml_tensor * path_logits = nullptr;
     ggml_backend_logit_cap path_cap{};
+    ggml_backend_t draft_backend = nullptr;
+    ggml_tensor * draft_lattice = nullptr;
 
     int64_t n_outputs_prev = 0;
     int64_t n_tokens_prev  = 0;
@@ -2962,7 +2988,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp, llama_greedy_path *
                 float * embd_nextn_out = embd_nextn.data + offset*n_embd;
 
                 GGML_ASSERT((offset + n_rows)*n_embd <= (int64_t) embd_nextn.size);
-                ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn_out, 0, n_rows*n_embd*sizeof(float));
+                if (draft && !masked && !has_samplers && !cparams.cb_eval && offset == 0 &&
+                        n_rows == n_tokens_all && llama_queue_draft(*draft, backend_h, t_h_nextn, model,
+                                                                   ubatch, embd_nextn_out)) {
+                    draft_backend = backend_h;
+                    draft_lattice = t_h_nextn;
+                } else {
+                    ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn_out, 0, n_rows*n_embd*sizeof(float));
+                }
                 extract_all_idxs = extract_all_idxs || !masked;
             }
         }
@@ -3063,6 +3096,22 @@ int llama_context::decode(const llama_batch_ext & batch_inp, llama_greedy_path *
         }
     }
 
+    if (draft_backend) {
+        synchronize();
+        static_assert(sizeof(llama_draft_proposal::node) == 7*sizeof(int32_t));
+        draft->submitted = true;
+        std::memcpy(draft->tree, embd_nextn.data, draft->rows*sizeof(llama_draft_proposal::node));
+        if (draft->valid()) {
+            draft->count = draft->rows;
+        }
+        if (!draft->count || draft->check) {
+            ggml_backend_tensor_get_async(draft_backend, draft_lattice, embd_nextn.data, 0, ggml_nbytes(draft_lattice));
+            ggml_backend_synchronize(draft_backend);
+        } else {
+            embd_nextn = { nullptr, 0 };
+        }
+    }
+
     if (path) {
         // One completion boundary for the batch, regardless of accepted length.
         synchronize();
@@ -3100,6 +3149,15 @@ int32_t llama_decode_greedy_path(llama_context * ctx, const llama_batch_ext * ba
     path->submitted = false;
     path->count = 0;
     return ctx->decode(*batch, path);
+}
+
+int32_t llama_decode_draft_proposal(llama_context * ctx, const llama_batch_ext * batch, llama_draft_proposal * draft) {
+    if (!ctx || !batch || !draft) {
+        return -1;
+    }
+    draft->submitted = false;
+    draft->count = 0;
+    return ctx->decode(*batch, nullptr, draft);
 }
 
 //

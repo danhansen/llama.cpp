@@ -85,3 +85,85 @@ struct llama_greedy_path {
 // Completes the decode before returning, including the normal fallback.
 // Keep a stable lookup name for optional callers when swapping libraries.
 extern "C" LLAMA_API int32_t llama_decode_greedy_path(llama_context * ctx, const llama_batch_ext * batch, llama_greedy_path * path);
+
+// One complete deterministic draft block. The compact table contains both
+// the tree and the ordinary greedy chain. Its rows never outlive the caller.
+struct llama_draft_proposal {
+    static constexpr int limit = 16;
+    struct node {
+        llama_token id;
+        int32_t parent;
+        int32_t depth;
+        int32_t candidate;
+        int32_t rank;
+        int32_t mask;
+        llama_token linear;
+    };
+
+    int32_t rows = 0;
+    int32_t k = 0;
+    int32_t leaves = 0;
+    int32_t vocab = 0;
+    llama_pos start = -1;
+    llama_token anchor = LLAMA_TOKEN_NULL;
+    double temperature = 1.0;
+    double bias = 0.0;
+    bool check = false;
+
+    bool submitted = false;
+    int count = 0;
+    node tree[limit] = {};
+
+    bool matches(uint32_t n, const llama_token * tokens, const llama_pos * positions, const int32_t * order) const {
+        if (rows < 2 || rows > limit || n != uint32_t(rows) || (k != 8 && k != 16) ||
+                leaves < 1 || leaves > limit || vocab < k || vocab > (1 << 24) ||
+                !tokens || !positions || !order || start < 0 || anchor < 0 || anchor >= vocab || tokens[0] != anchor ||
+                !(temperature >= 0.05 && temperature <= 10) || !(bias >= -2 && bias <= 2)) {
+            return false;
+        }
+        for (int i = 0; i < rows; ++i) {
+            if (order[i] != i || positions[i] != int64_t(start) + i) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Check bounds and prefix membership before passing sequence IDs to
+    // memory management. The host never evaluates candidate scores here.
+    bool valid() const {
+        if (rows < 2 || rows > limit || leaves < 1 || leaves > limit ||
+                tree[0].id != anchor || tree[0].linear != anchor || tree[0].parent != -1 ||
+                tree[0].depth != 0 || tree[0].candidate != 0 || tree[0].rank != 0) {
+            return false;
+        }
+        int masks[limit] = {};
+        int next = 0;
+        for (int i = rows-1; i >= 0; --i) {
+            const auto & v = tree[i];
+            if (v.id < 0 || v.id >= vocab || v.linear < 0 || v.linear >= vocab ||
+                    v.candidate < 0 || v.candidate >= k || v.rank < 0 || v.rank >= k) {
+                return false;
+            }
+            if (!masks[i]) {
+                masks[i] = 1 << next++;
+            }
+            if (v.mask != masks[i]) {
+                return false;
+            }
+            if (i) {
+                if (v.parent < 0 || v.parent >= i || v.depth < 1 || v.depth > i ||
+                        tree[v.parent].depth != v.depth - 1) {
+                    return false;
+                }
+                masks[v.parent] |= v.mask;
+            }
+        }
+        return next <= leaves;
+    }
+};
+
+// A hit without check mode returns the compact proposal only. An unsupported
+// batch or a miss leaves the ordinary selector output available.
+extern "C" LLAMA_API int32_t llama_decode_draft_proposal(llama_context * ctx, const llama_batch_ext * batch,
+                                                         llama_draft_proposal * draft);

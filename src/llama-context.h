@@ -18,6 +18,7 @@
 
 struct llama_model;
 struct llama_greedy_path;
+struct llama_draft_proposal;
 class llama_batch_allocr;
 class llama_moe_cache;
 
@@ -167,7 +168,8 @@ struct llama_context {
            const llama_greedy_path * candidate = nullptr);
 
     int encode(const llama_batch_ext & batch_inp);
-    int decode(const llama_batch_ext & batch_inp, llama_greedy_path * path = nullptr);
+    int decode(const llama_batch_ext & batch_inp, llama_greedy_path * path = nullptr,
+               llama_draft_proposal * draft = nullptr);
 
     // compat version
     int encode(const llama_batch & batch_inp);
