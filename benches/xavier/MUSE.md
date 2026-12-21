@@ -15,10 +15,60 @@ Follow [the build instructions](README.md#build) with `CMAKE_CUDA_ARCHITECTURES=
 
 Set `DIR` to the directory containing the two GGUFs. The Python client starts a local server on a private Unix socket. It applies the embedded chat template, prints the final channel, and shuts down the server when the client exits. Use `/clear` for a new conversation and `/quit` to exit.
 
+The client selects **Balanced** automatically on Tegra194 for the named text files when no manual tuning is present. Use `--preset balanced` for an explicit request. The launcher owns the defaults in [glimmer_profile.py](glimmer_profile.py). It leaves the caller's environment unchanged.
+
 ```bash
 export MODEL="$DIR/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
 export DRAFT="$DIR/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
 
+python3 benches/xavier/muse_chat.py --model "$MODEL" --draft "$DRAFT" --timings --chat
+```
+
+| Setting | Balanced text default |
+|---|---|
+| Slot | One 32,768-token slot, 2,048-token batches, greedy sampling |
+| Matrix products | Q4_K weights, corrected INT8 prefill on eligible projections, FP32 activation and residual outputs |
+| Global KV | FP16 for all supported contexts. Select `--global-kv q4_1` for packed global keys and values |
+| Rolling and draft KV | FP16, shared rolling prefix for the DFlash2 tree |
+| Generation | Direct without a draft. With `--draft`, 15 draft positions and a 12-leaf DFlash2 tree |
+| DLA | Off until you supply a [verified native bank](native/GLIMMER.md). The smaller bank uses 28 expansion layers |
+
+Use `--context 131584` to accommodate a 131,072-token input plus a 256-token generation and spare positions. The context size covers the entire conversation. A large slot allocates memory even with a much shorter prompt. For most coding requests the smaller default leaves more memory free. [Cache measurements and tradeoffs](#choosing-a-global-cache) below cover both prompt lengths.
+
+Replace `--chat` with a quoted prompt or `-` for standard input. For a coding client, use `--serve 8095` in place of `--chat`. This starts a single-slot, loopback-only llama-server. Set the client's base URL to `http://127.0.0.1:8095/v1`, model to `muse-glimmer`, and temperature to zero. If the client is on a different machine, forward the loopback port through SSH. The server implements tool calling. The client supplies and runs its own tools. Use a fresh working copy and review edits before running code.
+
+Prompt caching reuses the shared prefix of consecutive requests in the same slot. The first request pays the full cost of prefill. A tool result normally changes a suffix of the conversation. The short-prompt cache fix admits a live sliding window starting at zero, including the interval before any eviction. The launcher disables context shifts. Leave room for the entire response in the 32,768-token budget.
+
+### Choosing a global cache
+
+**Use FP16 for interactive coding.** Choose `--global-kv q4_1` if you need more memory. A 131,584-token slot uses 1,670.50 MiB for the 13 global layers in FP16 and 522.03 MiB in Q4_1. The 39 rolling layers and the five draft layers stay in FP16. The Q4_K model weights do not change.
+
+```bash
+# Capacity option on a clean text-only launch
+python3 benches/xavier/muse_chat.py --model "$MODEL" --draft "$DRAFT" \
+    --context 131584 --global-kv q4_1 --timings --chat
+```
+
+These [paired measurements](https://danhansen.github.io/agent-dashboard-pages/projects/xavier-sm72/cache_depth.html?depth=131072&effect=precision) used the same 131,584-token allocation, low reasoning effort, a warm server and two DLAs. They are the tuning runs that informed the defaults. Each row includes one timed request with 256 generated tokens, plus a separate Nsight replay. Throughput excludes startup and weight installation.
+
+| Input | Global KV | Warm expansion layers | Prefill tok/s | DFlash2 tok/s | Verification passes | Request seconds |
+|---:|---|---:|---:|---:|---:|---:|
+| 32,768 | FP16 | 28 | 241.64 | 19.04 | 56 | 149.03 |
+| 32,768 | Q4_1 | 28 | 240.98 | 18.54 | 57 | 149.76 |
+| 32,768 | Q4_1 | 39 | 247.48 | 18.39 | 58 | 146.31 |
+| 131,072 | FP16 | 28 | 151.93 | 12.69 | 64 | 882.93 |
+| 131,072 | Q4_1 | 28 | 150.70 | 11.67 | 64 | 891.72 |
+| 131,072 | Q4_1 | 39 | 153.14 | 11.46 | 66 | 878.29 |
+
+With 28 layers at 128K both formats accepted 191 drafts. Verification took 314.0 ms per pass in FP16 and 341.3 ms in Q4_1. Attention alone took 122.0 and 152.2 ms per pass in the profiles. Short verification read packed blocks directly. Longer prefill batches expanded the global cache. The larger bank trades almost all the saved memory for 11 more expansion layers. It saved about 0.5% in total time on this long prompt. Output length and accepted tokens per pass matter to that comparison.
+
+We also scored the same uninterrupted 128K code history with 28 expansion layers. The original token followed every prediction, so the histories stayed identical. Perplexity on 7,680 sampled prefill positions was 2.0545 in FP16 and 2.0399 in Q4_1. On 8,191 positions from four windows processed in 16-token steps it was 1.6966 and 1.7045. The two paths agreed on their most likely token 95.65% and 97.62% of the time respectively. This is one archive and the short steps use ordinary causal inputs. Whole responses can diverge even with similar average scores.
+
+### Reproduce earlier experiments
+
+The remaining sections keep the explicit switches for reproducing older measurements and for image and video use. Run the following in a **separate shell** with `MODEL`, `DRAFT` and `DIR` set. These exports select the historical fast baseline. An existing SM72 or DFlash2 override switches `--preset auto` to manual mode. Explicit `--preset balanced` rejects conflicting overrides. The manual path retains the 512-token default unless you specify a batch size.
+
+```bash
 export GGML_CUDA_SM72_DQ4=1 GGML_CUDA_SM72_Q4_ACC=3
 export GGML_CUDA_SM72_DA8=32 GGML_CUDA_SM72_GLU4=1
 export GGML_CUDA_SM72_LT8=2 GGML_CUDA_SM72_LT8_GLU=1 GGML_CUDA_SM72_GQA=4
@@ -28,14 +78,10 @@ export GGML_CUDA_SM72_IMMUTABLE_MIB=64
 export GGML_CUDA_SM72_BF=2
 export LLAMA_DFLASH_TREE=12 LLAMA_DFLASH_TREE_TEMP=1.75 LLAMA_DFLASH_TREE_BIAS=0
 
-python3 benches/xavier/muse_chat.py --model "$MODEL" --draft "$DRAFT" --batch 2048 --timings --chat
+python3 benches/xavier/muse_chat.py --preset manual --model "$MODEL" --draft "$DRAFT" --batch 2048 --timings --chat
 ```
 
-Replace `--chat` with a quoted prompt or `-` for standard input. For a coding client, use `--serve 8095` in place of `--chat`. This starts a single-slot, loopback-only llama-server. Set the client's base URL to `http://127.0.0.1:8095/v1`, model to `muse-glimmer`, and temperature to zero. If the client is on a different machine, forward the loopback port through SSH. The server implements tool calling. The client supplies and runs its own tools. Use a fresh working copy and review edits before running code.
-
-Prompt caching reuses the shared prefix of consecutive requests in the same slot. The first request pays the full cost of prefill. A tool result normally changes a suffix of the conversation. The short-prompt cache fix admits a live sliding window starting at zero, including the interval before any eviction. The launcher disables context shifts. Leave room for the entire response in the 32,768-token budget.
-
-For single-token decoding, omit the draft and disable the branch option. The switches are read when the server starts.
+For manual direct generation omit the draft and turn off tree branching. All switches below refer to backend defaults with the launcher preset disabled.
 
 ```bash
 LLAMA_DFLASH_TREE=0 python3 benches/xavier/muse_chat.py --model "$MODEL" --batch 2048 --timings --chat
@@ -57,7 +103,7 @@ Use `LLAMA_DFLASH_TREE=0` with a draft for linear DFlash2. The tree requires all
 
 ## Single images and longer text contexts
 
-For a single image, download the matching [INT4 projector](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/resolve/916bf4e6737f6e99751310a7d4c569f21da516aa/mmproj-Muse-Glimmer-1.5-30B-INT4.gguf). Its SHA-256 is `7b7ccaf0d05732d42c6c41add16616086cffdf426c7c55b9460db82429da2827`. Start from the local inference exports above. The command sends a local JPEG or PNG to the server over the private socket. The projector, target and optional draft all use the same device. A prompt without `--mmproj` keeps the text-only behavior.
+For a single image, download the matching [INT4 projector](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/resolve/916bf4e6737f6e99751310a7d4c569f21da516aa/mmproj-Muse-Glimmer-1.5-30B-INT4.gguf). Its SHA-256 is `7b7ccaf0d05732d42c6c41add16616086cffdf426c7c55b9460db82429da2827`. Start from the [manual exports](#reproduce-earlier-experiments) above. The command sends a local JPEG or PNG to the server over the private socket. The projector, target and optional draft all use the same device. A prompt without `--mmproj` keeps the text-only behavior.
 
 ```bash
 PROJECTOR="$DIR/mmproj-Muse-Glimmer-1.5-30B-INT4.gguf"
@@ -125,7 +171,7 @@ The fast preset decoded at 22.08 tokens/s on a short C implementation, 24.97 on 
 
 ## Reducing rounding error during prefill
 
-The switches above choose the fast path. For the Balanced preset, keep the same model, prompt batch and DFlash2 settings and add the following environment variable before starting the server.
+The current Balanced launcher already enables all three corrections. To isolate the original change with the historical manual exports, keep the same model, prompt batch and DFlash2 settings and add the following environment variable before starting the server.
 
 ```bash
 GGML_CUDA_SM72_LT8_OUTLIERS=7 python3 benches/xavier/muse_chat.py \
@@ -196,7 +242,7 @@ Check the startup log for `DFlash2 reserve feature_rows=` and `token_rows=`. Com
 
 ### Keeping Q4_K weights in verification order
 
-Use the local inference exports above and substitute these settings for the 3,072 MiB table. Start a fresh, single-device process with immutable weights. Keep the Balanced prefill correction and the 12-path tree.
+Use the [manual exports](#reproduce-earlier-experiments) and substitute these settings for the 3,072 MiB table. Start a fresh, single-device process with immutable weights. Keep the Balanced prefill correction and the 12-path tree.
 
 ```bash
 export GGML_CUDA_SM72_LT8_OUTLIERS=7
