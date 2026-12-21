@@ -48,8 +48,15 @@ void weights(ggml_tensor * w, uint32_t & seed) {
     ggml_backend_tensor_set(w, bytes.data(), 0, bytes.size());
 }
 
+constexpr int sizes[] = {0,0,1,7,64,65};
+
+int column(int row, int pass, int index, int k) {
+    return (row+pass+51*index)%k;
+}
+
 size_t exercise(ggml_backend_t gpu, ggml_backend_t cpu, FILE * out, int k, int n, bool pair, bool mixed) {
     constexpr int width = 256;
+    check(n >= 6 && k > 65*6*6, "correction fixture extent");
     auto * data = ggml_init({1<<20, nullptr, true});
     auto * ctx  = ggml_init({4<<20, nullptr, true});
     check(data && ctx, "context");
@@ -72,12 +79,23 @@ size_t exercise(ggml_backend_t gpu, ggml_backend_t cpu, FILE * out, int k, int n
         for (float & f : v) {
             f = 0.75f + (next(seed)%257)/512.0f;
         }
+        // Random gains and the skip can move injected peaks below the
+        // correction threshold. Reserve two rows with equal peaks through
+        // both RMS passes. At six sigma, 65*6*6 < k for every fixture.
+        for (int row : {4,5}) {
+            for (int pass : {0,1}) {
+                for (int j = 0; j < sizes[row]; ++j) {
+                    v[column(row, pass, j, k)] = 1.f;
+                }
+            }
+        }
         ggml_backend_tensor_set(s, v.data(), 0, ggml_nbytes(s));
     }
     std::vector<float> inputs(size_t(n)*k);
     for (auto & f : inputs) {
         f = (int(next(seed)%8193)-4096)/8192.0f;
     }
+    std::fill_n(inputs.data()+4*k, 2*k, 0.f);
     ggml_backend_tensor_set(skip, inputs.data(), 0, ggml_nbytes(skip));
 
     auto * src = x;
@@ -126,9 +144,11 @@ size_t exercise(ggml_backend_t gpu, ggml_backend_t cpu, FILE * out, int k, int n
                 }
                 // Include zero, ordinary and sparse rows and both sides
                 // of the 64-entry limit. Spread indices across warps.
-                const int sizes[] = {0,0,1,7,64,65};
+                if (i == 4 || i == 5) {
+                    std::fill_n(row, k, 0.f);
+                }
                 for (int j = 0; j < sizes[i%6]; ++j) {
-                    row[(i+pass+51*j)%k] = j%2 ? -512.0f : 512.0f;
+                    row[column(i, pass, j, k)] = j%2 ? -512.0f : 512.0f;
                 }
             }
             ggml_backend_tensor_set(x, inputs.data(), 0, ggml_nbytes(x));
@@ -145,7 +165,17 @@ size_t exercise(ggml_backend_t gpu, ggml_backend_t cpu, FILE * out, int k, int n
         }
         check(std::all_of(current.begin(), current.end(), [](float v) { return std::isfinite(v); }), "nonfinite output");
         if (pass == 1) {
-            check(current != previous, "stale input");
+            // A fresh residual or a single working projection must not
+            // hide stale results from a differently encoded reader.
+            for (size_t j = 0; j < outputs.size(); ++j) {
+                const size_t offset = j*n*width;
+                check(!std::equal(current.begin()+offset, current.begin()+offset+n*width,
+                                  previous.begin()+offset), "stale projection");
+            }
+            if (pair) {
+                check(!std::equal(current.begin()+count_out, current.end(), previous.begin()+count_out),
+                      "stale residual");
+            }
         }
         if (pass == 2) {
             check(!std::memcmp(previous.data(), current.data(), current.size()*sizeof(float)), "replay changed");

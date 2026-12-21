@@ -569,14 +569,14 @@ Build the [fan-out regression](check_rms_tail.cpp) against the same backend. Thi
 c++ -O3 -std=c++17 -Iggml/include benches/xavier/check_rms_tail.cpp \
     -Lbuild/bin -Wl,-rpath,"$PWD/build/bin" -lggml-cuda -lggml-cpu -lggml-base -lggml -o build/bin/check_rms_tail
 export GGML_CUDA_SM72_RMS=2 GGML_CUDA_SM72_LT8=2 GGML_CUDA_SM72_LT8_MIN=129
-export GGML_CUDA_SM72_LT8_GLU=1 GGML_CUDA_SM72_LT8_OUTLIERS=7
+export GGML_CUDA_SM72_LT8_GLU=1 GGML_CUDA_SM72_LT8_OUTLIERS=7 GGML_CUDA_SM72_LT8_SIGMA=0
 results="$(mktemp -d)"
 GGML_CUDA_SM72_RMS_TAIL=0 build/bin/check_rms_tail "$results/base.f32"
 GGML_CUDA_SM72_RMS_TAIL=1 build/bin/check_rms_tail "$results/fused.f32"
 cmp "$results/base.f32" "$results/fused.f32"
 ```
 
-Check the Nsight symbols for both `sm72_rms_pack<false, true>` and `sm72_rms_pack<true, true>`. The test includes variable inputs, exact replay, a zero-offset view, a mixed gated reader, a partial final tile and a complete 2,048-row block. It also checks the live residual of each paired normalization.
+Check the Nsight symbols for both `sm72_rms_pack<false, true>` and `sm72_rms_pack<true, true>`. The test includes variable inputs, exact replay, a zero-offset view, a mixed gated reader, a partial final tile and a complete 2,048-row block. The two controlled rows have 64 and 65 equal-magnitude peaks after normalization, exercising the last valid count and the overflow fallback. Every projection and each live residual must respond when inputs change.
 
 ### Wide prompt precision with constant decode settings
 
