@@ -103,6 +103,69 @@ static void test_shared_window() {
     }
 }
 
+// Compare every column to a scalar mask as a long prompt wraps and
+// fragments. A sequence may share cells and a slice may reorder columns.
+static void test_prompt_masks(int window, ggml_type type, bool sliced) {
+    constexpr int width = 256;
+    constexpr int batch = 64;
+    std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+    init_model(*model, 1);
+    const auto swa = window ? LLAMA_SWA_TYPE_STANDARD : LLAMA_SWA_TYPE_NONE;
+    llama_kv_cache cache(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+            false, false, true, width, 2, window, swa, nullptr, nullptr, nullptr, nullptr);
+    ggml_context_ptr ctx(ggml_init({ 4096, nullptr, true }));
+    llm_attn_mask mask;
+    mask.n_kv = width;
+    mask.raw = ggml_new_tensor_2d(ctx.get(), type, width, batch);
+    if (sliced) {
+        mask.rows = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, width, 1);
+    }
+    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), ggml_backend_cpu_buffer_type()));
+    GGML_ASSERT(buf);
+
+    llama_seq_id seq = 0;
+    std::vector<llama_pos> pos(batch), at(width, -1);
+    std::vector<llama_seq_id *> ids(batch, &seq);
+    std::vector<int32_t> counts(batch, 1);
+    llama_ubatch ub = {};
+    ub.n_tokens = ub.n_seq_tokens = batch;
+    ub.n_seqs   = ub.n_seqs_unq   = 1;
+    ub.n_pos      = 1;
+    ub.pos        = pos.data();
+    ub.n_seq_id   = counts.data();
+    ub.seq_id     = ids.data();
+    ub.seq_id_unq = &seq;
+    for (int step = 0; step < (window ? 10 : 4); ++step) {
+        std::iota(pos.begin(), pos.end(), step*batch);
+        const auto slot = cache.find_slot(ub, false);
+        GGML_ASSERT(!slot.empty());
+        cache.apply_ubatch(slot, ub);
+        for (int i = 0; i < batch; ++i) {
+            at[slot.idxs[0][i]] = pos[i];
+        }
+        cache.seq_cp(0, 1, pos[0], pos[0] + 12);
+        // Dense rows first, a hole shared with another sequence, then
+        // enough gaps to force the scalar fallback. Include a dense wrap.
+        const int holes = step == (window ? 7 : 2) ? 15 : (step == 1 ? 1 : 0);
+        for (int i = 3; i <= 3*holes; i += 3) {
+            GGML_ASSERT(cache.seq_rm(0, pos[i], pos[i] + 1));
+            at[slot.idxs[0][i]] = -1;
+        }
+        cache.set_input_attn_mask(mask, &ub, true);
+        const auto * rows = sliced ? static_cast<const int32_t *>(mask.rows->data) : nullptr;
+        for (int i = 0; i < batch; ++i) {
+            for (int j = 0; j < width; ++j) {
+                const int c = rows ? rows[j] : j;
+                const int p = c < 0 ? -1 : at.at(c);
+                const bool keep = p >= 0 && p <= pos[i] && (!window || pos[i] - p < window);
+                const float expected = keep ? 0.0f : -std::numeric_limits<float>::infinity();
+                GGML_ASSERT(ggml_get_f32_1d(mask.raw, i*width + j) == expected);
+            }
+        }
+        GGML_ASSERT(cache.seq_rm(1, -1, -1));
+    }
+}
+
 // Exercise the public cache constructors with an interleaved pattern.
 static void test_rolling_storage() {
     std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
@@ -205,6 +268,12 @@ int main() {
 
     llama_backend_init();
     test_shared_window();
+    for (auto type : { GGML_TYPE_F16, GGML_TYPE_F32 }) {
+        for (bool sliced : { false, true }) {
+            test_prompt_masks(0, type, sliced);
+            test_prompt_masks(128, type, sliced);
+        }
+    }
     test_rolling_storage();
 
     {

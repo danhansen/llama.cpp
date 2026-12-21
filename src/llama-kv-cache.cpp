@@ -1713,6 +1713,76 @@ struct args_set_input_attn_mask {
     bool block_uniform;
 };
 
+// A long prompt usually occupies one run of cells, or two when a rolling
+// cache wraps. Discover those runs once in mask column order. Intersecting
+// each with the query's visible positions avoids a per-cell membership and
+// position lookup for every token. Bail out before writing on fragmented
+// batches so the regular path can handle them unchanged.
+template<typename T>
+static bool try_fill_prompt_mask(const args_set_input_attn_mask & args, int64_t stream, T * data, T keep, T drop) {
+    if (args.n_tps < 64 || args.n_kv < 256 || args.block_uniform) {
+        return false;
+    }
+    const bool window = args.swa_type == LLAMA_SWA_TYPE_STANDARD;
+    if (args.swa_type != LLAMA_SWA_TYPE_NONE && (!window || !args.n_swa || args.n_swa > INT32_MAX)) {
+        return false;
+    }
+
+    const auto * ubatch = args.ubatch;
+    const int64_t first = stream*args.n_tps;
+    const auto seq = ubatch->seq_id[first][0];
+    for (int64_t i = first; i < first + args.n_tps; ++i) {
+        if (ubatch->seq_id[i][0] != seq || ubatch->pos[i] < 0) {
+            return false;
+        }
+    }
+
+    struct run {
+        int64_t column, pos, length;
+    };
+    run runs[8];
+    size_t count = 0;
+    const auto & cells = args.v_cells.at(args.seq_to_stream[seq]);
+    const int32_t * rows = args.rows ? args.rows + stream*args.n_kv : nullptr;
+    for (int64_t c = 0; c < args.n_kv; ++c) {
+        const int64_t j = rows ? rows[c] : c;
+        if (j < 0 || cells.is_empty(j) || !cells.seq_has(j, seq)) {
+            continue;
+        }
+        const llama_pos pos = cells.pos_get(j);
+        if (count > 0) {
+            auto & last = runs[count - 1];
+            if (last.column + last.length == c && last.pos + last.length == pos) {
+                ++last.length;
+                continue;
+            }
+        }
+        if (count == sizeof(runs)/sizeof(runs[0])) {
+            return false;
+        }
+        runs[count++] = { c, pos, 1 };
+    }
+
+    for (int64_t i = first; i < first + args.n_tps; ++i) {
+        T * row = data + i*args.n_kv;
+        const int64_t end = int64_t(ubatch->pos[i]) + 1;
+        const int64_t beg = window ? end - args.n_swa : 0;
+        int64_t next = 0;
+        for (size_t r = 0; r < count; ++r) {
+            const auto & part = runs[r];
+            const int64_t lo = std::max<int64_t>(0, beg - part.pos);
+            const int64_t hi = std::min(part.length, end - part.pos);
+            if (lo < hi) {
+                std::fill(row + next, row + part.column + lo, drop);
+                next = part.column + hi;
+                std::fill(row + part.column + lo, row + next, keep);
+            }
+        }
+        std::fill(row + next, row + args.n_kv, drop);
+    }
+    return true;
+}
+
 template<typename T, bool causal, bool swa, bool is_2d, bool alibi>
 static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * data) {
   //const auto & hparams = args.hparams;
@@ -1749,6 +1819,12 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
     }
 
     for (uint32_t s = 0; s < n_stream; ++s) {
+        if constexpr (causal && !is_2d && !alibi) {
+            if (try_fill_prompt_mask(args, s, data, mask_keep, mask_drop)) {
+                continue;
+            }
+        }
+
         // bookkeeping of the KQ mask cells that could change for other tokens of the same sequence
         std::unordered_map<llama_seq_id, uint32_t>              seq_srct;
         std::unordered_map<llama_seq_id, std::vector<uint32_t>> seq_idxs;
