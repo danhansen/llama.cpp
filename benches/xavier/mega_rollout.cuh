@@ -15,7 +15,7 @@ static void rollout(pass p, int first, int sms, bool profile, cudaStream_t s, co
     layer weights[layers];
     gpu(cudaMemcpy(weights,p.net.weights,sizeof(weights),cudaMemcpyDeviceToHost));
     graph_owner graph(p,s,0,weights);
-    const approach paths[] = {{"tuned",nullptr,0,0,0,0,&graph},make_mega<3>("mega3",sms)};
+    const approach paths[] = {{"tuned",nullptr,0,0,0,0,&graph},make_mega<3,true>("mega3",sms)};
     std::vector<unsigned char> prefix(size_t(2)*layers*p.capacity*kv*sizeof(half));
     gpu(cudaMemcpy(prefix.data(),p.cache,prefix.size(),cudaMemcpyDeviceToHost));
 

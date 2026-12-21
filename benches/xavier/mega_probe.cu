@@ -133,9 +133,9 @@ struct approach {
     }
 };
 
-template<int R>
+template<int R, bool Single = false>
 static approach make_mega(const char * label, int sms) {
-    auto fn = mega_forward<threads_y,R>;
+    auto fn = mega_forward<threads_y,R,false,Single>;
     cudaFuncAttributes attrs{};
     gpu(cudaFuncGetAttributes(&attrs,fn));
     int blocks = 0;

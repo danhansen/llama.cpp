@@ -766,8 +766,13 @@ static __device__ __forceinline__ void step(pass p, int il) {
 #endif
 }
 
-template<int W, int R, bool Trace = false>
+template<int W, int R, bool Trace = false, bool Single = false>
 static __global__ void __launch_bounds__(32*W,R) mega_forward(pass p) {
+    // A direct pass needs only the two accumulator elements associated
+    // with the first column in each of its participating lanes.
+    if constexpr (Single) {
+        p.rows = 1;
+    }
     step<W,Trace,embed>(p,0);
 #pragma unroll 1
     for (int i = 0; i < layers; ++i) {
