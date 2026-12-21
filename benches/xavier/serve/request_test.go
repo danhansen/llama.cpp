@@ -17,7 +17,7 @@ func TestResponsesHistory(t *testing.T) {
       {"role":"user","content":"summarize"}
     ]`
 	for _, path := range []string{"/v1/responses", "/v1/responses/input_tokens"} {
-		raw, err := prepare([]byte(`{"model":"glimmer","input":`+input+`,"tools":null}`), "glimmer", path)
+		raw, err := prepare([]byte(`{"model":"glimmer","input":`+input+`,"tools":null}`), "glimmer", path, maxGenerated)
 		if err != nil {
 			t.Fatal(path, err)
 		}
@@ -42,8 +42,56 @@ func TestTextInput(t *testing.T) {
 		{"/v1/chat/completions", `"messages":[null]`},
 		{"/v1/chat/completions", `"messages":[{"role":"user","content":[{"type":"image_url"}]}]`},
 	} {
-		if _, err := prepare([]byte(`{"model":"glimmer",`+tc[1]+"}"), "glimmer", tc[0]); err == nil {
+		if _, err := prepare([]byte(`{"model":"glimmer",`+tc[1]+"}"), "glimmer", tc[0], maxGenerated); err == nil {
 			t.Fatal(tc)
+		}
+	}
+}
+
+func TestOutputLimits(t *testing.T) {
+	for _, endpoint := range []struct{ path, limit string }{
+		{"/v1/responses", "max_output_tokens"},
+		{"/v1/chat/completions", "max_completion_tokens"},
+		{"/v1/responses/input_tokens", ""},
+	} {
+		for _, tc := range []struct {
+			limits    string
+			max, want int
+		}{
+			{"", maxGenerated, 16384},
+			{"", 512, 512},
+			{`,"max_tokens":7`, 512, 7},
+			{`,"max_completion_tokens":9`, 512, 9},
+			{`,"max_output_tokens":512`, 512, 512},
+			{`,"max_tokens":31,"max_output_tokens":17,"max_completion_tokens":25`, 512, 17},
+			{`,"max_tokens":-1`, 512, 0},
+			{`,"max_tokens":"2"`, 512, 0},
+			{`,"max_completion_tokens":3.5`, 512, 0},
+			{`,"max_output_tokens":0`, 512, 0},
+			{`,"max_tokens":513,"max_completion_tokens":4`, 512, 0},
+			{`,"max_output_tokens":16385`, maxGenerated, 0},
+		} {
+			input := `"input":"hello"`
+			if endpoint.path == "/v1/chat/completions" {
+				input = `"messages":[{"role":"user","content":"hello"}]`
+			}
+			raw, err := prepare([]byte(`{"model":"glimmer",`+input+tc.limits+"}"), "glimmer", endpoint.path, tc.max)
+			if tc.want == 0 {
+				if err == nil {
+					t.Fatal("accepted invalid output limit", endpoint, tc)
+				}
+				continue
+			}
+			var got map[string]any
+			if err != nil || json.Unmarshal(raw, &got) != nil {
+				t.Fatal(endpoint, tc, err)
+			}
+			for _, k := range []string{"max_tokens", "max_output_tokens", "max_completion_tokens"} {
+				v, ok := got[k]
+				if ok != (k == endpoint.limit) || ok && v != float64(tc.want) {
+					t.Fatal(endpoint, tc, k, v)
+				}
+			}
 		}
 	}
 }

@@ -12,7 +12,10 @@ gateway omits Responses tools that have no matching function representation.
 The client still controls permissions. The model listing includes the Codex
 catalog and the OpenAI-style data list. The gateway rejects requests larger
 than 4 MiB, additional completions, media, unrecognized request options and
-client output limits above 16,384 tokens. Use a server-side generation cap too.
+client output limits above 16,384 tokens. Set `-max-output-tokens` to a lower
+positive limit if needed. Both generation routes default to the gateway limit
+and honor the smallest requested limit. This fork lets requests override
+the llama-server `--n-predict` default, so set the cap on the gateway itself.
 Four POST requests can be in flight. Use a single llama-server slot for a
 single-user Xavier.
 

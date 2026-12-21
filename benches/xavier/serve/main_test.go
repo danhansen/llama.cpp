@@ -17,7 +17,7 @@ import (
 
 func testGateway(h http.Handler) *gateway {
 	return &gateway{subnet: netip.MustParsePrefix("192.168.23.0/24"),
-		auth: []byte("Bearer test"), model: "glimmer", catalog: []byte(`{"models":[]}`), forward: h, slots: make(chan struct{}, 1)}
+		auth: []byte("Bearer test"), model: "glimmer", maxOutput: maxGenerated, catalog: []byte(`{"models":[]}`), forward: h, slots: make(chan struct{}, 1)}
 }
 func request(method, path, body string) *http.Request {
 	r := httptest.NewRequest(method, path, strings.NewReader(body))
@@ -109,7 +109,7 @@ func TestConversation(t *testing.T) {
 		{"/v1/responses", `{"model":"glimmer","stream":true,"input":[{"role":"developer","content":"Text only."},{"type":"message","role":"user","content":[{"type":"input_text","text":"run tests"}]},{"type":"function_call","name":"shell_command","arguments":"{}","call_id":"1"},{"type":"function_call_output","output":"done","call_id":"1"}],"tools":[{"type":"function","name":"shell_command"},{"type":"namespace","name":"extra"}],"include":[],"client_metadata":{"run":123}}`},
 		{"/v1/chat/completions", `{"model":"glimmer","messages":[{"role":"user","content":"hello"}],"tools":[{"type":"function","function":{"name":"f"}}]}`},
 	} {
-		raw, err := prepare([]byte(tc[1]), "glimmer", tc[0])
+		raw, err := prepare([]byte(tc[1]), "glimmer", tc[0], maxGenerated)
 		if err != nil {
 			t.Fatal(err)
 		}

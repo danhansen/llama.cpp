@@ -3,7 +3,6 @@ package main
 import (
 	"encoding/json"
 	"errors"
-	"strings"
 )
 
 // Only expose text inference. In particular, exclude llama.cpp extensions
@@ -63,7 +62,7 @@ func checkText(value any, depth int) bool {
 	return false
 }
 
-func prepare(raw []byte, model, path string) ([]byte, error) {
+func prepare(raw []byte, model, path string, maxOutput int) ([]byte, error) {
 	var in map[string]any
 	if json.Unmarshal(raw, &in) != nil || in == nil {
 		return nil, errors.New("invalid JSON object")
@@ -82,6 +81,7 @@ func prepare(raw []byte, model, path string) ([]byte, error) {
 	if _, ok := in["instructions"].(string); !ok && in["instructions"] != nil {
 		return nil, errors.New("text instructions required")
 	}
+	limit := maxOutput
 	for k, v := range in {
 		if k == input {
 			continue
@@ -96,9 +96,11 @@ func prepare(raw []byte, model, path string) ([]byte, error) {
 			}
 		case "max_tokens", "max_output_tokens", "max_completion_tokens":
 			n, ok := v.(float64)
-			if !ok || n < 1 || n > maxGenerated || n != float64(int(n)) {
+			if !ok || n < 1 || n > float64(maxOutput) || n != float64(int(n)) {
 				return nil, errors.New("output token limit outside allowed range")
 			}
+			limit = min(limit, int(n))
+			delete(in, k)
 		case "store", "include", "prompt_cache_key", "prompt_cache_retention", "client_metadata", "metadata",
 			"service_tier", "user", "safety_identifier", "truncation":
 			// A local stateless request has no account or remote response store.
@@ -131,10 +133,13 @@ func prepare(raw []byte, model, path string) ([]byte, error) {
 		// the function descriptors, including the client's own permissions.
 		in["tools"] = available
 	}
-	if !chat && strings.HasSuffix(path, "/responses") {
-		if _, ok := in["max_output_tokens"]; !ok {
-			in["max_output_tokens"] = maxGenerated
-		}
+	// The two endpoints recognize different aliases and precedence rules.
+	// Forward one unambiguous limit even when the client supplied none.
+	switch path {
+	case "/v1/chat/completions":
+		in["max_completion_tokens"] = limit
+	case "/v1/responses":
+		in["max_output_tokens"] = limit
 	}
 	out, err := json.Marshal(in)
 	if err != nil {

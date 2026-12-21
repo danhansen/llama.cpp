@@ -30,12 +30,13 @@ const maxRequest = 4 << 20
 const maxGenerated = 16384
 
 type gateway struct {
-	subnet  netip.Prefix
-	auth    []byte
-	model   string
-	catalog []byte
-	forward http.Handler
-	slots   chan struct{}
+	subnet    netip.Prefix
+	auth      []byte
+	model     string
+	maxOutput int
+	catalog   []byte
+	forward   http.Handler
+	slots     chan struct{}
 }
 
 func loadKey(path string) ([]byte, error) {
@@ -162,7 +163,7 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fail(w, 413, "Cannot read request within size limit")
 		return
 	}
-	payload, err := prepare(raw, g.model, r.URL.Path)
+	payload, err := prepare(raw, g.model, r.URL.Path, g.maxOutput)
 	if err != nil {
 		fail(w, 400, err.Error())
 		return
@@ -182,7 +183,11 @@ func serve() error {
 	key := flag.String("key", "", "TLS private key file")
 	cert := flag.String("cert", "", "server certificate file")
 	catalog := flag.String("catalog", "", "Codex catalog with a single model")
+	maxOutput := flag.Int("max-output-tokens", maxGenerated, "default and maximum generated tokens per request")
 	flag.Parse()
+	if *maxOutput < 1 || *maxOutput > maxGenerated {
+		return errors.New("max-output-tokens must be between 1 and 16384")
+	}
 	subnet, err := route(*listen, *lan)
 	if err != nil {
 		return err
@@ -213,7 +218,10 @@ func serve() error {
 	if err != nil {
 		return err
 	}
-	g := &gateway{subnet: subnet, auth: auth, model: name, catalog: data, forward: unixBackend(*socket), slots: make(chan struct{}, 4)}
+	g := &gateway{
+		subnet: subnet, auth: auth, model: name, catalog: data,
+		maxOutput: *maxOutput, forward: unixBackend(*socket), slots: make(chan struct{}, 4),
+	}
 	server := &http.Server{
 		Addr: *listen, Handler: g,
 		ReadHeaderTimeout: 8 * time.Second, ReadTimeout: 60 * time.Second,
