@@ -131,14 +131,16 @@ class Preset(unittest.TestCase):
     @patch.object(settings.subprocess, "run")
     def test_dla_provider(self, run):
         server = Path("/opt/xavier/bin/llama-server")
-        good = b"SM72 provider: glimmer-dla-v1\n"
-        for message, status in [(b"", 0), (good, 1), (good.replace(b"v1", b"v12"), 0)]:
+        good = b"CUDA graph provider: glimmer-dla-v1\n"
+        for message, status in [(b"", 0), (good, 1), (good.replace(b"v1", b"v12"), 0),
+                                (b"warning: " + good, 0), (good.replace(b"CUDA", b"CPU"), 0)]:
             run.return_value = SimpleNamespace(stdout=message, returncode=status)
             with self.assertRaisesRegex(ValueError, "LLAMA_XAVIER_DLA"):
                 settings.verify_provider(server)
-        run.return_value = SimpleNamespace(stdout=good, returncode=0)
+        run.return_value = SimpleNamespace(stdout=good + b"Available devices:\n  CUDA0: Xavier\n", returncode=0)
         settings.verify_provider(server)
-        self.assertEqual(run.call_args.args[0], [str(server), "--list-devices"])
+        self.assertEqual(run.call_args.args[0], [str(server), "--log-disable", "--list-devices"])
+        self.assertEqual(run.call_args.kwargs["stderr"], settings.subprocess.PIPE)
         run.side_effect = settings.subprocess.TimeoutExpired("probe", 60)
         with self.assertRaisesRegex(ValueError, "Timeout"):
             settings.verify_provider(server)

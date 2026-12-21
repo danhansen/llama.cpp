@@ -37,7 +37,7 @@ cmake --build build-dla -j 4 --target llama-server llama-bench
 build-dla/bin/llama-server --list-devices
 ```
 
-The expected capability line is `SM72 provider: glimmer-dla-v1`. Use a clean build directory when changing the UAPI, archives or compiler. The provider compiles separately from the CUDA kernels that use fast math. Keep the provider's divisions precise. Setting `NVTX_INCLUDE` to the directory containing `nvtx3` at configure time adds scheduling ranges.
+The expected capability line is `CUDA graph provider: glimmer-dla-v1`. This is part of the device listing even with `--log-disable`. Use a clean build directory when changing the UAPI, archives or compiler. The provider compiles separately from the CUDA kernels that use fast math. Keep the provider's divisions precise. Setting `NVTX_INCLUDE` to the directory containing `nvtx3` at configure time adds scheduling ranges.
 
 ## Supply an existing bank
 

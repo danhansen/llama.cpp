@@ -525,12 +525,6 @@ static ggml_cuda_device_info ggml_cuda_init() {
         info.default_tensor_split[id] /= total_vram;
     }
 
-#if defined(GGML_CUDA_SM72_PROVIDER)
-    if (sm72_provider_available(info)) {
-        GGML_LOG_INFO("SM72 provider: %s\n", sm72_provider_name());
-    }
-#endif
-
     // configure logging to stdout
     // CUBLAS_CHECK(cublasLoggerConfigure(1, 1, 0, nullptr));
 
@@ -4984,6 +4978,11 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
 
     {
         const auto & info = ggml_cuda_info();
+    #if defined(GGML_CUDA_SM72_PROVIDER)
+        if (sm72_provider_available(info)) {
+            features.push_back({ "GRAPH_PROVIDER", sm72_provider_name() });
+        }
+    #endif
         bool has_fp8 = false;
         bool has_fp4 = false;
         for (int id = 0; id < info.device_count; ++id) {

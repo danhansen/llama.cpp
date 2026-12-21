@@ -201,11 +201,11 @@ def sha256(path):
 def verify_provider(server):
     """Ask the actual server/backend pair before hashing or loading a model."""
     try:
-        result = subprocess.run([str(server), "--list-devices"], stdin=subprocess.DEVNULL,
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
+        result = subprocess.run([str(server), "--log-disable", "--list-devices"], stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
     except subprocess.TimeoutExpired as exc:
         raise ValueError("Timeout checking CUDA device support") from exc
-    if result.returncode or b"SM72 provider: glimmer-dla-v1" not in result.stdout.splitlines():
+    if result.returncode or b"CUDA graph provider: glimmer-dla-v1" not in result.stdout.splitlines():
         raise ValueError("DLA requires one SM72 GPU and a server built with -DLLAMA_XAVIER_DLA=ON")
 
 

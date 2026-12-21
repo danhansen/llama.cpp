@@ -18,6 +18,7 @@
 #include <climits>
 #include <cmath>
 #include <cstdarg>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <list>
@@ -1176,6 +1177,20 @@ void common_print_available_devices() {
         auto * dev = ggml_backend_dev_get(i);
         if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
             devices.push_back(dev);
+        }
+    }
+    // An optional graph provider belongs to the loaded backend. Report it
+    // once in the command output, independent of startup logging or verbosity.
+    for (size_t i = 0; i < ggml_backend_reg_count(); ++i) {
+        auto * reg = ggml_backend_reg_get(i);
+        auto * features = (ggml_backend_get_features_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_get_features");
+        if (!features) {
+            continue;
+        }
+        for (auto * f = features(reg); f && f->name; ++f) {
+            if (std::strcmp(f->name, "GRAPH_PROVIDER") == 0 && f->value && *f->value) {
+                printf("%s graph provider: %s\n", ggml_backend_reg_name(reg), f->value);
+            }
         }
     }
     printf("Available devices:\n");
