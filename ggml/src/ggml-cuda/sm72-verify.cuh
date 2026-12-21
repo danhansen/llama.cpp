@@ -100,7 +100,7 @@ static __device__ __forceinline__ void sm72_q4_accumulate(
 
 // Mode 0 accumulates one table at a time within a block of 256 weights.
 // Mode 1 alternates operands. Mode 2 uses two sibling warps per tile.
-template<int Warps, int Residency, int Mode>
+template<int Warps, int Residency, int Mode, bool Single = false>
 static __global__ void __launch_bounds__(32*Warps, Residency) sm72_pair_q4(
         const uint4 * __restrict__ up, const uint4 * __restrict__ gate,
         const sm72_dense_inputs * __restrict__ x, float * __restrict__ y,
@@ -109,6 +109,9 @@ static __global__ void __launch_bounds__(32*Warps, Residency) sm72_pair_q4(
     static_assert(Warps % 2 == 0 && Mode >= 0 && Mode <= 2);
     const int lane = threadIdx.x, warp = threadIdx.y;
     const int g = lane/4, p = lane%4;
+    if constexpr (Single) {
+        n = 1;
+    }
     constexpr bool siblings = Mode == 2;
     constexpr int matrices = siblings ? 1 : 2;
     const int tile = (blockIdx.x*Warps + warp)/(siblings ? 2 : 1);

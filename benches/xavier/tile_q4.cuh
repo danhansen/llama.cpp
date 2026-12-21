@@ -48,12 +48,15 @@ static __global__ void sm72_t_prepare(const block_q4_K * __restrict__ w, uint4 *
 #endif
 }
 
-template<int Warps,int Residency,int Bits,int Convert,int Stripe,int Order,int Preload>
+template<int Warps,int Residency,int Bits,int Convert,int Stripe,int Order,int Preload,bool Single=false>
 static __global__ void __launch_bounds__(32*Warps,Residency) sm72_tile_q4(
         const block_q4_K * __restrict__ w, const uint4 * __restrict__ table,
         const sm72_dense_inputs * __restrict__ x, float * __restrict__ y, int blocks,int m,int n) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 720
     const int lane=threadIdx.x,g=lane/4,p=lane%4;
+    if constexpr (Single) {
+        n = 1;
+    }
     const int tile=blockIdx.x*Warps+threadIdx.y, row=tile*16;
     if(row>=m) return;
     constexpr int size=sm72_t_size<Bits>::words;

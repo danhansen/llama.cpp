@@ -54,13 +54,15 @@ static __global__ void mega_transform(float * x, int n, float scale, float cap) 
     }
 }
 
+template<bool Single = false>
 static void tuned(pass p, const layer * weights, cudaStream_t s) {
+    require(!Single || p.rows == 1,"one-column graph");
     auto * t = p.tmp;
     const auto mat = [&](const uint4 * a, float * y, int m, int k) {
         // The full mask=15 specialization never loads the unpacked
         // source. Use a valid, sufficiently large backing range for the
         // address expressions shared with partially packed templates.
-        sm72_tile_q4<4,5,15,1,1,0,-1><<<m/64,dim3(32,4),0,s>>>(
+        sm72_tile_q4<4,5,15,1,1,0,-1,Single><<<m/64,dim3(32,4),0,s>>>(
                 p.net.embedding,a,t->packed,y,k/256,m,p.rows);
     };
     const auto small = [&](const uint4 * a, float * y) {
@@ -81,7 +83,7 @@ static void tuned(pass p, const layer * weights, cudaStream_t s) {
         submit<threads_y,pack_attention>(p,i,s);
         mat(w.out,t->projected,hidden,channels);
         submit<threads_y,prepare_ffn>(p,i,s);
-        sm72_pair_q4<2,6,0><<<expanded/32,dim3(32,2),0,s>>>(
+        sm72_pair_q4<2,6,0,Single><<<expanded/32,dim3(32,2),0,s>>>(
                 w.up,w.ffn_gate,t->packed,t->ff,hidden/256,expanded,p.rows);
         submit<threads_y,pack_ffn>(p,i,s);
         mat(w.down,t->projected,hidden,expanded);
@@ -98,7 +100,11 @@ struct graph_owner {
     cudaGraphExec_t exec;
     graph_owner(pass p, cudaStream_t s, int grid = 0, const layer * weights = nullptr) {
         gpu(cudaStreamBeginCapture(s,cudaStreamCaptureModeThreadLocal));
-        if (weights) {
+        if (weights && p.output) {
+            // Use the same static column count as the cooperative decode
+            // path. The independent host loop keeps the generic dispatch.
+            tuned<true>(p,weights,s);
+        } else if (weights) {
             tuned(p,weights,s);
         } else {
             forward<threads_y>(p,s,grid);
