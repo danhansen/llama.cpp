@@ -213,6 +213,14 @@ add_compile_options(
 # 3rd-party
 #
 
+option(LLAMA_XAVIER_DLA "llama: build the optional Xavier DLA text provider" OFF)
+if (LLAMA_XAVIER_DLA)
+    if (NOT GGML_CUDA OR LLAMA_USE_SYSTEM_GGML OR TARGET ggml)
+        message(FATAL_ERROR "LLAMA_XAVIER_DLA needs the in-tree backend with -DGGML_CUDA=ON")
+    endif()
+    enable_language(CUDA)
+endif()
+
 if (LLAMA_USE_SYSTEM_GGML)
     message(STATUS "Using system-provided libggml, skipping ggml build")
     find_package(ggml REQUIRED)
@@ -224,6 +232,10 @@ if (NOT TARGET ggml AND NOT LLAMA_USE_SYSTEM_GGML)
     set(GGML_BUILD_COMMIT ${LLAMA_BUILD_COMMIT})
     add_subdirectory(ggml)
     # ... otherwise assume ggml is added by a parent CMakeLists.txt
+endif()
+
+if (LLAMA_XAVIER_DLA)
+    add_subdirectory(benches/xavier/native)
 endif()
 
 #

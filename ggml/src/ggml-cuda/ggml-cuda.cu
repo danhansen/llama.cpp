@@ -3634,6 +3634,10 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     if (ggml_cuda_info().device_count == 1 && ggml_cuda_info().devices[cuda_ctx->device].cc == 720 &&
             sm72_can_submit(cuda_ctx->stream())) {
         external_plan = sm72_provider_start(cgraph, cuda_ctx->stream());
+        if (external_plan < 0) {
+            cuda_ctx->convert_scratch_clear();
+            return GGML_STATUS_FAILED;
+        }
     }
 #endif
     GGML_UNUSED(external_plan);
