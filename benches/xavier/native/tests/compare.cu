@@ -1,7 +1,8 @@
 // Independent CUDA stream benchmark for two T194 engines. Compare scheduling
 // choices with the same one-producer, one-consumer launch geometry.
 #include "fixture.cuh"
-#include "submitter.h"
+#include "dla_submitter.hpp"
+using xavier_dla::Submitter;
 #include <cudla.h>
 #include <cuda_runtime_api.h>
 #if __has_include(<cuda_profiler_api.h>)

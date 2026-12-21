@@ -15,6 +15,7 @@ mkdir -p out
 nvcc=${NVCC:-$cuda/bin/nvcc}
 flags=(-std=c++17 -arch=sm_72 -O3 -ccbin "${CUDAHOSTCXX:-g++}" -Iinclude)
 if [[ -n ${NVTX_INCLUDE:-} ]]; then flags+=(-DDLA_NVTX -I"$NVTX_INCLUDE"); fi
+"$nvcc" "${flags[@]}" tests/slices.cu -o out/slices
 "$nvcc" "${flags[@]}" -I"$uapi" -c backend/platform.cu -o out/platform.o
 libs=(out/platform.o "$DLA_RUST_LIB" "-L$cuda/lib64/stubs" -lcuda -ldl -lpthread -lm)
 "$nvcc" "${flags[@]}" tests/check.cu "${libs[@]}" -o out/check
