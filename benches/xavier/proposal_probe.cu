@@ -41,6 +41,7 @@ struct study {
     cudaStream_t stream;
     float * input = nullptr;
     float * fetched = nullptr;
+    summary * sums = nullptr;
     transition * choices = nullptr;
     normalizer * norms = nullptr;
     row * output = nullptr;
@@ -59,6 +60,7 @@ struct study {
         CUDA_TRY(cudaMalloc(&input, n*sizeof(float)));
         CUDA_TRY(cudaMalloc(&choices, slots*K*K*sizeof(transition)));
         CUDA_TRY(cudaMalloc(&norms, slots*K*sizeof(normalizer)));
+        CUDA_TRY(cudaMalloc(&sums, slots*K*sizeof(summary)));
         CUDA_TRY(cudaMalloc(&output, slots*sizeof(row)));
         CUDA_TRY(cudaMallocHost(&fetched, n*sizeof(float)));
         CUDA_TRY(cudaMallocHost(&result, slots*sizeof(row)));
@@ -66,6 +68,7 @@ struct study {
     ~study() {
         cudaFreeHost(result);
         cudaFreeHost(fetched);
+        cudaFree(sums);
         cudaFree(choices);
         cudaFree(norms);
         cudaFree(output);
@@ -127,11 +130,15 @@ struct study {
         if (method >= 2) {
             if (method == 2) {
                 proposal_select<K, slots><<<1, slots*K, 0, stream>>>(input, stride, rows, anchor, vocab, limit, temperature, bias, output);
-            } else {
+            } else if (method == 3) {
                 proposal_prepare<K><<<((rows-1)*K*K+127)/128,128,0,stream>>>(input, stride, rows, vocab, temperature,
                                                                              choices, norms);
                 CUDA_TRY(cudaGetLastError());
                 proposal_walk<K><<<1,32,0,stream>>>(choices, norms, rows, anchor, limit, bias, output);
+            } else {
+                proposal_terms<K><<<((rows-1)*K*K+127)/128,128,0,stream>>>(input, stride, rows, vocab, temperature, sums);
+                CUDA_TRY(cudaGetLastError());
+                proposal_shared<K><<<1,256,0,stream>>>(input, stride, sums, rows, anchor, limit, temperature, bias, output);
             }
             CUDA_TRY(cudaGetLastError());
             CUDA_TRY(cudaMemcpyAsync(result, output, rows*sizeof(row), cudaMemcpyDeviceToHost, stream));
@@ -180,6 +187,8 @@ struct study {
                 check(i);
                 run(3);
                 check(i);
+                run(4);
+                check(i);
             }
         }
         rows = slots;
@@ -188,8 +197,8 @@ struct study {
         for (int leaves : {1, 4, 12, 16}) {
             limit = leaves;
             fill(0);
-            const char * names[] = {"host", "compact", "device", "warp"};
-            for (int method : {0,1,2,3}) {
+            const char * names[] = {"host", "compact", "device", "warp", "shared"};
+            for (int method : {0,1,2,3,4}) {
                 for (int i=0; i<5; ++i) {
                     run(method);
                     check(0);
