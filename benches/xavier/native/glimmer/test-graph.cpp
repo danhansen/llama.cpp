@@ -1,0 +1,122 @@
+#include "graph.h"
+#include "layout.h"
+
+#include <array>
+#include <cassert>
+#include <cstdio>
+#include <string>
+#include <vector>
+
+using namespace xavier_dla;
+
+static void init(ggml_tensor & t, ggml_type type, int k, int n, void * data) {
+    t.type  = type;
+    t.data  = data;
+    t.ne[0] = k;
+    t.ne[1] = n;
+    t.ne[2] = t.ne[3] = 1;
+    t.nb[0]           = ggml_type_size(type);
+    t.nb[1]           = ggml_row_size(type, k);
+    t.nb[2] = t.nb[3] = t.nb[1] * n;
+}
+
+template <typename S> int check_shape() {
+    constexpr int N = S::blocks * 5;
+
+    struct Node {
+        ggml_tensor w{}, x{}, y{};
+        alignas(16) char data[16];
+    };
+
+    std::vector<Node> nodes(N + 1);
+    auto              build = [&](int n, bool reverse = false) {
+        for (int i = 0; i < N; ++i) {
+            auto &       p       = nodes[i];
+            const int    j       = i % 5;
+            const char * names[] = { "attn_q", "attn_gate", "ffn_up", "ffn_gate", "ffn_down" };
+            const int    a       = j == 4 ? S::intermediate : S::hidden;
+            const int    b       = j < 2 ? S::attention : (j == 4 ? S::hidden : S::intermediate);
+            init(p.w, GGML_TYPE_Q4_K, a, b, p.data);
+            init(p.x, GGML_TYPE_F32, a, n, p.data);
+            init(p.y, GGML_TYPE_F32, b, n, p.data);
+            std::snprintf(p.w.name, sizeof p.w.name, "blk.%d.%s.weight", i / 5,
+                                       names[reverse && (j == 2 || j == 3) ? 5 - j : j]);
+            p.y.op     = GGML_OP_MUL_MAT;
+            p.y.src[0] = &p.w;
+            p.y.src[1] = (j == 1 || j == 3) ? &nodes[i - 1].x : &p.x;
+        }
+    };
+    int  cases = 0;
+    auto test  = [&](bool expected, int size = S::blocks * 5) {
+        int  reads = 0;
+        bool valid = matches_graph<S>(size, [&](int i) {
+            ++reads;
+            return &nodes.at(i).y;
+        });
+        assert(valid == expected);
+        ++cases;
+        return reads;
+    };
+    build(S::batch, true);
+    test(true);
+    build(S::batch);
+    test(true);
+    test(false, N - 1);
+    for (int n : { 1, 3, 8, 16, 31, 32, 64, 127, 128, 256, 512, 1024, 1536, 2047, 2049, 4096 }) {
+        if (n == S::batch) {
+            continue;
+        }
+        build(n);
+        int reads = test(false);
+        assert(n > S::batch || reads == 1);
+    }
+    build(S::batch);
+    nodes[N].y = nodes[0].y;
+    test(false, N + 1);
+    for (int i = 0; i < N; i++) {
+        auto & p  = nodes[i];
+        p.x.ne[1] = p.y.ne[1] = 1;
+        test(false);
+        build(S::batch);
+        p.w.type = GGML_TYPE_Q6_K;
+        test(false);
+        build(S::batch);
+        p.y.data = nullptr;
+        test(false);
+        build(S::batch);
+        p.y.src[0] = nullptr;
+        test(false);
+        build(S::batch);
+        p.y.nb[1] += 4;
+        test(false);
+        build(S::batch);
+        p.w.ne[2] = 2;
+        test(false);
+        build(S::batch);
+        p.w.name[0] = 'x';
+        test(false);
+        build(S::batch);
+        if (i % 5 == 1 || i % 5 == 3) {
+            p.y.src[1] = &p.x;
+            test(false);
+            build(S::batch);
+        }
+        test(true);
+    }
+    return cases;
+}
+
+struct Tiny {
+    static constexpr int blocks = 3, hidden = 1024, intermediate = 1536, attention = 512, batch = 256;
+};
+
+int main() {
+    assert(block_id("blk.0.head", ".head", 1) == 0);
+    assert(block_id("blk.50.head", ".head", 51) == 50);
+    for (auto name :
+         { "blk..head", "blk.00.head", "blk.-1.head", "blk.51.head", "blk.50000000000000000000.head", "blk.3.head." }) {
+        assert(block_id(name, ".head", 51) == -1);
+    }
+    int n = check_shape<glimmer::Layout>() + check_shape<Tiny>();
+    std::printf("%d graph cases passed\n", n);
+}
