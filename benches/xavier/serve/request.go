@@ -1,8 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
+	"unicode/utf8"
 )
 
 // Only expose text inference. In particular, exclude llama.cpp extensions
@@ -62,9 +65,24 @@ func checkText(value any, depth int) bool {
 	return false
 }
 
+func boundedCount(v any, max int) (int, bool) {
+	number, ok := v.(json.Number)
+	if !ok {
+		return 0, false
+	}
+	n, err := number.Float64()
+	if err != nil || n < 1 || n > float64(max) || n != float64(int(n)) {
+		return 0, false
+	}
+	return int(n), true
+}
+
 func prepare(raw []byte, model, path string, maxOutput int) ([]byte, error) {
 	var in map[string]any
-	if json.Unmarshal(raw, &in) != nil || in == nil {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	// Preserve integers in tool and response schemas beyond float64 precision.
+	dec.UseNumber()
+	if !utf8.Valid(raw) || dec.Decode(&in) != nil || in == nil || dec.Decode(new(json.RawMessage)) != io.EOF {
 		return nil, errors.New("invalid JSON object")
 	}
 	if in["model"] != model {
@@ -91,15 +109,16 @@ func prepare(raw []byte, model, path string, maxOutput int) ([]byte, error) {
 			"temperature", "top_p", "seed", "stop", "presence_penalty", "frequency_penalty",
 			"reasoning", "reasoning_effort", "instructions", "response_format", "text":
 		case "n":
-			if v != float64(1) {
+			if _, ok := boundedCount(v, 1); !ok {
 				return nil, errors.New("only one completion supported")
 			}
+			in[k] = 1
 		case "max_tokens", "max_output_tokens", "max_completion_tokens":
-			n, ok := v.(float64)
-			if !ok || n < 1 || n > float64(maxOutput) || n != float64(int(n)) {
+			n, ok := boundedCount(v, maxOutput)
+			if !ok {
 				return nil, errors.New("output token limit outside allowed range")
 			}
-			limit = min(limit, int(n))
+			limit = min(limit, n)
 			delete(in, k)
 		case "store", "include", "prompt_cache_key", "prompt_cache_retention", "client_metadata", "metadata",
 			"service_tier", "user", "safety_identifier", "truncation":

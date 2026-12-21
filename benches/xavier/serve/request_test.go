@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"reflect"
 	"testing"
@@ -92,6 +93,26 @@ func TestOutputLimits(t *testing.T) {
 					t.Fatal(endpoint, tc, k, v)
 				}
 			}
+		}
+	}
+}
+
+func TestRequestFidelity(t *testing.T) {
+	// A schema enum can include an integer that is not representable in a float64.
+	const request = `{"model":"glimmer","input":"x","n":1.0,"max_tokens":1e2,"tools":[{"type":"function","name":"test","parameters":{"type":"object","properties":{"id":{"type":"integer","enum":[9007199254740993]}}}}]}`
+	raw, err := prepare([]byte(request+"\n"), "glimmer", "/v1/responses", maxGenerated)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(raw, []byte(`"enum":[9007199254740993]`)) || !bytes.Contains(raw, []byte(`"max_output_tokens":100`)) {
+		t.Error("numeric field changed")
+	}
+	for _, bad := range []string{
+		request + `{}`, request + `null`, request + " trailing",
+		`{"model":"glimmer","input":"` + "\xff" + `"}`,
+	} {
+		if _, err := prepare([]byte(bad), "glimmer", "/v1/responses", maxGenerated); err == nil {
+			t.Error("accepted malformed JSON text")
 		}
 	}
 }
