@@ -217,6 +217,52 @@ static void compare(const result & actual, const result & expected) {
     require(same && actual.ids==expected.ids,"output mismatch");
 }
 
+// Separate diagnostic launch, never timed as a candidate. These are
+// per-warp GPU timestamps. They locate the slowest stages and imbalance.
+// They include instrumentation and cannot be charged to an unmarked run.
+static void trace_stages(pass p, int sms, cudaStream_t s, const result & expected,
+                         const std::vector<unsigned char> & prefix) {
+    const auto fn = mega_forward<threads_y,3,true>;
+    constexpr int stages = layers*10+4;
+    int blocks = 0;
+    gpu(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks,fn,32*threads_y,0));
+    cudaFuncAttributes attr{};
+    gpu(cudaFuncGetAttributes(&attr,fn));
+    require(blocks > 0,"trace grid");
+    const int warps = blocks*sms*threads_y;
+    allocations store;
+    std::vector<ulonglong2> clocks(warps*stages);
+    p.trace = store.reserve<ulonglong2>(clocks.size());
+    gpu(cudaMemsetAsync(p.trace,0,clocks.size()*sizeof(ulonglong2),s));
+    gpu(cudaMemcpyAsync(p.cache,prefix.data(),prefix.size(),cudaMemcpyHostToDevice,s));
+    gpu(cudaMemsetAsync(p.tmp,0,sizeof(scratch),s));
+    gpu(cudaMemsetAsync(p.tmp->logits,0xff,sizeof(p.tmp->logits),s));
+    void * args[] = {&p};
+    gpu(cudaLaunchCooperativeKernel(reinterpret_cast<const void *>(fn),dim3(blocks*sms),
+                                   dim3(32,threads_y),args,0,s));
+    gpu(cudaStreamSynchronize(s));
+    compare(read_back(p,prefix),expected);
+    gpu(cudaMemcpy(clocks.data(),p.trace,clocks.size()*sizeof(ulonglong2),cudaMemcpyDeviceToHost));
+    fprintf(stderr,"diagnostic rows=%d warps=%d registers=%d local=%zu\n",
+            p.rows,warps,attr.numRegs,attr.localSizeBytes);
+    const auto zero = std::min_element(clocks.begin(),clocks.end(),[](ulonglong2 a, ulonglong2 b) {
+        return a.x < b.x;
+    })->x;
+    for (int i = 0; i < stages; ++i) {
+        unsigned long long first = ~0ull, last = 0, active = 0, longest = 0;
+        for (int j = 0; j < warps; ++j) {
+            const auto v = clocks[i*warps+j];
+            require(v.x && v.y >= v.x,"timestamps");
+            first = std::min(first,v.x);
+            last = std::max(last,v.y);
+            active += v.y-v.x;
+            longest = std::max(longest,v.y-v.x);
+        }
+        fprintf(stderr,"stage,%d,%d,%llu,%llu,%llu,%llu\n",
+                p.rows,i,first-zero,last-zero,active/warps,longest);
+    }
+}
+
 static void study(pass p, int sms, bool profile, cudaStream_t s, const std::string & output) {
     layer weights[layers];
     gpu(cudaMemcpy(weights,p.net.weights,sizeof(weights),cudaMemcpyDeviceToHost));
@@ -306,6 +352,9 @@ static void study(pass p, int sms, bool profile, cudaStream_t s, const std::stri
                e[rounds/2],w[rounds/2],w[0],w[rounds*9/10]);
     }
     fflush(stdout);
+    if (profile) {
+        trace_stages(p,sms,s,expected,prefix);
+    }
     gpu(cudaMemcpy(p.cache,prefix.data(),prefix.size(),cudaMemcpyHostToDevice));
     gpu(cudaFreeHost(sample));
     gpu(cudaEventDestroy(start));

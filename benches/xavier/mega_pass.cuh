@@ -68,6 +68,7 @@ struct pass {
     int position;            // committed prefix length
     int capacity;
     int rows;
+    ulonglong2 * trace = nullptr;
 };
 
 enum stage {
@@ -417,35 +418,48 @@ static inline void forward(pass p, cudaStream_t stream, int grid = 0) {
     submit<W,choose>(p,layers,stream,grid);
 }
 
-template<int W, stage S>
+template<int W, bool Trace, stage S>
 static __device__ __forceinline__ void step(pass p, int il) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 720
+    constexpr int slot = S >= prepare_head ? layers*10+int(S)-10 : int(S);
+    const int index = (slot + ((S > embed && S < prepare_head) ? il*10 : 0))*warps() + warp_id();
+    unsigned long long begin;
+    if constexpr (Trace) {
+        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(begin) :: "memory");
+    }
     execute<W,S>(p,il);
+    if constexpr (Trace) {
+        unsigned long long end;
+        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(end) :: "memory");
+        if (!lane_id()) {
+            p.trace[index] = make_ulonglong2(begin,end);
+        }
+    }
     if constexpr (S != choose) {
         cooperative_groups::this_grid().sync();
     }
 #endif
 }
 
-template<int W, int R>
+template<int W, int R, bool Trace = false>
 static __global__ void __launch_bounds__(32*W,R) mega_forward(pass p) {
-    step<W,embed>(p,0);
+    step<W,Trace,embed>(p,0);
 #pragma unroll 1
     for (int i = 0; i < layers; ++i) {
-        step<W,prepare_qkv>(p,i);
-        step<W,project_qkv>(p,i);
-        step<W,write_kv>(p,i);
-        step<W,attend>(p,i);
-        step<W,pack_attention>(p,i);
-        step<W,project_out>(p,i);
-        step<W,prepare_ffn>(p,i);
-        step<W,swiglu>(p,i);
-        step<W,pack_ffn>(p,i);
-        step<W,project_down>(p,i);
+        step<W,Trace,prepare_qkv>(p,i);
+        step<W,Trace,project_qkv>(p,i);
+        step<W,Trace,write_kv>(p,i);
+        step<W,Trace,attend>(p,i);
+        step<W,Trace,pack_attention>(p,i);
+        step<W,Trace,project_out>(p,i);
+        step<W,Trace,prepare_ffn>(p,i);
+        step<W,Trace,swiglu>(p,i);
+        step<W,Trace,pack_ffn>(p,i);
+        step<W,Trace,project_down>(p,i);
     }
-    step<W,prepare_head>(p,layers);
-    step<W,project_head>(p,layers);
-    step<W,choose>(p,layers);
+    step<W,Trace,prepare_head>(p,layers);
+    step<W,Trace,project_head>(p,layers);
+    step<W,Trace,choose>(p,layers);
 }
 
 } // namespace mega
