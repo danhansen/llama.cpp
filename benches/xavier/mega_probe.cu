@@ -62,7 +62,7 @@ static void tuned(pass p, const layer * weights, cudaStream_t s) {
         // The full mask=15 specialization never loads the unpacked
         // source. Use a valid, sufficiently large backing range for the
         // address expressions shared with partially packed templates.
-        sm72_tile_q4<4,5,15,1,1,0,-1,Single><<<m/64,dim3(32,4),0,s>>>(
+        sm72_tile_q4<4,5,15,1,1,0,-1,false,Single><<<m/64,dim3(32,4),0,s>>>(
                 p.net.embedding,a,t->packed,y,k/256,m,p.rows);
     };
     const auto small = [&](const uint4 * a, float * y) {
