@@ -170,6 +170,11 @@ static const llm_fused_op_probe llm_fused_op_conv_2d_dw_probe = {
     /*.n_tokens_per_seq =*/ 1,
 };
 
+static ggml_backend_greedy_cap_t llama_greedy_cap_proc(ggml_backend_reg_t reg) {
+    return reinterpret_cast<ggml_backend_greedy_cap_t>(
+            ggml_backend_reg_get_proc_address(reg, "ggml_backend_greedy_cap_v1"));
+}
+
 llama_context::llama_context(
         const llama_model & model,
               llama_context_params params) :
@@ -551,11 +556,12 @@ llama_context::llama_context(
         }
         backends.emplace_back(backend_cpu);
 
-        // create a list of the set_n_threads functions in the backends
+        // Discover optional backend procedures once per context.
         for (auto & backend : backends) {
             ggml_backend_dev_t dev = ggml_backend_get_device(backend.get());
             ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
             if (reg) {
+                has_greedy_cap = has_greedy_cap || llama_greedy_cap_proc(reg) != nullptr;
                 auto ggml_backend_set_n_threads_fn = (ggml_backend_set_n_threads_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_n_threads");
                 if (ggml_backend_set_n_threads_fn) {
                     set_n_threads_fns.emplace_back(backend.get(), ggml_backend_set_n_threads_fn);
@@ -2171,8 +2177,7 @@ static bool llama_backend_greedy(const llama_greedy_path & path, ggml_backend_t 
     }
     auto * state = path.gather ? features : nullptr;
     if (cap.cap) {
-        auto capped = reinterpret_cast<ggml_backend_greedy_cap_t>(
-                ggml_backend_reg_get_proc_address(reg, "ggml_backend_greedy_cap_v1"));
+        auto capped = llama_greedy_cap_proc(reg);
         return capped && capped(backend, scores, path.parent, path.token, state, host_pairs, &cap, path.cooperative, action);
     }
     GGML_ASSERT(action == GGML_BACKEND_GREEDY_SUBMIT);
@@ -2239,7 +2244,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     }
 
     auto params = graph_params(get_gf_res_prev(), ubatch, mctx, gtype);
-    params.defer_logit_cap = candidate && candidate->defer_cap;
+    // A missing backend would otherwise force two graph builds on every
+    // call. Keep the allocated-tensor probe for device and layout checks.
+    params.defer_logit_cap = candidate && candidate->defer_cap && has_greedy_cap &&
+            (!candidate->gather || layer_inp_backend) && !cparams.training && !cparams.cb_eval;
     auto * res = prepare_ubatch_graph(params, ret);
     if (!res) {
         return nullptr;

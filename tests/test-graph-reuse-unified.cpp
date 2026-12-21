@@ -117,9 +117,10 @@ static void compare_logits() {
                 GGML_ASSERT(llama_batch_ext_set_pos(batch.get(), j, &pos));
                 GGML_ASSERT(llama_batch_ext_set_output_logits(batch.get(), j, true));
             }
-            if (ctx == rebuilt.get() && (pass % 2 == 0)) {
-                // CPU has no cap procedure. Rebuild before execution and
-                // compare every score and KV position to an ordinary decode.
+            // Alternate the cap request between contexts. CPU has no
+            // procedure, so the cached graph must still hit on every
+            // eligible pass and all scores must match ordinary decoding.
+            if (ctx == (pass % 2 == 0 ? rebuilt.get() : cached.get())) {
                 llama_greedy_path path{};
                 path.rows = 16;
                 path.defer_cap = true;
