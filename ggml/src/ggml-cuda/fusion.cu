@@ -2416,6 +2416,14 @@ static bool sm72_try_verify_fusion(ggml_backend_cuda_context & ctx, const ggml_c
 }
 #endif
 
+// A zero-offset view may expose just a prefix or change the row width.
+// Both the packing hint and the reader require the complete original rows.
+static inline bool ggml_cuda_convert_layout_matches(const ggml_tensor * producer, const ggml_tensor * input) {
+    return producer == input ||
+           (producer->type == input->type && producer->data == input->data && producer->ne[0] == input->ne[0] &&
+            ggml_nelements(producer) == ggml_nelements(input));
+}
+
 // This is only a dispatch hint. Narrow and gated consumers that cannot use
 // the corrected layout must still be able to pack their own rows from FP32.
 static bool sm72_prefers_tail(const ggml_cgraph * graph, int index) {
@@ -2430,7 +2438,8 @@ static bool sm72_prefers_tail(const ggml_cgraph * graph, int index) {
         for (int i = index + 1; i < graph->n_nodes && i <= index + 24; ++i) {
             const auto * next = graph->nodes[i];
             if (next->op == GGML_OP_MUL_MAT && next->src[0]->type == GGML_TYPE_Q4_K &&
-                    ggml_cuda_convert_producer(next->src[1]) == output && ++projections == 3) {
+                    ggml_cuda_convert_producer(next->src[1]) == output && ggml_is_contiguous(next->src[1]) &&
+                    ggml_cuda_convert_layout_matches(output, next->src[1]) && ++projections == 3) {
                 return true;
             }
         }
@@ -3261,8 +3270,7 @@ const void * ggml_cuda_convert_lookup(const ggml_backend_cuda_context & ctx, con
 
     const ggml_tensor * producer = ggml_cuda_convert_producer(src1);
     const ggml_tensor * scratch  = ggml_cuda_convert_scratch(producer);
-    if (scratch == nullptr || producer->type != src1->type || producer->data != src1->data ||
-            ggml_nelements(producer) != ggml_nelements(src1) || producer->ne[0] != src1->ne[0]) {
+    if (scratch == nullptr || !ggml_cuda_convert_layout_matches(producer, src1)) {
         return nullptr;
     }
 
