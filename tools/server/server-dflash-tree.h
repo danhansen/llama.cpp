@@ -132,6 +132,13 @@ struct server_dflash_tree {
         const bool device = proposal.result.count > 0;
         if (!device || proposal.result.check) {
             const auto * scores = llama_get_embeddings_nextn(draft);
+            if (!scores && !device && proposal.mode == 1) {
+                // A KV retry can still fit the whole block after consuming
+                // a compact proposal. The original linear draft is intact
+                // in view, but no host lattice was transferred for this hit.
+                plan = {};
+                return;
+            }
             plan = xavier_tree::propose(scores, stride, top_k, width, width, root.id, vocab,
                                        leaves, temperature, bias);
         }

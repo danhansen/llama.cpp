@@ -1,7 +1,6 @@
 #include "sampling-unique.h"
 #include "../src/llama-greedy.h"
-#include "../tools/server/server-greedy-path.h"
-#include "../tools/server/server-draft-proposal.h"
+#include "../tools/server/server-dflash-tree.h"
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
 #include "gguf.h"
@@ -69,6 +68,41 @@ static void test_unique_choice() {
     }
     const float zeros[] = { -0.0f, 0.0f, -1.0f };
     GGML_ASSERT(unique_max(zeros, 3) == LLAMA_TOKEN_NULL);
+}
+
+// A smaller target retry may still fit the entire original linear batch.
+// The compact table is single-use and there is no host lattice to rebuild it.
+static void test_compact_retry(llama_context * ctx) {
+    GGML_ASSERT(!llama_get_embeddings_nextn(ctx));
+    server_dflash_tree verifier{};
+    verifier.width = 3;
+    verifier.top_k = 8;
+    verifier.stride = 72;
+    verifier.vocab = 64;
+    verifier.leaves = 2;
+    verifier.proposal.mode = 1;
+    common_batch view(ctx);
+    auto * proposal = verifier.proposal.request(3, 8, 2, 64, 1.0, 0.0, 3, 1, 2, 0);
+    GGML_ASSERT(proposal);
+    for (int i = 0; i < 3; ++i) {
+        view.add(3+i, 1+i, 0, true);
+        proposal->tree[i] = {3+i, i-1, i, 0, 0, 1, 3+i};
+    }
+    proposal->submitted = true;
+    proposal->count = 3;
+    GGML_ASSERT(proposal->valid());
+    verifier.render(ctx, ctx, view);
+    GGML_ASSERT(!verifier.active() && !proposal->count);
+    for (bool released : { false, true }) {
+        if (released) {
+            verifier.release(ctx); // a branched failure clears its temporary sequences
+        }
+        verifier.render(ctx, ctx, view);
+        GGML_ASSERT(!verifier.active() && view.size() == 3);
+        for (int i = 0; i < 3; ++i) {
+            GGML_ASSERT(view.tokens[i].id == 3+i && view.tokens[i].pos[0] == 1+i);
+        }
+    }
 }
 
 // Use a real CPU context and control one output row without loading a model file.
@@ -245,6 +279,7 @@ static void test_sampler_state() {
     next.add(5, 3, 0, true);
     GGML_ASSERT(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, next.get()) == 0);
     GGML_ASSERT(llama_get_logits_ith(ctx.get(), 0));
+    test_compact_retry(ctx.get());
 }
 
 static void test_draft_table() {
