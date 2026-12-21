@@ -1830,8 +1830,8 @@ static float sm72_tail_cutoff(int k) {
     return sigma > 0 ? float(sigma) : k > 8192 ? 10.0f : 6.0f;
 }
 
-// Preserve the dense result for other readers and providers. The projection
-// reuses the second scratch view when it requests the corrected INT8 input.
+// Preserve the dense result for other readers and providers. Only a
+// corrected projection can reuse the packed INT8 view.
 static __global__ void __launch_bounds__(512) sm72_sigmoid_pack(
         const float4 * src, const float4 * gate, float4 * dst,
         unsigned * __restrict__ codes, float * __restrict__ gains,
@@ -1879,7 +1879,7 @@ bool sm72_sigmoid_mul(ggml_backend_cuda_context & ctx, const ggml_tensor * sig, 
     const auto * gate = sig->src[0];
     const auto * x = dst->src[dst->src[0] == sig ? 1 : 0];
     const int k = dst->ne[0], valid = dst->ne[1], n = GGML_PAD(valid, 32);
-    if (!scratch || ggml_nbytes(scratch) < sm72_tail_bytes(k,n) || x == sig ||
+    if (!scratch || ggml_nbytes(scratch) < sm72_pack_bytes(k, n, sm72_tail_only) || x == sig ||
             gate->type != GGML_TYPE_F32 || x->type != GGML_TYPE_F32 ||
             !ggml_are_same_shape(gate, dst) || !ggml_are_same_shape(x, dst) ||
             !ggml_is_contiguous(gate) || !ggml_is_contiguous(x) || !ggml_is_contiguous(dst) ||
@@ -1887,7 +1887,7 @@ bool sm72_sigmoid_mul(ggml_backend_cuda_context & ctx, const ggml_tensor * sig, 
         return false;
     }
     const int words = n*(k/4);
-    auto * codes = static_cast<unsigned *>(scratch->data) + words + n;
+    auto * codes = static_cast<unsigned *>(scratch->data);
     auto * gains = reinterpret_cast<float *>(codes + words);
     auto * entries = reinterpret_cast<sm72_tail_entry *>(gains+n);
     auto * counts = reinterpret_cast<int *>(entries+n*sm72_tail_limit);
@@ -1895,7 +1895,7 @@ bool sm72_sigmoid_mul(ggml_backend_cuda_context & ctx, const ggml_tensor * sig, 
         static_cast<const float4 *>(x->data), static_cast<const float4 *>(gate->data),
         static_cast<float4 *>(dst->data), codes, gains, entries, counts, k, n, valid, sm72_tail_cutoff(k));
     CUDA_CHECK(cudaGetLastError());
-    ggml_set_op_params_i32(scratch, sm72_tail_ready, sm72_tail_only);
+    ggml_set_op_params_i32(scratch, sm72_pack_layout_param, sm72_tail_only);
     ctx.convert_scratch_set(scratch, valid, GGML_TYPE_I8);
     return true;
 }
@@ -1906,9 +1906,9 @@ static void sm72_launch_rms(ggml_backend_cuda_context & ctx, const ggml_tensor *
                             const float4 * post_mul = nullptr, const float4 * skip = nullptr,
                             float4 * residual = nullptr, float next_eps = 0.f) {
     const int k = x->ne[0], valid = x->ne[1], n = GGML_PAD(valid, 32);
-    const bool corrected = prefer_tail && ggml_nbytes(scratch) >= sm72_tail_bytes(k,n);
+    const bool corrected = prefer_tail && ggml_nbytes(scratch) >= sm72_pack_bytes(k, n, sm72_tail_only);
     const int words = n*(k/4);
-    auto * codes = static_cast<unsigned *>(scratch->data) + (corrected ? words+n : 0);
+    auto * codes = static_cast<unsigned *>(scratch->data);
     auto * gains = reinterpret_cast<float *>(codes + words);
     const auto * src = static_cast<const float4 *>(x->data);
     const auto * gain = static_cast<const float4 *>(mul->data);
@@ -1921,7 +1921,7 @@ static void sm72_launch_rms(ggml_backend_cuda_context & ctx, const ggml_tensor *
                 post_mul, skip, residual, next_eps, 0.f);
     }
     CUDA_CHECK(cudaGetLastError());
-    ggml_set_op_params_i32(scratch, sm72_tail_ready, corrected ? sm72_tail_only : 0);
+    ggml_set_op_params_i32(scratch, sm72_pack_layout_param, corrected ? sm72_tail_only : sm72_ordinary_only);
     ctx.convert_scratch_set(scratch, valid, GGML_TYPE_I8);
 }
 
@@ -1944,7 +1944,7 @@ static bool sm72_rms_valid(ggml_backend_cuda_context & ctx, const ggml_tensor * 
         return false;
     }
     const int k = x->ne[0], valid = x->ne[1], n = GGML_PAD(valid, 32);
-    if (ggml_nbytes(scratch) < n*(k + sizeof(float))) {
+    if (ggml_nbytes(scratch) < sm72_pack_bytes(k, n, sm72_ordinary_only)) {
         return false;
     }
     return true;
@@ -2057,6 +2057,40 @@ extern "C" void sm72_projection_register(sm72_split_cb cb) {
     sm72_projection_hook = cb;
 }
 
+struct sm72_cached_input {
+    unsigned * codes = nullptr;
+    ggml_tensor * pending = nullptr; // publish both views after the first correction
+};
+
+static sm72_cached_input sm72_lt_input(const ggml_backend_cuda_context & ctx, const ggml_tensor * x,
+                                       int k, int n, bool carry) {
+    // Validate stream, evaluation and complete input shape before looking
+    // through a zero-offset view to the producer's scratch.
+    if (!ggml_cuda_convert_lookup(ctx, x, GGML_TYPE_I8)) {
+        return {};
+    }
+    auto * scratch = ggml_cuda_convert_scratch(ggml_cuda_convert_producer(x));
+    const int layout = ggml_get_op_params_i32(scratch, sm72_pack_layout_param);
+    if (layout == sm72_tail_only) {
+        // Ordinary and gated readers must repack from the live FP32 rows.
+        if (!carry || ggml_nbytes(scratch) < sm72_pack_bytes(k, n, sm72_tail_only)) {
+            return {};
+        }
+        return { static_cast<unsigned *>(scratch->data), nullptr };
+    }
+    if (layout != sm72_ordinary_only && layout != sm72_ordinary_and_tail) {
+        return {};
+    }
+    if (ggml_nbytes(scratch) < sm72_pack_bytes(k, n, carry ? sm72_ordinary_and_tail : sm72_ordinary_only)) {
+        return {};
+    }
+    auto * codes = static_cast<unsigned *>(scratch->data);
+    if (carry) {
+        codes += sm72_pack_bytes(k, n, sm72_ordinary_only)/sizeof(unsigned);
+    }
+    return { codes, carry && layout == sm72_ordinary_only ? scratch : nullptr };
+}
+
 template<bool Alternate,int Words>
 static bool sm72_lt_run(ggml_backend_cuda_context & ctx,const ggml_tensor * w,const ggml_tensor * x,ggml_tensor * y, const ggml_tensor * gate=nullptr) {
     const int k=w->ne[0],stride=w->ne[1],valid=x->ne[1],n=((valid+31)/32)*32;
@@ -2127,23 +2161,8 @@ static bool sm72_lt_run(ggml_backend_cuda_context & ctx,const ggml_tensor * w,co
         cudaStream_t stream=ctx.stream();
         if (hook) GGML_ASSERT(hook(stream, SM72_SPLIT_SUBMIT, w, gate, x, y) == side);
         ggml_cuda_pool_alloc<float2> wg(ctx.pool(),m);
-        // The scratch is valid only in this graph evaluation, and only
-        // when the producer wrote the requested number of packed rows.
-        const auto * ordinary = Alternate ? nullptr : static_cast<const unsigned *>(
-                ggml_cuda_convert_lookup(ctx, x, GGML_TYPE_I8));
-        // Cache corrected rows on the same validated producer as the
-        // ordinary rows. A full reshape or view has no scratch of its own.
-        auto * scratch = ordinary ? ggml_cuda_convert_scratch(ggml_cuda_convert_producer(x)) : nullptr;
-        // The producer hint never determines consumer eligibility. A mixed
-        // or fused gate may need the ordinary encoding on this same input.
-        if (scratch && ggml_get_op_params_i32(scratch, sm72_tail_ready) == sm72_tail_only) {
-            ordinary = nullptr;
-        }
-        if (!carry || (scratch && ggml_nbytes(scratch) < sm72_tail_bytes(k,n))) {
-            scratch = nullptr;
-        }
-        auto * cached = scratch ? static_cast<unsigned *>(scratch->data) + n*(k/4+1) : nullptr;
-        const auto * packed = carry ? cached : ordinary;
+        const auto cache = Alternate ? sm72_cached_input{} : sm72_lt_input(ctx, x, k, n, carry);
+        auto * packed = cache.codes;
         ggml_cuda_pool_alloc<float> xg(ctx.pool());
         const float * gains = packed ? reinterpret_cast<const float *>(packed + n*(k/4)) : xg.alloc(n);
         ggml_cuda_pool_alloc<unsigned> wt(ctx.pool(), m*(k/4)), xt(ctx.pool());
@@ -2161,11 +2180,11 @@ static bool sm72_lt_run(ggml_backend_cuda_context & ctx,const ggml_tensor * w,co
         if (carry) {
             const float cutoff = sm72_tail_cutoff(k);
             const auto * activations = static_cast<const float4 *>(x->data);
-            auto * codes = cached ? cached : xt.get();
-            auto * scale = cached ? reinterpret_cast<float *>(cached + n*(k/4)) : xg.get();
-            entries = cached ? reinterpret_cast<sm72_tail_entry *>(scale+n) : residual.alloc(n*sm72_tail_limit);
-            sizes = cached ? reinterpret_cast<int *>(entries+n*sm72_tail_limit) : counts.alloc(n);
-            if (!scratch || !ggml_get_op_params_i32(scratch, sm72_tail_ready)) {
+            auto * codes = packed ? packed : xt.get();
+            auto * scale = packed ? reinterpret_cast<float *>(packed + n*(k/4)) : xg.get();
+            entries = packed ? reinterpret_cast<sm72_tail_entry *>(scale+n) : residual.alloc(n*sm72_tail_limit);
+            sizes = packed ? reinterpret_cast<int *>(entries+n*sm72_tail_limit) : counts.alloc(n);
+            if (!packed || cache.pending) {
                 if (k <= 8192) {
                     sm72_residual_pack<512,4><<<n,512,0,stream>>>(
                         activations,codes,scale,entries,sizes,k,n,valid,cutoff);
@@ -2173,8 +2192,8 @@ static bool sm72_lt_run(ggml_backend_cuda_context & ctx,const ggml_tensor * w,co
                     sm72_residual_pack<1024,5><<<n,1024,0,stream>>>(
                         activations,codes,scale,entries,sizes,k,n,valid,cutoff);
                 }
-                if (scratch) {
-                    ggml_set_op_params_i32(scratch, sm72_tail_ready, 1);
+                if (cache.pending) {
+                    ggml_set_op_params_i32(cache.pending, sm72_pack_layout_param, sm72_ordinary_and_tail);
                 }
             }
         } else if (!packed) {

@@ -588,17 +588,17 @@ To test independently, hold `GGML_CUDA_SM72_RMS_TAIL` fixed and compare the two 
 
 ### Fuse sigmoid multiplication and correction
 
-With `GGML_CUDA_SM72_LT8_GATE_PACK=1` the existing sigmoid and elementwise multiply fusion can also produce the corrected INT8 input for a Q4_K projection. A single block processes each FP32 row of 2,048 through 8,192 elements, in multiples of 256. The original FP32 product stays available to other readers, including split providers. Scratch is confined to the graph split and holds the same corrected view used for RMS. Ineligible readers still have the ordinary FP32 path. This option does not require the RMS fusion.
+With `GGML_CUDA_SM72_LT8_GATE_PACK=1` the existing sigmoid and elementwise multiply fusion can also produce the corrected INT8 input for a Q4_K projection. A single block processes each FP32 row of 2,048 through 8,192 elements, in multiples of 256. The original FP32 product stays available to other readers, including split providers. The gate reserves a single corrected view in the graph split. This saves 8,396,800 bytes per live gate at width 4,096 compared with reserving both views. RMS retains room for an ordinary view and a separate correction. Ineligible readers still have the ordinary FP32 path. This option does not require the RMS fusion.
 
 Use the same settings and executable as the RMS test, with the balanced correction threshold and `GGML_CUDA_SM72_LT8_MIN=129`. Run this check in the same shell.
 
 ```sh
 GGML_CUDA_SM72_LT8_GATE_PACK=0 build/bin/check_rms_tail "$results/gate-base.f32" --gate
-GGML_CUDA_SM72_LT8_GATE_PACK=1 build/bin/check_rms_tail "$results/gate-fused.f32" --gate
+GGML_CUDA_SM72_LT8_GATE_PACK=1 build/bin/check_rms_tail "$results/gate-fused.f32" --gate-compact
 cmp "$results/gate-base.f32" "$results/gate-fused.f32"
 ```
 
-The test covers both multiply orders, an unchanged 128-row fallback, mixed ordinary and corrected readers, changing inputs, 129-row partial blocks and 2,048-row prefill. In a profile verify that `sm72_sigmoid_pack` appears only at or above the configured minimum. For an independent fallback check disable `GGML_CUDA_CONVERT_SCRATCH` and compare again.
+The test covers both multiply orders, an unchanged 128-row fallback, mixed ordinary and corrected readers, changing inputs, 129-row partial blocks and 2,048-row prefill. In a profile verify that `sm72_sigmoid_pack` appears only at or above the configured minimum. The `--gate-compact` check also requires exactly one corrected view per fixture. To test the fallback, disable `GGML_CUDA_CONVERT_SCRATCH` and compare again with `--gate`.
 
 ### Wide prompt precision with constant decode settings
 

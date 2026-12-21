@@ -41,21 +41,26 @@ bool sm72_vision_split(ggml_backend_cuda_context & ctx, ggml_tensor * up, ggml_t
 
 #if CUDART_VERSION >= 11080
 
-// The packed RMS scratch is live through the last projection in the
-// current graph split. The optional second view holds a different INT8
-// encoding, its scales, sparse correction entries and a count per row.
+// Packed inputs are live through the last projection in the current
+// graph split. A corrected-only producer needs a single matrix at the
+// start of scratch. A lazy correction preserves the ordinary view first.
 struct sm72_tail_entry {
     int index;
     float value;
 };
 
 static constexpr int sm72_tail_limit = 64;
-static constexpr int sm72_tail_ready = GGML_CUDA_CONVERT_PARAM_TYPE + 1;
-// Per-evaluation states: 0 ordinary only, 1 both views, 2 corrected only.
-static constexpr int sm72_tail_only = 2;
+static constexpr int sm72_pack_layout_param = GGML_CUDA_CONVERT_PARAM_TYPE + 1;
+enum sm72_pack_layout : int32_t {
+    sm72_ordinary_only,
+    sm72_ordinary_and_tail,
+    sm72_tail_only,
+};
 
-static inline size_t sm72_tail_bytes(int k, int rows) {
-    return size_t(rows)*(2*(k + sizeof(float)) + sm72_tail_limit*sizeof(sm72_tail_entry) + sizeof(int));
+static inline size_t sm72_pack_bytes(int k, int rows, sm72_pack_layout layout) {
+    const size_t view = size_t(k) + sizeof(float);
+    const size_t tail = sm72_tail_limit*sizeof(sm72_tail_entry) + sizeof(int);
+    return size_t(rows)*((layout == sm72_ordinary_and_tail ? 2 : 1)*view + (layout == sm72_ordinary_only ? 0 : tail));
 }
 
 // Entry points shared by fusion dispatch, the RMS producer, the matrix

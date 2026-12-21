@@ -54,7 +54,11 @@ int column(int row, int pass, int index, int k) {
     return (row+pass+51*index)%k;
 }
 
-size_t exercise(ggml_backend_t gpu, ggml_backend_t cpu, FILE * out, int k, int n, bool pair, bool mixed, bool sigmoid = false) {
+enum class fixture { rms, gate, compact_gate };
+
+size_t exercise(ggml_backend_t gpu, ggml_backend_t cpu, FILE * out, int k, int n, bool pair, bool mixed,
+                fixture mode = fixture::rms) {
+    const bool sigmoid = mode != fixture::rms;
     constexpr int width = 256;
     check(n >= 6 && k > 65*6*6, "correction fixture extent");
     auto * data = ggml_init({1<<20, nullptr, true});
@@ -140,6 +144,14 @@ size_t exercise(ggml_backend_t gpu, ggml_backend_t cpu, FILE * out, int k, int n
     check(ggml_backend_sched_get_n_splits(sched)==1 && ggml_backend_sched_get_tensor_backend(sched,act)==gpu,
           "unexpected split");
     if (!sigmoid) check(act->extra, "no conversion scratch");
+    if (mode == fixture::compact_gate) {
+        // Capacity is fixed across batches, including the 128-row fallback.
+        // Each row has k INT8 codes, a scale, 64 (index,value) pairs and a count.
+        const auto * scratch = static_cast<const ggml_tensor *>(act->extra);
+        const size_t row = k + sizeof(float) + 64*(sizeof(int32_t)+sizeof(float)) + sizeof(int32_t);
+        check(scratch && scratch->type == GGML_TYPE_I8 && ggml_nbytes(scratch) == 2048*row,
+              "expected one corrected gate view");
+    }
 
     size_t count = 0;
     std::vector<float> previous;
@@ -202,23 +214,25 @@ size_t exercise(ggml_backend_t gpu, ggml_backend_t cpu, FILE * out, int k, int n
 }
 
 int main(int argc, char ** argv) try {
-    const bool gate = argc == 3 && std::strcmp(argv[2], "--gate")==0;
-    check(argc==2 || gate, "usage: check_rms_tail OUTPUT.f32 [--gate]");
+    fixture mode = fixture::rms;
+    if (argc == 3 && std::strcmp(argv[2], "--gate")==0) mode = fixture::gate;
+    if (argc == 3 && std::strcmp(argv[2], "--gate-compact")==0) mode = fixture::compact_gate;
+    check(argc==2 || mode != fixture::rms, "usage: check_rms_tail OUTPUT.f32 [--gate|--gate-compact]");
     FILE * out = std::fopen(argv[1], "wbx");
     check(out, "create a fresh output file");
     auto * gpu = ggml_backend_cuda_init(0);
     auto * cpu = ggml_backend_cpu_init();
     check(gpu && cpu, "backends");
     size_t total = 0;
-    if (gate) {
+    if (mode != fixture::rms) {
         for (int k : {4096,4352,8192}) {
             for (bool mixed : {false,true}) {
                 for (int n : {128,129,256}) {
-                    total += exercise(gpu,cpu,out,k,n,false,mixed,true);
+                    total += exercise(gpu,cpu,out,k,n,false,mixed,mode);
                 }
             }
         }
-        total += exercise(gpu,cpu,out,4096,2048,false,false,true);
+        total += exercise(gpu,cpu,out,4096,2048,false,false,mode);
     } else {
         for (int k : {4352,6656,8192}) {
             for (bool pair : {false,true}) {

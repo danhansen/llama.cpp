@@ -3387,16 +3387,14 @@ void ggml_cuda_convert_add_scratch([[maybe_unused]] const ggml_backend_cuda_cont
         const int64_t ne0_padded = GGML_PAD(producer->ne[0], MATRIX_ROW_PADDING);
         size_t nbytes = (size_t) MMVQ_MAX_BATCH_SIZE * ne0_padded/QK8_1 * sizeof(block_q8_1);
 #if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
-        // Reserve the auxiliary matrix only for rows supported by the
-        // SM72 RMS packer. Keep capacity independent of the current batch.
+        // Keep capacity independent of the current batch. A gate never
+        // produces ordinary rows. RMS can publish both views on demand.
+        const int k = int(producer->ne[0]);
         if (info.gate) {
-            nbytes = sm72_tail_bytes(int(producer->ne[0]), 2048);
+            nbytes = sm72_pack_bytes(k, 2048, sm72_tail_only);
         } else if (sm72_rms_can_pack(ctx, producer)) {
-            nbytes = std::max(nbytes, 2048*(size_t(producer->ne[0]) + sizeof(float)));
             static const bool carry = (ggml_cuda_env_int("GGML_CUDA_SM72_LT8_OUTLIERS", 0) & 4) != 0;
-            if (carry) {
-                nbytes = std::max(nbytes, sm72_tail_bytes(int(producer->ne[0]), 2048));
-            }
+            nbytes = std::max(nbytes, sm72_pack_bytes(k, 2048, carry ? sm72_ordinary_and_tail : sm72_ordinary_only));
         }
 #endif
         ggml_tensor * scratch = params->add_scratch(params->user_data, nbytes, cgraph->nodes[info.start], cgraph->nodes[info.last]);
