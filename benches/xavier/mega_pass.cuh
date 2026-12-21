@@ -103,13 +103,8 @@ static __device__ __forceinline__ float sum_warp(float s) {
 // The CTA owns one row until all threads have consumed the reduction.
 // Always use the same number of threads for graph and persistent RMS.
 template<int W>
-static __device__ __forceinline__ float rms(const float * x, float eps) {
+static __device__ __forceinline__ float finish_rms(float s, float eps) {
     __shared__ float partial[W];
-    float s = 0.0f;
-    for (int i = tid(); i < hidden; i += W*32) {
-        const float v = x[i];
-        s = fmaf(v, v, s);
-    }
     s = sum_warp(s);
     if (!lane_id()) {
         partial[threadIdx.y] = s;
@@ -118,6 +113,16 @@ static __device__ __forceinline__ float rms(const float * x, float eps) {
     s = sum_warp(lane_id() < W ? partial[lane_id()] : 0.0f);
     __syncthreads();
     return rsqrtf(s*(1.f/hidden) + eps);
+}
+
+template<int W>
+static __device__ __forceinline__ float rms(const float * x, float eps) {
+    float s = 0.0f;
+    for (int i = tid(); i < hidden; i += W*32) {
+        const float v = x[i];
+        s = fmaf(v, v, s);
+    }
+    return finish_rms<W>(s,eps);
 }
 
 // The GGUF loader accepts only Q4_K blocks with a uniform affine transform.
@@ -152,18 +157,45 @@ static __device__ __forceinline__ void prepare(pass p, int il) {
                         S == prepare_ffn ? w[il].pre_f : w[il].pre_a;
     const float * post = S == prepare_ffn ? w[il].post_a : il ? w[il-1].post_f : nullptr;
     for (int r = blockIdx.x; r < p.rows; r += gridDim.x) {
+        constexpr int threads = W*32;
+        static_assert(hidden%threads == 0);
+        constexpr int count = hidden/threads;
+        float values[count];
+        const float * z = p.tmp->projected + r*hidden;
         float * x = p.tmp->residual + r*hidden;
+        float sum = 0.f;
         if (post) {
-            const float * z = p.tmp->projected + r*hidden;
-            const float inv = rms<W>(z,1e-8f);
-            for (int i = tid(); i < hidden; i += W*32) {
-                x[i] += __fmul_rn(z[i]*inv,post[i]);
+            // Hold the projected row across the first reduction. FMA order
+            // matches the separate RMS pass, including per-thread order.
+#pragma unroll
+            for (int j = 0; j < count; ++j) {
+                const float v = z[j*threads+tid()];
+                values[j] = v;
+                sum = fmaf(v,v,sum);
             }
-            __syncthreads();
+            const float scale = finish_rms<W>(sum,1e-8f);
+            sum = 0.f;
+#pragma unroll
+            for (int j = 0; j < count; ++j) {
+                const int i = j*threads+tid();
+                const float v = x[i] + __fmul_rn(values[j]*scale,post[i]);
+                x[i] = v;
+                values[j] = v;
+                sum = fmaf(v,v,sum);
+            }
+        } else {
+#pragma unroll
+            for (int j = 0; j < count; ++j) {
+                const float v = x[j*threads+tid()];
+                values[j] = v;
+                sum = fmaf(v,v,sum);
+            }
         }
-        const float inv = rms<W>(x,p.net.eps);
-        for (int i = tid(); i < hidden; i += W*32) {
-            p.tmp->norm[r*hidden+i] = (x[i]*inv)*pre[i];
+        const float inv = finish_rms<W>(sum,p.net.eps);
+#pragma unroll
+        for (int j = 0; j < count; ++j) {
+            const int i = j*threads+tid();
+            p.tmp->norm[r*hidden+i] = (values[j]*inv)*pre[i];
         }
         __syncthreads();
         for (int j = threadIdx.y; j < hidden/256; j += W) {
