@@ -8,6 +8,22 @@ import (
 
 // Only expose text inference. In particular, exclude llama.cpp extensions
 // for prompts, model configuration, logging, media loading and named slots.
+func checkInput(value any, chat bool) bool {
+	if _, ok := value.(string); ok {
+		return !chat
+	}
+	items, ok := value.([]any)
+	if !ok {
+		return false
+	}
+	for _, item := range items {
+		if _, ok := item.(map[string]any); !ok || !checkText(item, 1) {
+			return false
+		}
+	}
+	return true
+}
+
 func checkText(value any, depth int) bool {
 	if depth > 8 {
 		return false
@@ -23,13 +39,16 @@ func checkText(value any, depth int) bool {
 		}
 		return true
 	case map[string]any:
-		kind, _ := x["type"].(string)
+		kind, ok := x["type"].(string)
+		if !ok && x["type"] != nil {
+			return false
+		}
 		switch kind {
-		case "", "message", "function_call", "function_call_output", "reasoning", "input_text", "text", "output_text", "refusal":
+		case "", "message", "function_call", "function_call_output", "reasoning", "reasoning_text", "summary_text", "input_text", "text", "output_text", "refusal":
 		default:
 			return false
 		}
-		for _, key := range []string{"content", "output", "text"} {
+		for _, key := range []string{"content", "output", "text", "summary"} {
 			if !checkText(x[key], depth+1) {
 				return false
 			}
@@ -57,8 +76,11 @@ func prepare(raw []byte, model, path string) ([]byte, error) {
 	if chat {
 		input = "messages"
 	}
-	if in[input] == nil || !checkText(in[input], 0) {
+	if !checkInput(in[input], chat) {
 		return nil, errors.New("text input required")
+	}
+	if _, ok := in["instructions"].(string); !ok && in["instructions"] != nil {
+		return nil, errors.New("text instructions required")
 	}
 	for k, v := range in {
 		if k == input {
@@ -85,7 +107,10 @@ func prepare(raw []byte, model, path string) ([]byte, error) {
 			return nil, errors.New("unsupported option")
 		}
 	}
-	if v, exists := in["tools"]; exists && v != nil {
+	if v := in["tools"]; v == nil {
+		// The Responses converter accepts an omitted tools field or an array.
+		delete(in, "tools")
+	} else {
 		tools, ok := v.([]any)
 		if !ok || len(tools) > 256 {
 			return nil, errors.New("invalid tool list")
