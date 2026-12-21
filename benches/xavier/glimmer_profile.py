@@ -85,9 +85,26 @@ class Profile:
     name: str
 
 
+def check_bank_environment(environ):
+    # The provider binds precompiled projections to the verified local GGUF.
+    # Secondary model sources can redirect the load after the identity check.
+    sources = ("LLAMA_ARG_HF_REPO", "LLAMA_ARG_MODEL_URL", "LLAMA_ARG_DOCKER_REPO",
+               "LLAMA_ARG_MODELS_PRESET", "LLAMA_ARG_MODELS_DIR")
+    conflicts = [key for key in sources if environ.get(key)]
+    # Only take the normal single-stream path with fusion enabled. Accept
+    # an explicit zero too. Do not guess at malformed C-style numeric flags.
+    for key in ("GGML_CUDA_DISABLE_FUSION", "GGML_CUDA_GRAPH_OPT"):
+        if environ.get(key, "0").strip() != "0":
+            conflicts.append(key)
+    if conflicts:
+        raise ValueError("Unset settings incompatible with --dla-dir: " + ", ".join(conflicts))
+
+
 def select(args, environ=None, board=None):
     """Resolve defaults once, before server argument construction or spawn."""
     environ = os.environ if environ is None else environ
+    if environ.get("LLAMA_XAVIER_GLIMMER_DLA"):
+        raise ValueError("Unset raw Glimmer DLA settings and use --dla-dir for a verified bank")
     preset = args.preset
     overrides = sorted(k for k in environ if k.startswith(KNOBS))
     tuning = args.dla_dir is not None or args.global_kv != "auto"
@@ -122,6 +139,7 @@ def select(args, environ=None, board=None):
         env.update(PACKED)
     extra += ["-ctk", kv, "-ctv", kv]
     if args.dla_dir:
+        check_bank_environment(environ)
         if batch != 2048:
             raise ValueError("The DLA programs require a 2048-token microbatch")
         layers = args.dla_layers or 28

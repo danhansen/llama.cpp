@@ -87,6 +87,22 @@ class Preset(unittest.TestCase):
         with self.assertRaises(ValueError):
             settings.select(options(preset="balanced"), {"LLAMA_DFLASH_TREE": "1"}, True)
 
+    def test_provider_environment(self):
+        args = options(dla_dir=Path("bank"))
+        for key, value in [("GGML_CUDA_DISABLE_FUSION", "-1"), ("GGML_CUDA_GRAPH_OPT", "01"),
+                           ("GGML_CUDA_GRAPH_OPT", "1x"), ("LLAMA_ARG_MODEL_URL", "remote"),
+                           ("LLAMA_ARG_HF_REPO", "other"), ("LLAMA_ARG_DOCKER_REPO", "other"),
+                           ("LLAMA_ARG_MODELS_PRESET", "models.ini"), ("LLAMA_ARG_MODELS_DIR", "models")]:
+            with self.subTest(key=key, value=value):
+                with self.assertRaisesRegex(ValueError, key):
+                    settings.select(args, {key: value}, True)
+        for mode in ("manual", "auto"):
+            with self.assertRaisesRegex(ValueError, "--dla-dir"):
+                settings.select(options(preset=mode), {"LLAMA_XAVIER_GLIMMER_DLA": "bank"}, True)
+        env = {"GGML_CUDA_GRAPH_OPT": "0", "GGML_CUDA_DISABLE_FUSION": "0"}
+        self.assertEqual(settings.select(args, env, True).env["LLAMA_XAVIER_GLIMMER_BANK"], "28")
+        self.assertEqual(settings.select(options(), {"GGML_CUDA_GRAPH_OPT": "1"}, True).name, "balanced")
+
     def test_assets(self):
         for layers, count in ((28, 1243), (39, 1419)):
             env, argv = launch(dla_dir=Path("models"), dla_layers=layers)
