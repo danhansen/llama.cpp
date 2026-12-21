@@ -35,7 +35,7 @@ struct server_dflash_tree {
     double temperature = 1.0;
     double bias = 0.0;
     llama_pos start = 0;
-    xavier_tree::plan plan;
+    dflash_tree::plan plan;
     server_draft_proposal proposal;
 
     static double option(const char * key, double fallback, double lower, double upper) {
@@ -139,7 +139,7 @@ struct server_dflash_tree {
                 plan = {};
                 return;
             }
-            plan = xavier_tree::propose(scores, stride, top_k, width, width, root.id, vocab,
+            plan = dflash_tree::propose(scores, stride, top_k, width, width, root.id, vocab,
                                        leaves, temperature, bias);
         }
         if (device) {

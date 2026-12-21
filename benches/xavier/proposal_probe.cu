@@ -228,7 +228,7 @@ struct study {
     }
 
     void oracle(const float * data, int cols, row * dest) {
-        const auto tree = xavier_tree::propose(data, cols, K, rows, rows, anchor, vocab, limit, temperature, bias);
+        const auto tree = dflash_tree::propose(data, cols, K, rows, rows, anchor, vocab, limit, temperature, bias);
         require(int(tree.rows.size())==rows, "missing nodes");
         int pred = 0;
         for (int i = 0; i < rows; ++i) {

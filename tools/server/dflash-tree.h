@@ -9,7 +9,7 @@
 #include <stdexcept>
 #include <vector>
 
-namespace xavier_tree {
+namespace dflash_tree {
 
 struct node {
     int id;
@@ -37,11 +37,23 @@ struct plan {
     // The sequence IDs for a prefix are the union of the IDs of its
     // descendants. Each query sees exactly its own path in a unified KV cache.
     void assign() {
+        if (rows.empty() || rows.size() > 32 || rows.front().parent != -1 || rows.front().depth != 0) {
+            throw std::invalid_argument("invalid verification tree");
+        }
+        // Reassigning after a budget change must not retain obsolete leaf bits.
+        for (auto & row : rows) {
+            row.mask = 0;
+        }
         leaves = 0;
         for (int i = int(rows.size()) - 1; i >= 0; --i) {
             node & v = rows[i];
             if (!v.mask) v.mask = 1u << leaves++;
-            if (v.parent >= 0) rows[v.parent].mask |= v.mask;
+            if (i > 0) {
+                if (v.parent < 0 || v.parent >= i || v.depth < 1 || v.depth > i || rows[v.parent].depth != v.depth - 1) {
+                    throw std::invalid_argument("invalid verification parent");
+                }
+                rows[v.parent].mask |= v.mask;
+            }
         }
     }
 
@@ -56,6 +68,7 @@ struct plan {
 inline plan propose(const float * lattice, int stride, int k, int block, int budget,
                     int anchor, int n_vocab, int max_leaves, double temperature, double bias) {
     if (!lattice || k < 1 || k > 128 || stride < k * (k + 1) || block < 1 ||
+        n_vocab < k || anchor < 0 || anchor >= n_vocab ||
         budget < 1 || budget > 32 || max_leaves < 1 || max_leaves > 32 ||
         !std::isfinite(temperature) || temperature <= 0 || !std::isfinite(bias)) {
         throw std::invalid_argument("invalid draft configuration");
@@ -104,4 +117,4 @@ inline plan propose(const float * lattice, int stride, int k, int block, int bud
     return tree;
 }
 
-} // namespace xavier_tree
+} // namespace dflash_tree

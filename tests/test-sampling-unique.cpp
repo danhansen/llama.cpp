@@ -166,7 +166,7 @@ static void test_sampler_state() {
         GGML_ASSERT(!server.prepare(ctx.get(), greedy.get(), view, {4,5}, {0,1,2}, {}));
         auto * path = server.prepare(ctx.get(), greedy.get(), view, {4,3}, {0,1,2}, {});
         GGML_ASSERT(path && path->check && !path->gather && path->parent[2] == 1);
-        xavier_tree::plan tree;
+        dflash_tree::plan tree;
         tree.rows = { {3,-1,0,0,0,0}, {4,0,1,0,0,0}, {3,0,1,1,1,0} };
         path = server.prepare(ctx.get(), greedy.get(), view, {4,5}, {0,1,2}, tree);
         GGML_ASSERT(path && path->gather && path->parent[2] == 0 && path->token[2] == 3);

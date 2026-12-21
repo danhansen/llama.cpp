@@ -25,7 +25,7 @@ struct server_greedy_path {
     }
 
     llama_greedy_path * prepare(llama_context * target, common_sampler * sampler, const common_batch & batch,
-            const llama_tokens & draft, const std::vector<int> & indices, const xavier_tree::plan & tree) {
+            const llama_tokens & draft, const std::vector<int> & indices, const dflash_tree::plan & tree) {
         const int n = batch.size();
         const bool branching = !tree.rows.empty();
         if (!mode || !sampler || !batch.has_token() || batch.has_embd() || n < 1 || n > result.limit ||

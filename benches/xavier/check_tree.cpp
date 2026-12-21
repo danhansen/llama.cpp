@@ -9,8 +9,8 @@
 #include <utility>
 
 namespace {
-using xavier_tree::plan;
-using xavier_tree::propose;
+using dflash_tree::plan;
+using dflash_tree::propose;
 
 void check(bool ok, const char * reason) {
     if (!ok) throw std::runtime_error(reason);
@@ -110,6 +110,18 @@ void weighted_paths() {
     };
     const auto t = propose(l, 6, 2, 4, 5, 0, 10, 2, 1, 0);
     check_masks(t, 2);
+    auto rerouted = t;
+    rerouted.rows.pop_back();
+    rerouted.assign();
+    check_masks(rerouted, 2);
+    const auto leaves = rerouted.leaves;
+    rerouted.assign();
+    check(rerouted.leaves == leaves, "stale leaf bits");
+    check_masks(rerouted, 2);
+    rerouted.rows.back().parent = int(rerouted.rows.size());
+    invalid([&] { rerouted.assign(); });
+    invalid([&] { propose(l, 6, 2, 4, 5, -1, 10, 2, 1, 0); });
+    invalid([&] { propose(l, 6, 2, 4, 5, 10, 10, 2, 1, 0); });
     const int a = t.child(0, 1), b = t.child(0, 2);
     check(a >= 0 && b >= 0 && t.child(a, 3) >= 0 && t.child(b, 4) >= 0, "conditional selector");
     check(t.child(a, 4) == -1 && t.child(b, 3) == -1, "wrong branch");

@@ -43,8 +43,8 @@ struct server_draft_proposal {
 
     // Only the prefix structure is used after selection. Probability scores
     // are temporary priority-queue keys and never cross the device boundary.
-    xavier_tree::plan take(const common_batch & batch, const xavier_tree::plan * reference) {
-        xavier_tree::plan plan;
+    dflash_tree::plan take(const common_batch & batch, const dflash_tree::plan * reference) {
+        dflash_tree::plan plan;
         if (!result.count) {
             return plan;
         }
