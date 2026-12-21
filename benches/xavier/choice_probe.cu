@@ -61,7 +61,7 @@ struct array {
 __global__ void separate_scale(const float * input, float * temp, int count, float k) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count) {
-        temp[i] = input[i] * k;
+        temp[i] = __fmaf_rn(k, input[i], 0.0f);
     }
 }
 
@@ -242,7 +242,18 @@ struct study {
             CUDA_TRY(cudaMemcpyAsync(observed.data(), inplace ? src.ptr : dst.ptr, observed.size()*4,
                                       cudaMemcpyDeviceToHost, stream));
         }
-        complete();
+        if (!raw) {
+            // Exercise the actual fallback after every verification. The
+            // timed interval and NVTX range have both ended. A subsequent
+            // trial always starts with a fresh input.
+            const int n = plan.rows * cols;
+            choice_materialize<<<(n+255)/256, 256, 0, stream>>>(x.ptr, n, cap);
+            CUDA_TRY(cudaMemcpyAsync(inputs.data(), x.ptr, n*sizeof(float), cudaMemcpyDeviceToHost, stream));
+            complete();
+            require(std::memcmp(inputs.data(), host_scores.ptr, n*sizeof(float)) == 0, "restored scores");
+        } else {
+            complete();
+        }
         const auto ref = host_path(plan, host_scores.ptr, cols, true);
         require(std::memcmp(ref.data(), answer.ptr, plan.rows*sizeof(int2)) == 0, "token or source row");
         for (int i = 0; i < plan.rows && width; ++i) {
