@@ -3627,6 +3627,16 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     }
 #endif
 
+    // Providers may enqueue copies or kernels on auxiliary streams. Only
+    // bypass replay for graphs that actually use such a submission plan.
+    int external_plan = 0;
+#if defined(GGML_CUDA_SM72_PROVIDER)
+    if (ggml_cuda_info().device_count == 1 && ggml_cuda_info().devices[cuda_ctx->device].cc == 720 &&
+            sm72_can_submit(cuda_ctx->stream())) {
+        external_plan = sm72_provider_start(cgraph, cuda_ctx->stream());
+    }
+#endif
+    GGML_UNUSED(external_plan);
     bool use_cuda_graph             = false;
     bool cuda_graph_update_required = false;
     const void * graph_key = nullptr;
@@ -3637,7 +3647,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
 
     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
-    if (graph->is_enabled()) {
+    if (!external_plan && graph->is_enabled()) {
         // graph->uid is set only for a compatible graph (see ggml_cuda_graph_update_required), so a reused graph needs no new check
         const bool graph_reused     = cgraph->uid != 0 && cgraph->uid == graph->uid;
         const bool graph_compatible = graph_reused || ggml_cuda_graph_check_compability(cgraph);
@@ -3683,6 +3693,11 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     }
 
     ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, graph_key);
+#if defined(GGML_CUDA_SM72_PROVIDER)
+    if (external_plan) {
+        sm72_provider_end(external_plan, cuda_ctx->stream());
+    }
+#endif
 
     // [TAG_CONVERT_SCRATCH]
     cuda_ctx->convert_scratch_clear();
