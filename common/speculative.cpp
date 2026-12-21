@@ -5,6 +5,7 @@
 #include "ggml-cpp.h"
 #include "llama.h"
 #include "../src/llama-ext.h"
+#include "../src/llama-greedy.h"
 #include "log.h"
 #include "ngram-cache.h"
 #include "ngram-map.h"
@@ -1764,7 +1765,16 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         }
 
         // decode all sequence's noise block in a single batch
-        int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        // Only a complete, deterministic single-client block may return
+        // a compact tree. Other callers still receive the full lattice.
+        auto * proposal = n_seq == 1 ? dparams[0].proposal : nullptr;
+        if (proposal && (dparams[0].result_q || params.probabilistic || params.p_min > 0 ||
+                dparams[0].pos0 != proposal->start || dparams[0].id_last != proposal->anchor ||
+                proposal->rows != batch.size() || proposal->k != selector_top_k)) {
+            proposal = nullptr;
+        }
+        const int ret = proposal ? llama_decode_draft_proposal(ctx_dft, batch.get(), proposal) :
+                                   llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
         if (ret != 0) {
             LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
             return;
@@ -1781,6 +1791,14 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
             auto & result = *dp.result;
 
+            if (proposal && proposal->count && !proposal->check) {
+                if (n_block_tokens - 1 >= params.n_min) {
+                    for (int i = 1; i < n_block_tokens; ++i) {
+                        result.push_back(proposal->tree[i].linear);
+                    }
+                }
+                continue;
+            }
             const float * lattice = llama_get_embeddings_nextn(ctx_dft);
             GGML_ASSERT(lattice && "DFlash2 selector produced no lattice");
 
@@ -1845,6 +1863,9 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                     for (int32_t k = 0; k < top_k; ++k) {
                         q.push_back({ (llama_token) row[k], scores[k], probs[k] });
                     }
+                }
+                if (proposal && proposal->count && (llama_token) row[predecessor] != proposal->tree[i].linear) {
+                    throw std::runtime_error("DFlash2 device chain differs from the selector");
                 }
                 result.push_back((llama_token) row[predecessor]);
             }

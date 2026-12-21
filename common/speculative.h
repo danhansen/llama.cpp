@@ -4,6 +4,7 @@
 #include "common.h"
 
 struct common_speculative;
+struct llama_draft_proposal;
 
 // comma separated list the provided types
 std::string common_speculative_type_name_str(const std::vector<enum common_speculative_type> & types);
@@ -79,6 +80,9 @@ struct common_speculative_draft_params {
     // the target's temp and seed, read only when the drafter samples probabilistically
     float    temp = 1.0f;
     uint32_t seed = LLAMA_DEFAULT_SEED;
+
+    // Optional single-block selector, owned by the requesting caller.
+    llama_draft_proposal * proposal = nullptr;
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);
