@@ -422,12 +422,16 @@ static void run(const char * model_path, const char * tokens, bool profile, cons
     require(info.major == 7 && info.minor == 2 && info.cooperativeLaunch,"requires cooperative SM72");
     std::ifstream file(tokens);
     std::vector<int> ids;
-    int t;
-    while (file >> t) {
+    // Only whitespace may end the file. An overflowing integer or a
+    // lone sign can set both failbit and eofbit after a complete block.
+    while ((file >> std::ws).good()) {
+        int t;
+        require(bool(file >> t),"invalid token ID");
         require(t >= 0 && t < vocab && ids.size() < 8192+width,"ID range");
         ids.push_back(t);
     }
-    require(file.eof() && ids.size() >= 2*width && ids.size()%width==0,"expected full blocks of token IDs");
+    require(file.eof() && !file.bad() && ids.size() >= 2*width && ids.size()%width==0,
+            "expected full blocks of token IDs");
     const int n = int(ids.size())-width;
     size_t free_bytes,total;
     gpu(cudaMemGetInfo(&free_bytes,&total));

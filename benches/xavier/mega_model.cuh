@@ -73,7 +73,9 @@ struct loader {
     }
 
     float scalar(const std::string & name) const {
-        return gguf_get_val_f32(meta,field("muse-glimmer."+name,GGUF_TYPE_FLOAT32));
+        const float value = gguf_get_val_f32(meta,field("muse-glimmer."+name,GGUF_TYPE_FLOAT32));
+        require(std::isfinite(value),"nonfinite "+name);
+        return value;
     }
 
     void dimension(const std::string & key, unsigned expected) const {
