@@ -6,6 +6,7 @@ checks. Launches outside the Xavier client do not inherit these defaults.
 from dataclasses import dataclass
 import hashlib
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -40,7 +41,7 @@ BALANCED = {
     "LLAMA_GREEDY_PATH": "5",
 }
 
-# The 15-position DFlash2 head uses a 12-node verification tree.
+# The 15-position DFlash2 head uses a verification tree with at most 12 leaves.
 DRAFT_SETTINGS = {
     "GGML_CUDA_SM72_TOP_K_GROUPS": "1",
     "GGML_CUDA_SM72_VERIFY_KIND": "2",
@@ -85,12 +86,32 @@ class Profile:
     name: str
 
 
-def check_bank_environment(environ):
+def check_bank_environment(environ, model):
     # The provider binds precompiled projections to the verified local GGUF.
     # Secondary model sources can redirect the load after the identity check.
     sources = ("LLAMA_ARG_HF_REPO", "LLAMA_ARG_MODEL_URL", "LLAMA_ARG_DOCKER_REPO",
                "LLAMA_ARG_MODELS_PRESET", "LLAMA_ARG_MODELS_DIR")
     conflicts = [key for key in sources if environ.get(key)]
+    # --shard appends to -m. A repeated path is deduplicated by get_paths().
+    shard = environ.get("LLAMA_ARG_SHARD")
+    if shard is not None and (shard != str(model) or "," in shard or '"' in shard):
+        conflicts.append("LLAMA_ARG_SHARD")
+
+    # -ngl does not reset explicit placement overrides. Splitting the
+    # transformer across backends prevents a complete provider transaction.
+    if environ.get("LLAMA_ARG_DEVICE", "CUDA0").lower() != "cuda0":
+        conflicts.append("LLAMA_ARG_DEVICE")
+    if not re.fullmatch(r"[+-]?0+", environ.get("LLAMA_ARG_N_CPU_FFN", "0").strip()):
+        conflicts.append("LLAMA_ARG_N_CPU_FFN")
+    overrides = environ.get("LLAMA_ARG_OVERRIDE_TENSOR", "")
+    if overrides and any(item.partition("=")[2] != "CUDA0" for item in overrides.split(",")):
+        conflicts.append("LLAMA_ARG_OVERRIDE_TENSOR")
+    # common_arg::get_value_from_env treats even NO_KV_OFFLOAD=0 as disabling.
+    if "LLAMA_ARG_NO_KV_OFFLOAD" in environ:
+        conflicts.append("LLAMA_ARG_NO_KV_OFFLOAD")
+    elif environ.get("LLAMA_ARG_KV_OFFLOAD") in ("0", "off", "false", "disabled"):
+        conflicts.append("LLAMA_ARG_KV_OFFLOAD")
+
     # Only take the normal single-stream path with fusion enabled. Accept
     # an explicit zero too. Do not guess at malformed C-style numeric flags.
     for key in ("GGML_CUDA_DISABLE_FUSION", "GGML_CUDA_GRAPH_OPT"):
@@ -139,7 +160,7 @@ def select(args, environ=None, board=None):
         env.update(PACKED)
     extra += ["-ctk", kv, "-ctv", kv]
     if args.dla_dir:
-        check_bank_environment(environ)
+        check_bank_environment(environ, args.model)
         if batch != 2048:
             raise ValueError("The DLA programs require a 2048-token microbatch")
         layers = args.dla_layers or 28

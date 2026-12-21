@@ -43,6 +43,8 @@ The expected capability line is `CUDA graph provider: glimmer-dla-v1`. This is p
 
 Set `MODEL` and `DRAFT` as in [local inference](../MUSE.md#local-inference). Set `BANK` to a trusted, immutable directory prepared for these exact weights. Keep the original tree under that directory.
 
+The launcher checks environment variables for alternate model sources and placements that can split the graph. Also check system and user llama.cpp configuration files for extra shards, adapters and placement overrides. A provider in the device listing confirms backend support. Use the per-batch trace below to confirm that it ran.
+
 | Path | Contents |
 |---|---|
 | `layout/tight/tiles/` and `layout/tight/down/` | Compiled INT8 expansion and contraction programs |

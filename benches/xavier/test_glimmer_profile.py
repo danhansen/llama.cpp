@@ -117,6 +117,26 @@ class Preset(unittest.TestCase):
         self.assertEqual(settings.select(args, env, True).env["LLAMA_XAVIER_GLIMMER_BANK"], "28")
         self.assertEqual(settings.select(options(), {"GGML_CUDA_GRAPH_OPT": "1"}, True).name, "balanced")
 
+    def test_provider_placement(self):
+        args = options(dla_dir=Path("bank"))
+        for key, value in [("LLAMA_ARG_SHARD", "extra.gguf"), ("LLAMA_ARG_DEVICE", "none"),
+                           ("LLAMA_ARG_N_CPU_FFN", "1"), ("LLAMA_ARG_NO_KV_OFFLOAD", "0"),
+                           ("LLAMA_ARG_NO_KV_OFFLOAD", ""), ("LLAMA_ARG_KV_OFFLOAD", "disabled"),
+                           ("LLAMA_ARG_OVERRIDE_TENSOR", "attn=CUDA0,ffn=CPU")]:
+            with self.subTest(key=key, value=value):
+                env = {key: value}
+                with self.assertRaisesRegex(ValueError, key):
+                    settings.select(args, env, True)
+                for mode in ("manual", "balanced"):
+                    self.assertEqual(settings.select(options(preset=mode), env, True).name, mode)
+        env = {"LLAMA_ARG_DEVICE": "cuda0", "LLAMA_ARG_OVERRIDE_TENSOR": "attn=CUDA0,ffn=CUDA0",
+               "LLAMA_ARG_N_CPU_FFN": "0", "LLAMA_ARG_SHARD": str(args.model),
+               "LLAMA_ARG_KV_OFFLOAD": "enabled", "LLAMA_ARG_N_GPU_LAYERS": "0"}
+        self.assertEqual(settings.select(args, env, True), settings.select(args, {}, True))
+        env["LLAMA_ARG_NO_KV_OFFLOAD"] = "0"
+        with self.assertRaisesRegex(ValueError, "LLAMA_ARG_NO_KV_OFFLOAD"):
+            settings.select(args, env, True)
+
     def test_assets(self):
         for layers, count in ((28, 1243), (39, 1419)):
             env, argv = launch(dla_dir=Path("models"), dla_layers=layers)
