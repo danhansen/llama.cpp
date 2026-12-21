@@ -1815,6 +1815,16 @@ ggml_backend_t llama_context::backend_from_dev(ggml_backend_dev_t dev) const {
 void llama_context::layer_inp_dev_alloc() {
     synchronize();
 
+    // The draft may still read the old storage on a separate scheduler.
+    // Also discard the writer graph if an allocation recycles its address.
+    if (ev_layer_inp_read && ev_layer_inp_read_recorded) {
+        ggml_backend_event_synchronize(ev_layer_inp_read.get());
+        ev_layer_inp_read_recorded = false;
+    }
+    if (layer_inp_dev) {
+        gf_res_prev_active = nullptr;
+    }
+
     layer_inp_dev     = nullptr;
     layer_inp_dev_dev = nullptr;
     layer_inp_backend = nullptr;

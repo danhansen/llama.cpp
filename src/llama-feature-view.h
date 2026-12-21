@@ -7,7 +7,9 @@
 // Reserve-only batches have no original indices and must size the full path.
 class llm_graph_input_feature_view final : public llm_graph_input_i {
 public:
-    llm_graph_input_feature_view(ggml_tensor * source, uint32_t rows) : source(source), rows(rows) {}
+    llm_graph_input_feature_view(ggml_tensor * source, uint32_t rows) :
+        source(source), rows(rows), data(source->data), buffer(source->buffer),
+        width(source->ne[0]), stride(source->nb[1]) {}
 
     static bool ordered(const llama_ubatch & ubatch, const ggml_tensor * src) {
         if (!src || src->type != GGML_TYPE_F32 || !ggml_is_contiguous(src) || !ggml_is_matrix(src) ||
@@ -25,14 +27,25 @@ public:
     }
 
     bool can_reuse(const llm_graph_params & params) override {
-        return source == params.layer_inp_src && rows == params.ubatch.n_tokens && ordered(params.ubatch, source);
+        return source == params.layer_inp_src && matches(params.ubatch);
     }
 
     void set_input(const llama_ubatch * ubatch) override {
-        GGML_ASSERT(ubatch && rows == ubatch->n_tokens && ordered(*ubatch, source));
+        GGML_ASSERT(ubatch && matches(*ubatch));
     }
 
 private:
+    // Reconfiguring the target can recycle the tensor descriptor while
+    // changing storage. The graph view retains the old address and layout.
+    bool matches(const llama_ubatch & ubatch) const {
+        return rows == ubatch.n_tokens && data == source->data && buffer == source->buffer &&
+               width == source->ne[0] && stride == source->nb[1] && ordered(ubatch, source);
+    }
+
     const ggml_tensor * source;
     uint32_t rows;
+    const void * data;
+    ggml_backend_buffer_t buffer;
+    int64_t width;
+    size_t stride;
 };

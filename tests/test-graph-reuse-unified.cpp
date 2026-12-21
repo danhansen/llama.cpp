@@ -182,6 +182,21 @@ static void test_feature_view() {
     b.data->batch_idxs.resize(16);
     GGML_ASSERT(input.can_reuse(p));
     input.set_input(&b);
+    // Reuse of the same descriptor after reallocating the feature buffer
+    // must invalidate the old view, even if both layouts are contiguous.
+    const auto original = *p.layer_inp_src;
+    float replacement[16*64] = {};
+    p.layer_inp_src->data = replacement;
+    GGML_ASSERT(!input.can_reuse(p));
+    *p.layer_inp_src = original;
+    p.layer_inp_src->ne[0] /= 2;
+    for (int d = 1; d < GGML_MAX_DIMS; ++d) {
+        p.layer_inp_src->nb[d] /= 2;
+    }
+    GGML_ASSERT(ggml_is_contiguous(p.layer_inp_src));
+    GGML_ASSERT(!input.can_reuse(p));
+    *p.layer_inp_src = original;
+    GGML_ASSERT(input.can_reuse(p));
     for (int i = 0; i < 16; ++i) {
         for (int j : {-1,0,1,15,16}) {
             indices[i] = j;
