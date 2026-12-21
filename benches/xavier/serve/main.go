@@ -28,6 +28,7 @@ import (
 
 const maxRequest = 4 << 20
 const maxGenerated = 16384
+const generationTimeout = time.Hour
 
 type gateway struct {
 	subnet    netip.Prefix
@@ -66,7 +67,7 @@ func route(address, network string) (netip.Prefix, error) {
 	return n, nil
 }
 
-func unixBackend(socket string) http.Handler {
+func unixBackend(socket string, timeout time.Duration) http.Handler {
 	target := &url.URL{Scheme: "http", Host: "localhost"}
 	transport := &http.Transport{
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
@@ -77,7 +78,7 @@ func unixBackend(socket string) http.Handler {
 		IdleConnTimeout:       30 * time.Second,
 		ResponseHeaderTimeout: 30 * time.Minute,
 	}
-	return &httputil.ReverseProxy{
+	proxy := &httputil.ReverseProxy{
 		Transport: transport, FlushInterval: -1,
 		Rewrite: func(req *httputil.ProxyRequest) {
 			req.SetURL(target)
@@ -101,12 +102,27 @@ func unixBackend(socket string) http.Handler {
 			return nil
 		},
 		ErrorLog: log.New(io.Discard, "", 0),
-		ErrorHandler: func(w http.ResponseWriter, r *http.Request, _ error) {
-			if r.Context().Err() == nil {
-				fail(w, 503, "Model unavailable")
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			switch {
+			case errors.Is(r.Context().Err(), context.Canceled):
+				// The client is gone.
+			case errors.Is(err, context.DeadlineExceeded), errors.Is(r.Context().Err(), context.DeadlineExceeded):
+				fail(w, http.StatusGatewayTimeout, "Model timed out")
+			default:
+				fail(w, http.StatusServiceUnavailable, "Model unavailable")
 			}
 		},
 	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Header and write deadlines cannot interrupt a stalled read from an open SSE body.
+		limit := timeout
+		if r.URL.Path == "/health" {
+			limit = min(limit, 15*time.Second)
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), limit)
+		defer cancel()
+		proxy.ServeHTTP(w, r.WithContext(ctx))
+	})
 }
 
 func fail(w http.ResponseWriter, code int, msg string) {
@@ -220,12 +236,12 @@ func serve() error {
 	}
 	g := &gateway{
 		subnet: subnet, auth: auth, model: name, catalog: data,
-		maxOutput: *maxOutput, forward: unixBackend(*socket), slots: make(chan struct{}, 4),
+		maxOutput: *maxOutput, forward: unixBackend(*socket, generationTimeout), slots: make(chan struct{}, 4),
 	}
 	server := &http.Server{
 		Addr: *listen, Handler: g,
 		ReadHeaderTimeout: 8 * time.Second, ReadTimeout: 60 * time.Second,
-		IdleTimeout: 75 * time.Second, WriteTimeout: 60 * time.Minute, MaxHeaderBytes: 32 << 10,
+		IdleTimeout: 75 * time.Second, WriteTimeout: generationTimeout, MaxHeaderBytes: 32 << 10,
 		TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12},
 		// Invalid requests must not log arbitrary credentials or query strings.
 		ErrorLog: log.New(io.Discard, "", 0),

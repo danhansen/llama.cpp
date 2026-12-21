@@ -19,6 +19,12 @@ the llama-server `--n-predict` default, so set the cap on the gateway itself.
 Four POST requests can be in flight. Use a single llama-server slot for a
 single-user Xavier.
 
+Health checks time out after 15 seconds. Model requests have 30 minutes for
+response headers and one hour overall. A client disconnect closes the
+request to the Unix socket. Treat a stream ending without its terminal event
+as interrupted. Check which tools ran before retrying an interrupted turn.
+On shutdown the gateway allows 20 seconds to drain active requests.
+
 ## Build and test
 
 ```sh

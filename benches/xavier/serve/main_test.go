@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"io"
 	"net"
@@ -120,14 +121,44 @@ func TestConversation(t *testing.T) {
 	}
 }
 
-func TestLiveStream(t *testing.T) {
+func testUnixGateway(t *testing.T, timeout time.Duration, h http.Handler) *gateway {
+	t.Helper()
 	socket := filepath.Join(t.TempDir(), "upstream.sock")
 	l, err := net.Listen("unix", socket)
 	if err != nil {
 		t.Fatal(err)
 	}
+	upstream := &http.Server{Handler: h}
+	go upstream.Serve(l)
+	t.Cleanup(func() { _ = upstream.Close() })
+	return testGateway(unixBackend(socket, timeout))
+}
+
+func testTLSStream(t *testing.T, g *gateway, h2 bool) (*http.Client, *http.Request, <-chan struct{}) {
+	t.Helper()
+	done := make(chan struct{})
+	s := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(done)
+		r.RemoteAddr = "192.168.23.42:40000"
+		g.ServeHTTP(w, r)
+	}))
+	s.EnableHTTP2 = h2
+	s.StartTLS()
+	t.Cleanup(s.Close)
+	client := s.Client()
+	client.Timeout = 5 * time.Second
+	req, err := http.NewRequest(http.MethodPost, s.URL+"/v1/responses?secret=dontpass", strings.NewReader(`{"model":"glimmer","input":"x","stream":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer test")
+	req.Header.Set("Content-Type", "application/json")
+	return client, req, done
+}
+
+func TestLiveStream(t *testing.T) {
 	more := make(chan struct{})
-	upstream := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	g := testUnixGateway(t, generationTimeout, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		for _, k := range []string{"Authorization", "X-Client", "Cookie", "X-Forwarded-For"} {
 			if r.Header.Get(k) != "" {
 				t.Error("client header forwarded", k)
@@ -147,24 +178,11 @@ func TestLiveStream(t *testing.T) {
 			t.Error("buffered response")
 		}
 		_, _ = io.WriteString(w, "data: last\n\n")
-	})}
-	go upstream.Serve(l)
-	defer upstream.Close()
-	g := testGateway(unixBackend(socket))
-	s := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		r.RemoteAddr = "192.168.23.42:40000"
-		g.ServeHTTP(w, r)
 	}))
-	defer s.Close()
-	req, err := http.NewRequest(http.MethodPost, s.URL+"/v1/responses?secret=dontpass", strings.NewReader(`{"model":"glimmer","input":"x","stream":true}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	req.Header.Set("Authorization", "Bearer test")
+	client, req, _ := testTLSStream(t, g, false)
 	req.Header.Set("X-Client", "hidden")
-	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Cookie", "value")
-	resp, err := s.Client().Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -178,5 +196,115 @@ func TestLiveStream(t *testing.T) {
 	rest, err := io.ReadAll(reader)
 	if err != nil || !strings.Contains(string(rest), "data: last") {
 		t.Fatal("stream end")
+	}
+}
+
+func TestStreamTermination(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		http2, header, cancel bool
+	}{
+		{"cancel", false, true, true},
+		{"cancel-h2", true, true, true},
+		{"stalled-body", false, true, false},
+		{"stalled-headers", false, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			timeout := 500 * time.Millisecond
+			if tc.cancel {
+				timeout = generationTimeout
+			}
+			stopped := make(chan struct{})
+			g := testUnixGateway(t, timeout, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				if tc.header {
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = io.WriteString(w, "data: first\n\n")
+					w.(http.Flusher).Flush()
+				}
+				select {
+				case <-r.Context().Done():
+					close(stopped)
+				case <-time.After(4 * time.Second):
+					t.Error("upstream stayed open")
+				}
+			}))
+			client, req, done := testTLSStream(t, g, tc.http2)
+			ctx, cancel := context.WithCancel(req.Context())
+			defer cancel()
+			res, err := client.Do(req.WithContext(ctx))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer res.Body.Close()
+			if tc.http2 && res.ProtoMajor != 2 {
+				t.Fatal("expected HTTP/2")
+			}
+			if tc.header {
+				r := bufio.NewReader(res.Body)
+				first, err := r.ReadString('\n')
+				if err != nil || first != "data: first\n" {
+					t.Fatal("missing first event", err)
+				}
+				if tc.cancel {
+					cancel()
+				}
+				if _, err = io.ReadAll(r); err == nil {
+					t.Fatal("incomplete stream appeared successful")
+				}
+			} else {
+				body, err := io.ReadAll(res.Body)
+				if err != nil || res.StatusCode != http.StatusGatewayTimeout || !json.Valid(body) {
+					t.Fatal("invalid timeout response", res.StatusCode, err)
+				}
+			}
+			for _, ch := range []<-chan struct{}{done, stopped} {
+				select {
+				case <-ch:
+				case <-time.After(2 * time.Second):
+					t.Fatal("request not released")
+				}
+			}
+			if len(g.slots) != 0 {
+				t.Fatal("leaked request slot")
+			}
+		})
+	}
+}
+
+func TestBackendErrors(t *testing.T) {
+	for _, tc := range []struct {
+		upstream, want int
+	}{
+		{0, http.StatusServiceUnavailable},
+		{http.StatusTemporaryRedirect, http.StatusServiceUnavailable},
+		{http.StatusBadRequest, http.StatusBadRequest},
+		{http.StatusServiceUnavailable, http.StatusServiceUnavailable},
+	} {
+		const modelError = `{"error":{"message":"model error"}}`
+		var g *gateway
+		if tc.upstream == 0 {
+			g = testGateway(unixBackend(filepath.Join(t.TempDir(), "missing.sock"), generationTimeout))
+		} else {
+			g = testUnixGateway(t, generationTimeout, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Set-Cookie", "ignore")
+				w.Header().Set("Location", "/other")
+				w.WriteHeader(tc.upstream)
+				_, _ = io.WriteString(w, modelError)
+			}))
+		}
+		w := httptest.NewRecorder()
+		g.ServeHTTP(w, request("POST", "/v1/responses", `{"model":"glimmer","input":"x"}`))
+		if w.Code != tc.want || !json.Valid(w.Body.Bytes()) || len(g.slots) != 0 || w.Header().Get("Location") != "" || w.Header().Get("Set-Cookie") != "" {
+			t.Fatal("invalid error response", tc, w.Code)
+		}
+		if tc.upstream >= 400 {
+			if w.Body.String() != modelError {
+				t.Fatal("lost model error", tc)
+			}
+		} else if strings.Contains(w.Body.String(), "missing.sock") || strings.Contains(w.Body.String(), "model error") {
+			t.Fatal("unexpected upstream details", tc)
+		}
 	}
 }
