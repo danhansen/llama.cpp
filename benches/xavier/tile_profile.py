@@ -54,7 +54,7 @@ def projections(db, label):
         m = gx * by * 16
         tables = 1
         gate = False
-        flag_index = {"sm72_tile_q4": 8, "sm72_pair_q4": 3}.get(name)
+        flag_index = {"sm72_tile_q4": 8, "sm72_pair_q4": 3, "sm72_split_q4": 3}.get(name)
         if flag_index and len(values) > flag_index and values[flag_index] not in ("0", "1", "true", "false"):
             raise ValueError("unrecognized column flag")
         if name == "sm72_tile_q4":
@@ -70,7 +70,7 @@ def projections(db, label):
                 raise ValueError("unrecognized epilogue")
             gate = flag in ("1", "true")
         elif name == "sm72_split_q4":
-            if len(values) != 3 or not 1 <= by <= 16 or int(values[2]) not in (1, 2, 4):
+            if len(values) not in (3, 4) or not 1 <= by <= 16 or int(values[2]) not in (1, 2, 4):
                 raise ValueError("unexpected split schedule")
             m = gx * 16
         else:

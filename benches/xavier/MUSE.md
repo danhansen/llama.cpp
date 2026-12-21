@@ -173,6 +173,8 @@ The first three responses ended naturally. The last filled the remaining 128 pos
 
 Use [tile_probe](tile_probe.cu) to test matrix layouts independently. Pass `--narrow` after the model path to compare one, two and four warps per output group with a split over quantization blocks. This mode uses real attention weights, sums contributions in input order and checks every output bit at 4, 7, 13, 15 and 16 columns. Only the 16-column cases are timed. The `--pairs` mode tests two same-input feed-forward projections. It compares register and shared-memory schedules against separate kernels, checks the full activation output and guards unused columns on the short cases. Run [check_stream](check_stream.cpp) on the device to compare all FP32 outputs before and after weight updates. The verifier test includes nonuniform weights, two backends, aliases, and partial output tiles.
 
+For one live query use `tile_probe time MODEL --one`, then run `tile_probe profile MODEL --one` under Nsight Systems. This compares the original 16-column reduction against 11 schedules that keep one column of partial sums in shared memory. Each uses the complete tensor-core fragment, preserves the 26-block sum order and checks all 256 outputs for both key and value projections. The other columns are guarded against writes. The timed loops reuse two matrices, so confirm any gain in a full request.
+
 ```bash
 out=$(mktemp -d)
 export GGML_CUDA_SM72_DA8=32

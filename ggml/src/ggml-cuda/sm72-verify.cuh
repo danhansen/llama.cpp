@@ -85,7 +85,7 @@ static __global__ void __launch_bounds__(32*Warps,Residency) sm72_tile_q4(
 // K and V can have only a few 16-row output tiles. Distribute the
 // quantization blocks of each tile across a CTA. Retire the contributions
 // in their original order, including when the last round is incomplete.
-template<int Warps, int Residency, int Preload>
+template<int Warps, int Residency, int Preload, bool Single = false>
 static __global__ void __launch_bounds__(Warps*32, Residency) sm72_split_q4(
         const uint4 * __restrict__ table, const sm72_dense_inputs * __restrict__ x,
         float * __restrict__ y, int blocks, int m, int n) {
@@ -114,23 +114,43 @@ static __global__ void __launch_bounds__(Warps*32, Residency) sm72_split_q4(
         }
         const float4 dm = reinterpret_cast<const float4 *>(codes + 128)[g];
         const float4 sum = inp.sum_block[p];
+        if constexpr (Single) {
+            // Every lane participates in IMMA. Only p=0 holds column 0,
+            // in fragment elements 0 and 2 for rows g and g+8.
+            if (p == 0) {
+                sums[16*j + g]     = dm.x*partial[0] - dm.y*sum.x;
+                sums[16*j + g + 8] = dm.z*partial[2] - dm.w*sum.x;
+            }
+        } else {
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const float d = (i&2) ? dm.z : dm.x;
-            const float t = (i&2) ? dm.w : dm.y;
-            sums[(j*8+i)*32+lane] = d*partial[i] - t*sm72_dense_lane(sum, 2*(i/4)+i%2);
+            for (int i = 0; i < 8; ++i) {
+                const float d = (i&2) ? dm.z : dm.x;
+                const float t = (i&2) ? dm.w : dm.y;
+                sums[(j*8+i)*32+lane] = d*partial[i] - t*sm72_dense_lane(sum, 2*(i/4)+i%2);
+            }
         }
     }
     __syncthreads();
-    for (int i = warp; i < 8; i += Warps) {
-        const int col = 2*p + 8*(i/4) + i%2;
-        if (col < n) {
+    if constexpr (Single) {
+        if (warp == 0 && lane < 16) {
             float acc = 0.0f;
 #pragma unroll 4
             for (int j = 0; j < blocks; ++j) {
-                acc += sums[(j*8+i)*32+lane];
+                acc += sums[16*j+lane];
             }
-            y[col*m + tile*16 + g + 8*((i/2)%2)] = acc;
+            y[tile*16+lane] = acc;
+        }
+    } else {
+        for (int i = warp; i < 8; i += Warps) {
+            const int col = 2*p + 8*(i/4) + i%2;
+            if (col < n) {
+                float acc = 0.0f;
+#pragma unroll 4
+                for (int j = 0; j < blocks; ++j) {
+                    acc += sums[(j*8+i)*32+lane];
+                }
+                y[col*m + tile*16 + g + 8*((i/2)%2)] = acc;
+            }
         }
     }
 #endif

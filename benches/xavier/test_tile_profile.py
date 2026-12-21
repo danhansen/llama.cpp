@@ -28,7 +28,9 @@ class TileProfile(unittest.TestCase):
                 (14, 'void sm72_pair_q4<2,6,0,(bool)1>(...)'),
                 (15, 'void sm72_tile_q4<4,5,15,1,1,0,-1,(bool)0,(bool)1>(...)'),
                 (16, 'void sm72_tile_q4<4,5,15,1,1,0,-1,true,false>(...)'),
-                (17, 'void sm72_tile_q4<4,5,15,1,1,0,-1,false,2>(...)');
+                (17, 'void sm72_tile_q4<4,5,15,1,1,0,-1,false,2>(...)'),
+                (18, 'void sm72_split_q4<13,2,1,(bool)1>(...)'),
+                (19, 'void sm72_split_q4<13,2,1,false>(...)');
         """)
 
     def kernel(self, start, end, symbol, stream=1, width=None, threads=32, graph=1):
@@ -68,6 +70,8 @@ class TileProfile(unittest.TestCase):
                 (10, 9, 624, 2, 19968, 2, "pack_pair"),
                 (14, 9, 624, 2, 19968, 2, "pack_pair"),
                 (11, 9, 624, 4, 19968, 2, "pack_pair"),
+                (18, 12, 16, 13, 256, 1, "pack_split"),
+                (19, 12, 16, 13, 256, 1, "pack_split"),
                 (13, 12, 16, 13, 256, 1, "pack_split")):
             with self.subTest(symbol=symbol):
                 self.db.execute("delete from CUPTI_ACTIVITY_KIND_KERNEL")

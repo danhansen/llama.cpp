@@ -118,9 +118,11 @@ struct shape {
     }
 
     ~shape() { cudaFree(table); }
-    void init(int cols) {
+    void init(int cols, int first = 0) {
+        check(cols > 0 && cols <= 16 && first >= 0 && first <= 16-cols, "input columns");
         n=cols;
-        sm72_dense_pack<32><<<dim3(nb,4),dim3(32,4)>>>(static_cast<const float4 *>(r.b),act,nb,n);
+        const float4 * input = static_cast<const float4 *>(r.b) + first*(k/4);
+        sm72_dense_pack<32><<<dim3(nb,4),dim3(32,4)>>>(input,act,nb,n);
         original(ref);
         expected.resize(m*n);
         CUDA_SAFE(cudaMemcpy(expected.data(),ref,m*n*4,cudaMemcpyDeviceToHost));
@@ -170,12 +172,13 @@ struct shape {
         validate(label);
     }
 
-    template<int Warps, int Residency, int Preload>
+    template<int Warps, int Residency, int Preload, bool Single = false>
     void split(bool timed) {
-        const std::string label = "split_w"+std::to_string(Warps)+"r"+std::to_string(Residency)+
+        check(!Single || n == 1, "one live column");
+        const std::string label = (Single ? "one_w" : "split_w")+std::to_string(Warps)+"r"+std::to_string(Residency)+
                                   "p"+std::to_string(Preload);
         auto launch = [&] {
-            sm72_split_q4<Warps, Residency, Preload><<<m/16, dim3(32, Warps), nb*256*sizeof(float)>>>(
+            sm72_split_q4<Warps, Residency, Preload, Single><<<m/16, dim3(32, Warps), nb*(Single ? 16 : 256)*sizeof(float)>>>(
                     table, act, y, nb, m, n);
         };
         check(nb > 0 && nb <= 32 && m%16 == 0, "split dimensions");
@@ -186,6 +189,27 @@ struct shape {
             launch();
         }
         validate(label);
+    }
+
+    void single(bool reverse) {
+        prepare<15,1,0>("prepare", false);
+        // The first three columns are constant fixtures (0, -1, +1).
+        // Use distinct signed inputs for the two single-column trials.
+        init(1, reverse ? 4 : 3);
+        work = 2.0*m*n*k;
+        using trial = void (shape::*)(bool);
+        static const trial splits[] = {
+            &shape::split<13,2,1>,      &shape::split<13,2,1,true>, &shape::split<13,2,2,true>,
+            &shape::split<13,2,4,true>, &shape::split<13,3,1,true>, &shape::split<13,3,2,true>,
+            &shape::split<8,2,1,true>,  &shape::split<8,3,1,true>,  &shape::split<7,2,1,true>,
+            &shape::split<9,2,1,true>,  &shape::split<16,1,1,true>, &shape::split<12,2,1,true>,
+        };
+        constexpr int count = sizeof(splits)/sizeof(*splits);
+        for (int i = 0; i < count; ++i) {
+            (this->*splits[reverse ? count-1-i : i])(true);
+        }
+        check(checked == count, "single-column checks");
+        fprintf(stderr, "confirmed %s checked=%d\n", suffix.c_str(), checked);
     }
 
     void narrow(bool reverse) {
@@ -597,13 +621,14 @@ void pair_sweep(measurement & runner, gguf_context * meta, std::ifstream & model
 } // namespace
 
 int main(int argc,char ** argv) try {
+    const bool single = argc == 4 && std::string(argv[3]) == "--one";
     const bool narrow = argc == 4 && std::string(argv[3]) == "--narrow";
     const bool cache = argc == 4 && std::string(argv[3]) == "--cache";
     const bool pairs = argc == 4 && std::string(argv[3]) == "--pairs";
     const bool even = argc == 4 && std::string(argv[3]) == "--grid-even";
     const bool grid = even || (argc == 4 && std::string(argv[3]) == "--grid");
-    check((argc == 3 || narrow || pairs || grid || cache) && (std::string(argv[1]) == "time" || std::string(argv[1]) == "profile"),
-            "time|profile MODEL [--narrow|--pairs|--grid|--grid-even|--cache]");
+    check((argc == 3 || narrow || single || pairs || grid || cache) && (std::string(argv[1]) == "time" || std::string(argv[1]) == "profile"),
+            "time|profile MODEL [--narrow|--one|--pairs|--grid|--grid-even|--cache]");
     const bool profile=std::string(argv[1])=="profile";
     auto * meta=gguf_init_from_file(argv[2],{true,nullptr});
     std::ifstream model(argv[2],std::ios::binary);
@@ -624,8 +649,10 @@ int main(int argc,char ** argv) try {
             pair_sweep(runner, meta, model, layer, r);
             continue;
         }
-        if (narrow) {
-            shape(runner,meta,model,layer,r ? "attn_v" : "attn_k",r).narrow(r);
+        if (narrow || single) {
+            shape trial(runner,meta,model,layer,r ? "attn_v" : "attn_k",r);
+            if (single) trial.single(r);
+            else trial.narrow(r);
             continue;
         }
         for (int j=0;j<6;++j) {
