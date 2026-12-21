@@ -39,6 +39,8 @@ Replace `--chat` with a quoted prompt or `-` for standard input. For a coding cl
 
 Prompt caching reuses the shared prefix of consecutive requests in the same slot. The first request pays the full cost of prefill. A tool result normally changes a suffix of the conversation. The short-prompt cache fix admits a live sliding window starting at zero, including the interval before any eviction. The launcher disables context shifts. Leave room for the entire response in the 32,768-token budget.
 
+**For reproducible comparisons, keep the batch boundaries fixed.** A cache hit can change which projection and attention kernels see a token. On a 4,386-token prompt, caching 4,096 tokens preserved the original split of 2,048, 2,048 and 290. The top eight reported log probabilities matched at all nine output positions in each of six configurations. Changing the split changed the first greedy choice in both Balanced direct and DFlash2 runs. Replaying the direct input in the same smaller batches reproduced the change without any speculative branches or rollback. The untuned direct control kept its choices but its scores changed. For application tests, compare completed tasks as well as tokens.
+
 ### Choosing a global cache
 
 **Use FP16 for interactive coding.** Choose `--global-kv q4_1` if you need more memory. A 131,584-token slot uses 1,670.50 MiB for the 13 global layers in FP16 and 522.03 MiB in Q4_1. The 39 rolling layers and the five draft layers stay in FP16. The Q4_K model weights do not change.
@@ -63,6 +65,8 @@ These [paired measurements](https://danhansen.github.io/agent-dashboard-pages/pr
 With 28 layers at 128K both formats accepted 191 drafts. Verification took 314.0 ms per pass in FP16 and 341.3 ms in Q4_1. Attention alone took 122.0 and 152.2 ms per pass in the profiles. Short verification read packed blocks directly. Longer prefill batches expanded the global cache. The larger bank trades almost all the saved memory for 11 more expansion layers. It saved about 0.5% in total time on this long prompt. Output length and accepted tokens per pass matter to that comparison.
 
 We also scored the same uninterrupted 128K code history with 28 expansion layers. The original token followed every prediction, so the histories stayed identical. Perplexity on 7,680 sampled prefill positions was 2.0545 in FP16 and 2.0399 in Q4_1. On 8,191 positions from four windows processed in 16-token steps it was 1.6966 and 1.7045. The two paths agreed on their most likely token 95.65% and 97.62% of the time respectively. This is one archive and the short steps use ordinary causal inputs. Whole responses can diverge even with similar average scores.
+
+Of the 10,235 positions where FP16 assigned at least 95% probability to its first choice, Q4_1 with the same bank changed eight. The 95% paired block intervals for the change in perplexity included zero on both sets. With 39 expansion layers the Q4_1 perplexities were 2.0197 and 1.6826. That configuration also changes where projection arithmetic runs. See the [per-depth scores and intervals](https://danhansen.github.io/agent-dashboard-pages/projects/xavier-sm72/cache_depth.html?depth=131072&effect=precision#histories) for all three comparisons.
 
 ### Reproduce earlier experiments
 
