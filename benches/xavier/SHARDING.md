@@ -63,6 +63,31 @@ For Glimmer text, set `LLAMA_LAZY_TOKEN_EMBD=1` together with `-lm dio -lzm on -
 
 Check the server log for `tensor token_embd.weight` with `lazy read enabled` and confirm the full target was offloaded. The CPU mapping is 721.42 MiB for the Q4_K table and about 1,363 MiB for Q8_0. The mapping can still incur file faults. Track those and the kernel swap counters separately. On this unified-memory board mapping the entire Q4 model produced compressed swap traffic during startup. The selective mapping passed the no-swap check on the first 4,096-input, 64-output direct control. First access to new rows can still affect TTFT.
 
+## Direct server runs with real weights
+
+The Q8_0 text model fits on one 32 GB Xavier with the selective input mapping. These six unprofiled runs used one request at a time, 4,096 fresh Rust tokens, 64 generated tokens, FP16 KV, 8,192 context slots and 1,024-row batches. There was no vision encoder, speculative draft or warm DLA bank. Each setting had a separate warm-up. Run Q4, Q8 wide, Q8 standard, then reverse that order. Values below are two-run means except for the memory range.
+
+| Target | Prompt tok/s | Direct tok/s | First token s | Total s | Available at end MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Meta Q4_K · Balanced | 254.15 | 6.11 | 16.13 | 26.44 | 14,477–14,483 |
+| Unsloth Q8_0 · mask 7 | 100.83 | 3.27 | 40.63 | 59.89 | 1,961–1,967 |
+| Unsloth Q8_0 · mask 15 | 127.87 | 3.37 | 32.04 | 50.72 | 1,993–1,998 |
+
+All six outputs and all six separate Nsight replays matched on this prompt, including the 64 token IDs. The same Q8 file gained 26.8% prompt throughput from the wider FP32 accumulation policy. The 1,644 tensor projections per prompt changed from 612 FP16 and 1,032 FP32 accumulation launches to 1,644 FP32. Q4 issued 1,644 INT8 tensor launches. The Q8 vector kernels accounted for 96.6% of direct generation in both settings. The one-row path did not change. The small difference in its measured rate is inconclusive.
+
+Run the text-only server with the [Balanced environment](glimmer_profile.py), `LLAMA_LAZY_TOKEN_EMBD=1` and `GGML_CUDA_SM72_DENSE` set to the listed mask. Use mask 7 for Q4. The following arguments reproduce the server settings.
+
+```bash
+"$BIN/llama-server" -m "$MODEL" -ngl 99 -lm dio -lzm on --no-host --no-repack -fit off -np 1 \
+-c 8192 -b 1024 -ub 1024 -fa on -t 4 --ctx-checkpoints 0 --cache-ram 0 \
+--no-cache-prompt --no-context-shift --no-mmproj --temp 0 -s 72 \
+-ctk f16 -ctv f16 --no-warmup
+```
+
+The test explicitly primed the server with a disjoint 1,024-token input. Request time excludes startup. Check direct I/O support, the 64 KiB system page size, cooling, clocks and paging before comparing. The first Q8 trial had no process swap but system zram writes occurred. Exclude it. The paired series temporarily used THP `never` and swappiness 0, with the original values restored afterward. Both swap-in and swap-out counters stayed flat and the server reported zero swapped pages. File-backed input rows could still incur major faults. Never equate available RAM with safe additional GPU allocations. This experiment does not establish that the draft fits.
+
+Use the [fixed-history comparison](INT4_CHECK.md) to study accuracy separately. The Q8_0 SHA-256 was `3ecb6a111c87cd1ebf51898b2f5472d2d4faeb639ca9dfa058d34fac19a3e77f`.
+
 ## What must cross a link
 
 With two equal ranks, partition 32 query heads and two KV heads into 16 and one. Partition the shared width of the up, gate and down matrices into 9,984 channels per rank. Sum partial results after attention output and after FFN down, before post-normalization. Each rank needs the complete 6,656-element residual. Replicating attention and splitting only the FFN halves this count, retaining both KV heads and the entire attention computation on each rank.
