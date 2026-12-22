@@ -1,6 +1,6 @@
 # Choosing a DFlash2 verification budget on Xavier
 
-Use **16 target rows** for the standard Glimmer 1.5 text configuration. The extra shapes in this branch are experiments. They are disabled in the ordinary [Balanced launcher](MUSE.md#local-inference). The [interactive comparison](https://danhansen.github.io/agent-dashboard-pages/projects/xavier-sm72/glimmer_verification.html) reports warmed, uncached requests at one specific workload.
+Use **16 target rows** for the standard Glimmer 1.5 text configuration. The extra shapes in this branch are experiments. They are disabled in the ordinary [Balanced launcher](MUSE.md#local-inference). The [interactive comparison](https://danhansen.github.io/agent-dashboard-pages/projects/xavier-sm72/glimmer_verification.html) reports warmed requests at fixed lengths with no prompt reuse.
 
 ## What a row buys
 
@@ -9,6 +9,39 @@ The draft runs once for a block of 16 positions. One input is the anchor. Up to 
 This implements the core [DDTree method](https://arxiv.org/abs/2604.12989) with DFlash2's conditional scores. Compare [NVIDIA's description](https://github.com/NVIDIA/TensorRT-Edge-LLM/blob/v0.12.2/docs/source/user_guide/examples/speculative-decoding.md#dflash2-ddtree). Here the live selector considers the available support, the target aliases KV membership by leaf and the usual tree has a 12-leaf cap. The DFlash2 block, proposal support, target budget and number of live leaves are separate quantities. Increasing the budget cannot raise the per-pass ceiling above 15 accepted drafts and one target token for this checkpoint. A tree that runs out of candidates can fall back to the ordinary chain. Short trees can legitimately have a single leaf.
 
 Measure elapsed time and output per pass together. In a 1,024-token completion the first token comes from prefill. The remaining 1,023 equal the number of accepted drafts plus the number of target passes. The speculative rate is this sum divided by the time after the first token. For a proposed change to break even its fractional increase in time per pass must fit within its fractional increase in output per pass.
+
+## What the Xavier resource limits predicted
+
+The benchmark queries the actual device. Our AGX Xavier reported 8 SMs, 65,536 registers and 96 KiB of shared memory per SM, and 512 KiB of shared L2. The 16-row paired FFN reads 134.67 MiB of full-table weights per projection, while its activation panel needs 131.625 KiB at K = 6,656. Even a compact activation panel of 118.625 KiB exceeds available shared memory per block. Only stage smaller chunks when repeated use justifies the copies and barriers.
+
+On SM72 a warp's register allocation rounds to a multiple of 256. For the launches here, count the warps that fit in each of four 16,384-register partitions, then fit whole blocks. Check that count against the per-block limits, shared memory and thread limits. The [CUDA occupancy API](https://docs.nvidia.com/cuda/archive/12.6.3/cuda-c-programming-guide/index.html#occupancy-calculator) gives a ceiling. Measure speed and inspect local memory independently. The [interactive kernel sweep](https://danhansen.github.io/agent-dashboard-pages/projects/xavier-sm72/glimmer_verification.html#kernels) includes an adjustable register model.
+
+| Paired FFN | Registers per thread | Resident warps per SM | Local bytes per thread | Time in µs |
+|---|---:|---:|---:|---:|
+| 16 rows, cap at 128 | 158 → 128 | 12 → 16 | 0 → 0 | 1,358 → 1,361 |
+| 24 rows, three 32 × 8 fragments | 132 → 127 | 12 → 16 | 0 → 0 | 1,805 → 1,597 |
+| 32 rows, four 32 × 8 fragments | 160 → 128 | 12 → 16 | 0 → 16 | 1,923 → 2,529 |
+| 48 rows, three square fragments | 154 → 128 | 12 → 16 | 0 → 0 | 3,381 → 3,107 |
+
+Values are means of two medians at layers 8 and 41, with opposite test order. The same increase in residency had very different effects. At 48 rows the paired square schedule and mixed single schedules both fit the four-block target without spilling. In a warmed 4,096-token Rust prompt with a 1,024-token answer this improved the matched 48-row control from 14.31 to 16.01 tok/s. It did not catch 16 rows. The 16-row release measured 26.53 tok/s in the original width comparison.
+
+### Changes that helped at 16 rows
+
+In the [server experiment](#running-the-server-experiments), replace the 24-row `env.update` call with the following. Leave the default verification budget and leaf limit in place. The switches are experimental and affect both draft and target operations depending on shape.
+
+```python
+env.update(LLAMA_DFLASH_GROUPED_CONV="1", GGML_CUDA_SM72_VERIFY_STREAM="1")
+```
+
+The grouped draft operation removes 90 kernel launches and 60 device-to-device copies for each pass with a draft. The second switch changes how large full-sized vocabulary projections load the packed codes. The two options kept the same greedy output as the installed release in these tests with FP16 KV and the 28-layer DLA prefill bank.
+
+| Coding prompt | Release tok/s | Both changes tok/s | Output tokens per target pass | Generation rate improvement |
+|---|---:|---:|---:|---:|
+| Rust | 26.193 | 26.661 | 5.33 | +1.79% |
+| Python | 25.423 | 25.863 | 5.17 | +1.73% |
+| C++ | 23.403 | 23.774 | 4.76 | +1.59% |
+
+Rust is the mean of two runs in opposite orders. Python ran release first, C++ ran the candidate first. Each run had its own separate Nsight replay. All 1,024 generated token IDs agreed within each prompt. Other prompts and longer histories may change the size of the gain. These are timing and consistency checks. We did not grade the generated programs.
 
 ## Compare the compiled control
 
@@ -126,4 +159,4 @@ This report covers complete group-32 Q4_K table kernels on the server. Other pro
 
 ## Interpreting the results
 
-Changing the schedule for a fixed tree should preserve token IDs. Changing the tree can change the grouping of accepted positions and the next target scores, especially near a tie. Treat those as separate tests. The measured workload was one 4,096-token Rust task with a 1,024-token cap and one request at a time. Larger batches, longer histories, other prompts, and other GPUs need their own comparisons.
+Changing the schedule for a fixed tree should preserve token IDs. Changing the tree can change the grouping of accepted positions and the next target scores, especially near a tie. Treat those as separate tests. The width sweep used one 4,096-token Rust task with a 1,024-token cap and one request at a time. The paired 16-row tests also covered Python and C++ at the same lengths. Larger batches, longer histories, other prompts, and other GPUs need their own comparisons.
