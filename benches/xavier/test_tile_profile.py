@@ -86,6 +86,55 @@ class TileProfile(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     list(summarize(self.db, "generate"))
 
+    def specialization(self, name, args, warps=4, gy=1):
+        self.db.execute("insert or replace into StringIds values (20,?), (21,?)",
+                        (name, f"void {name}<{args}>(...)"))
+        self.db.execute("insert into CUPTI_ACTIVITY_KIND_KERNEL values (1,1,900,1500,20,21,64,?,32,?,80,1)",
+                        (gy, warps))
+
+    def test_current_signatures(self):
+        tile = "4,5,15,1,1,0,-1,(bool)0,(bool)0,(bool)0"
+        for name, args, warps, outputs, producer in (
+                ("sm72_tile_q4", tile, 4, 4096, "pack"),
+                ("sm72_tile_q4", tile+",(bool)0", 4, 4096, "pack"),
+                ("sm72_tile_q4", tile+",(bool)1", 4, 4096, "pack_stream"),
+                ("sm72_split_q4", "13,2,1,false,false", 13, 1024, "pack_split"),
+                ("sm72_pair_q4", "2,6,0,false,false", 2, 2048, "pack_pair")):
+            with self.subTest(name=name, args=args):
+                self.db.execute("delete from CUPTI_ACTIVITY_KIND_KERNEL")
+                self.kernel(200, 300, 4)
+                self.specialization(name, args, warps)
+                row, = summarize(self.db, "generate")
+                self.assertEqual((row["outputs"], row["producer"]), (outputs, producer))
+                self.assertEqual(row["input_pack_ms"], .0001)
+
+    def test_current_gate(self):
+        self.kernel(200, 300, 4)
+        self.kernel(310, 800, 6)
+        self.specialization("sm72_tile_q4", "4,5,15,1,1,0,-1,true,false,false,false")
+        up, gate = summarize(self.db, "generate")
+        self.assertEqual((up["producer"], gate["producer"]), ("pack", "up"))
+        self.assertEqual(gate["input_pack_ms"], 0)
+
+    def test_reject_partial_accounting(self):
+        for name, args, gy in (
+                ("sm72_tile_q4", "4,5,15,1,1,0,-1,false,false,true,false", 2),
+                ("sm72_split_q4", "13,2,1,false,true", 2),
+                ("sm72_pair_q4", "2,6,0,false,true", 2),
+                ("sm72_n8_q4", "3,false,4,12", 1),
+                ("sm72_m8_q4", "2,false,2,4,12", 1),
+                ("sm72_multi_q4", "3,false", 1),
+                ("sm72_mixed_q4", "48,false,4,16", 1),
+                ("sm72_bounded_q4", "3,true,4", 1),
+                ("capped_projection", "3,true,128", 1)):
+            with self.subTest(name=name):
+                self.db.execute("delete from CUPTI_ACTIVITY_KIND_KERNEL")
+                self.kernel(200, 300, 4)
+                self.kernel(330, 540, 5)
+                self.specialization(name, args, gy=gy)
+                with self.assertRaisesRegex(ValueError, "unsupported " + name):
+                    list(summarize(self.db, "generate"))
+
     def test_invalid_sequence(self):
         for reason in ("unresolved", "threads", "group", "duration", "gate"):
             with self.subTest(reason=reason):

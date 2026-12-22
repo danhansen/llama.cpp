@@ -4,7 +4,8 @@
 Use one explicit NVTX interval on a single GPU. The byte count is a logical
 minimum for the lane-ordered weight table. It excludes activations and any
 reloads. The same grid covers every live token count in the 16-column
-tile. A stream-local delay can overlap work in other streams.
+tile. A stream-local delay can overlap work in other streams. Wide and
+rectangular verification schedules need separate shape accounting.
 """
 import argparse
 import csv
@@ -15,6 +16,15 @@ from collections import defaultdict
 from contextlib import closing
 from pathlib import Path
 from statistics import median
+
+
+def flag(values, index, label):
+    # Older builds omit later default-false template parameters.
+    if index >= len(values) or values[index] in ("0", "false"):
+        return False
+    if values[index] in ("1", "true"):
+        return True
+    raise ValueError(f"unrecognized {label}")
 
 
 def projections(db, label):
@@ -41,12 +51,20 @@ def projections(db, label):
         if (name == "sm72_dense_pack" and (gy, bx, by) == (4, 32, 4) and gx > 0 and b > a
                 and re.search(r"sm72_dense_pack<\s*(?:\(int\)\s*)?32\s*>", symbol or "")):
             previous[ctx, stream] = ("pack", gx*256, a, b, 0)
+        if name in ("sm72_n8_q4", "sm72_m8_q4", "sm72_multi_q4", "sm72_mixed_q4", "sm72_bounded_q4",
+                    "capped_projection"):
+            # Do not silently report just the ordinary projections in a mixed range.
+            raise ValueError(f"unsupported {name} in the single-tile projection report")
         if name not in ("sm72_tile_q4", "sm72_split_q4", "sm72_pair_q4"):
             continue
         params = re.search(r"\b"+name+r"<([^>]+)>", symbol or "")
         if not params:
             raise ValueError("missing template parameters")
         values = re.sub(r"\((int|bool)\)|\s", "", params[1]).split(",")
+        single_index = 8 if name == "sm72_tile_q4" else 3
+        flag(values, single_index, "column flag")
+        if flag(values, single_index + 1, "wide flag"):
+            raise ValueError(f"unsupported {name} with Wide=true in the single-tile projection report")
         if int(values[0]) != by or bx != 32 or gy != 1 or min(gx, by) <= 0:
             raise ValueError("unexpected projection geometry")
         if b <= a:
@@ -54,27 +72,22 @@ def projections(db, label):
         m = gx * by * 16
         tables = 1
         gate = False
-        flag_index = {"sm72_tile_q4": 8, "sm72_pair_q4": 3, "sm72_split_q4": 3}.get(name)
-        if flag_index and len(values) > flag_index and values[flag_index] not in ("0", "1", "true", "false"):
-            raise ValueError("unrecognized column flag")
+        streaming = False
         if name == "sm72_tile_q4":
-            # The optional eighth template parameter selects a gated write.
-            # A ninth flag makes the single-column count static. It
-            # does not turn this projection into an in-place gate.
-            if len(values) not in (7, 8, 9):
+            if not 7 <= len(values) <= 11:
                 raise ValueError("unexpected tile parameters")
             if int(values[2]) != 15:
                 continue   # header-only and partial tables read the original codes
-            flag = values[7] if len(values) >= 8 else "false"
-            if flag not in ("0", "1", "true", "false"):
-                raise ValueError("unrecognized epilogue")
-            gate = flag in ("1", "true")
+            gate = flag(values, 7, "epilogue")
+            streaming = flag(values, 10, "streaming flag")
+            if gate and streaming:
+                raise ValueError("unsupported streaming gate")
         elif name == "sm72_split_q4":
-            if len(values) not in (3, 4) or not 1 <= by <= 16 or int(values[2]) not in (1, 2, 4):
+            if not 3 <= len(values) <= 5 or not 1 <= by <= 16 or int(values[2]) not in (1, 2, 4):
                 raise ValueError("unexpected split schedule")
             m = gx * 16
         else:
-            if len(values) not in (3, 4) or by % 2 or int(values[2]) not in (0, 1, 2):
+            if not 3 <= len(values) <= 5 or by % 2 or int(values[2]) not in (0, 1, 2):
                 raise ValueError("unexpected pair schedule")
             # In sibling mode each pair of warps shares one output tile.
             if int(values[2]) == 2:
@@ -87,6 +100,8 @@ def projections(db, label):
             raise ValueError("gate and up dimensions differ")
         if name == "sm72_tile_q4" and not gate:
             previous[ctx, stream] = ("up", k, a, b, m)
+            if streaming:
+                kind = "pack_stream"
         elif name == "sm72_split_q4":
             kind = "pack_split"
         elif name == "sm72_pair_q4":
