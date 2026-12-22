@@ -28,15 +28,15 @@ SAMPLES = (
 )
 
 
-def trained_blocks(packed, scales, offsets, heads, count):
+def trained_blocks(packed, scales, offsets, heads, count, start=0):
     if packed.ndim != 2 or scales.ndim != 2 or offsets.shape != scales.shape:
         raise ValueError("invalid source dimensions")
     rows, width = scales.shape
-    if (rows, width*128) != packed.shape or not 0 < count <= scales.size:
+    if (rows, width*128) != packed.shape or start < 0 or not 0 < count <= scales.size-start:
         raise ValueError("inconsistent source packing or sample size")
     if packed.dtype != np.uint8 or scales.dtype != np.dtype("<f2") or offsets.dtype != scales.dtype:
         raise ValueError("expected U8 codes and two F16 coefficient tables")
-    row, group = np.divmod(np.arange(count), width)
+    row, group = np.divmod(np.arange(start, start+count), width)
     if heads:
         # HF pairs rows separated by half a head. GGUF interleaves them.
         if heads < 1 or rows % (heads*2):
@@ -67,7 +67,7 @@ def bf16(x):
     return ((f+0x7fff+((f >> 16) & 1)) >> 16).astype("<u2")
 
 
-def compare(source, raw):
+def measure(source, raw):
     q, d, z = source
     codes, scale, minimum = unpack_gguf(raw)
     count = raw.shape[0]
@@ -75,8 +75,8 @@ def compare(source, raw):
         raise ValueError("incompatible block counts")
     want = ((q+z)*d).ravel()
     got = (codes*scale[:, :, None]-minimum[:, :, None]).ravel()
-    if not (np.isfinite(want).all() and np.isfinite(got).all() and (d>0).all() and np.any(want)):
-        raise ValueError("invalid or empty sample")
+    if not (np.isfinite(want).all() and np.isfinite(got).all() and (d>0).all()):
+        raise ValueError("invalid sample")
     # The additive constant is a product of a half and a 6-bit integer.
     # Enumerate the nearest half for all nonzero choices and include zero.
     coeff = np.arange(1, 64)
@@ -92,7 +92,20 @@ def compare(source, raw):
                 scale_differences=np.count_nonzero(scale != d),
                 suboptimal_offsets=np.count_nonzero(np.abs(minimum-target) > best[:, None]),
                 bf16_differences=np.count_nonzero(bf16(want) != bf16(got)),
-                relative_rms_pct=round(100*math.sqrt(np.sum((want-got)**2)/np.sum(want**2)), 7))
+                squared_error=np.sum((want-got)**2), squared_norm=np.sum(want**2))
+
+
+def summarize(stats):
+    data = dict(stats)
+    norm = data.pop("squared_norm")
+    if not norm > 0:
+        raise ValueError("empty sample")
+    data["relative_rms_pct"] = round(100*math.sqrt(data.pop("squared_error")/norm), 7)
+    return data
+
+
+def compare(source, raw):
+    return summarize(measure(source, raw))
 
 
 def tensor_index(root):
@@ -108,7 +121,8 @@ def tensor_index(root):
                 raise ValueError("invalid header size")
             fields = json.loads(f.read(length))
         for name, spec in fields.items():
-            if name == "__metadata__" or not name.endswith((".weight_packed", ".weight_scale", ".weight_offset")):
+            if name == "__metadata__" or not name.endswith((".weight_packed", ".weight_scale", ".weight_offset",
+                                                            ".weight")):
                 continue
             if name in index:
                 raise ValueError("duplicate source tensor "+name)
@@ -118,8 +132,10 @@ def tensor_index(root):
         path, start, size, spec = index[name]
         shape = spec["shape"]
         a, b = spec["data_offsets"]
-        dtype = np.dtype({"F16":"<f2", "U8":"u1"}[spec["dtype"]])
-        if not (0 <= a < b <= size-start and len(shape)==2 and min(shape)>0 and
+        rank = 1 if name.endswith(".weight") else 2
+        expected = "BF16" if rank == 1 else "U8" if name.endswith("_packed") else "F16"
+        dtype = np.dtype({"F16":"<f2", "U8":"u1", "BF16":"<u2"}[expected])
+        if not (spec["dtype"] == expected and 0 <= a < b <= size-start and len(shape)==rank and min(shape)>0 and
                 math.prod(shape)*dtype.itemsize == b-a):
             raise ValueError("invalid tensor extent "+name)
         return np.memmap(path, mode="r", offset=start+a, dtype=dtype, shape=tuple(shape))

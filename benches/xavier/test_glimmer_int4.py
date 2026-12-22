@@ -10,7 +10,8 @@ try:
 except ImportError:
     np = None
 else:
-    from check_glimmer_int4 import bf16, compare, tensor_index, trained_blocks
+    from check_glimmer_int4 import bf16, compare, measure, summarize, tensor_index, trained_blocks
+    from audit_glimmer_text import reference_norm, schema
 
 
 @unittest.skipIf(np is None, "INT4 audit requires NumPy")
@@ -31,6 +32,12 @@ class GlimmerINT4(unittest.TestCase):
             tensors = [get("q.weight_"+key) for key in ("packed", "scale", "offset")]
             self.assertTrue(all(not t.flags.writeable for t in tensors))
             codes, d, z = trained_blocks(*tensors, heads=2, count=15)
+            for start, count in ((0, 5), (5, 9), (14, 1)):
+                for actual, full in zip(trained_blocks(*tensors, 2, count, start), (codes, d, z)):
+                    np.testing.assert_array_equal(actual, full[start:start+count])
+            for start, count in ((-1, 1), (16, 1), (2, 15), (0, 0)):
+                with self.assertRaises(ValueError):
+                    trained_blocks(*tensors, 2, count, start)
             del tensors
         order = ids[[0, 2, 1, 3, 4, 6, 5, 7]].ravel()[:15]
         np.testing.assert_array_equal(codes[:, 0], order)
@@ -68,3 +75,35 @@ class GlimmerINT4(unittest.TestCase):
     def test_bf16_ties(self):
         bits = np.array([0x3f808000, 0x3f818000, 0xbf808000, 0xbf818000], dtype="<u4")
         np.testing.assert_array_equal(bf16(bits.view("<f4")), [0x3f80, 0x3f82, 0xbf80, 0xbf82])
+
+    def test_merge_rms_weights_by_energy(self):
+        from collections import Counter
+        q = np.arange(256, dtype=np.uint8)[None, :] % 16
+        src = np.repeat(q, 3, axis=0), np.array([[1.0], [2.0], [0.25]]), np.zeros((3, 1))
+        data = np.zeros((3, 144), dtype=np.uint8)
+        data[:, :2] = np.array([1.0, 2.0, 0.5], dtype="<f2").view("u1").reshape(3, 2)
+        data[:, 4:8] = data[:, 12:16] = 1
+        data[:, 16:] = q[:, :128]*17
+        stats = Counter()
+        for bounds in (slice(0, 2), slice(2, 3)):
+            stats.update(measure(tuple(v[bounds] for v in src), data[bounds]))
+        self.assertEqual(summarize(stats), compare(src, data))
+        self.assertEqual(stats["codes"], 768)
+        self.assertEqual(stats["code_differences"], 0)
+        self.assertEqual(stats["scale_differences"], 8)
+
+    def test_synthesized_and_shifted_norms(self):
+        cfg = dict(num_hidden_layers=52, num_attention_heads=32, num_key_value_heads=2,
+                   qk_scale_factor=3.87, hidden_size=3, head_dim=2)
+        mapping = {name: (module, heads, shift) for name, module, heads, shift in schema(cfg)}
+        self.assertEqual(len(mapping), 731)
+        self.assertEqual(sum(t is None for _, _, t in mapping.values()), 418)
+        self.assertEqual(mapping["blk.51.attn_k"][1], 2)
+        words = np.array([0x3f80, 0xbf00, 0x4000], dtype="<u2")
+        def read(name):
+            module, _, shift = mapping[name]
+            return reference_norm(lambda key: words, module, shift, cfg)
+        np.testing.assert_array_equal(read("output_norm"), [1, -0.5, 2])
+        np.testing.assert_array_equal(read("blk.12.post_ffw_norm"), [2, 0.5, 3])
+        np.testing.assert_array_equal(read("blk.0.attn_q_norm"), np.full(2, 3.87, dtype="<f4"))
+        np.testing.assert_array_equal(read("blk.2.attn_k_norm"), [1, 1])
