@@ -1106,6 +1106,14 @@ bool sm72_direct_imma(int64_t rows) {
     return enabled && rows == 1;
 }
 
+template<bool Pair>
+static void sm72_verify_multi(const uint4 * a, const uint4 * b, const sm72_dense_inputs * x, float * y,
+                              int blocks, int m, int n, cudaStream_t stream) {
+    GGML_ASSERT(m%64 == 0 && (n == 32 || n == 48 || n == 64));
+    auto kernel = n == 32 ? sm72_multi_q4<2,Pair> : n == 48 ? sm72_multi_q4<3,Pair> : sm72_multi_q4<4,Pair>;
+    kernel<<<m/(Pair ? 32 : 64),dim3(32,4),0,stream>>>(a,b,x,y,blocks,m);
+}
+
 static bool sm72_verify_mat(const ggml_tensor * w, const sm72_dense_inputs * x, float * y,
                             int blocks, int m, int n, cudaStream_t stream) {
     if ((n>16 && !sm72_wide_verify(n)) || m%64!=0) return false;
@@ -1128,7 +1136,9 @@ static bool sm72_verify_mat(const ggml_tensor * w, const sm72_dense_inputs * x, 
                 data, x, y, blocks, m, n);
             return true;
         }
-        if (n > 16) {
+        if (sm72_wide_verify(n) == 2) {
+            sm72_verify_multi<false>(data, nullptr, x, y, blocks, m, n, stream);
+        } else if (n > 16) {
             sm72_tile_q4<4,5,15,1,1,0,-1,false,false,true><<<dim3(m/64,n/16),dim3(32,4),0,stream>>>(
                 src,data,x,y,blocks,m,n);
         } else if (single) {
@@ -2411,6 +2421,12 @@ bool sm72_verify_pair(ggml_backend_cuda_context & ctx, const ggml_tensor * up,
     ggml_cuda_pool_alloc<sm72_dense_inputs> packed(ctx.pool(), blocks*tiles);
     sm72_dense_pack<32><<<dim3(blocks, 4*tiles), dim3(32, 4), 0, stream>>>(
         static_cast<const float4 *>(x->data), packed.get(), blocks, n);
+    if (sm72_wide_verify(n) == 2) {
+        sm72_verify_multi<true>(static_cast<const uint4 *>(a->data), static_cast<const uint4 *>(b->data),
+                                packed.get(), dst, blocks, m, n, stream);
+        CUDA_CHECK(cudaGetLastError());
+        return true;
+    }
     if (n > 16) {
         sm72_pair_q4<2, 6, 0, false, true><<<dim3(m/32,tiles), dim3(32,2), 0, stream>>>(
             static_cast<const uint4 *>(a->data), static_cast<const uint4 *>(b->data), packed.get(), dst, blocks, m, n);

@@ -170,6 +170,76 @@ struct sm72_verify_read {
     __device__ __forceinline__ uint4 operator()(const uint4 * p, int) const { return *p; }
 };
 
+// A complete table has four groups of 32 packed words followed by eight
+// float4 coefficients. Share each read across whole 16-column WMMA tiles,
+// preserving the order of every integer dot product and FP32 correction.
+template<int Tiles, bool Pair>
+static __global__ void __launch_bounds__(128, Tiles < 4 ? 3 : 2) sm72_multi_q4(
+        const uint4 * __restrict__ a, const uint4 * __restrict__ b,
+        const sm72_dense_inputs * __restrict__ x, float * __restrict__ y, int blocks, int m) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 720
+    static_assert(Tiles >= 2 && Tiles <= 4);
+    const int lane = threadIdx.x, g = lane/4, p = lane%4;
+    const int tile = (blockIdx.x*4 + threadIdx.y)/(Pair ? 2 : 1);
+    const bool gate = Pair && (threadIdx.y & 1);
+    const auto * table = gate ? b : a;
+    float result[Tiles][8] = {};
+#pragma unroll 1
+    for (int j = 0; j < blocks; ++j) {
+        const auto * codes = table + (tile*blocks+j)*sm72_t_size<15>::words;
+        float partial[Tiles][8] = {};
+#pragma unroll 1
+        for (int z = 0; z < 4; ++z) {
+            const uint4 raw = codes[32*z+lane];
+#pragma unroll
+            for (int t = 0; t < Tiles; ++t) {
+                const auto & inp = x[t*blocks+j];
+                sm72_v_group<0,1>(raw, inp.x[2*z  ][lane], inp.scale[2*z  ][p], partial[t]);
+                sm72_v_group<4,1>(raw, inp.x[2*z+1][lane], inp.scale[2*z+1][p], partial[t]);
+            }
+        }
+        const float4 dm = reinterpret_cast<const float4 *>(codes + 128)[g];
+#pragma unroll
+        for (int t = 0; t < Tiles; ++t) {
+            const float4 sum = x[t*blocks+j].sum_block[p];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float d = (i&2) ? dm.z : dm.x, u = (i&2) ? dm.w : dm.y;
+                result[t][i] += d*partial[t][i] - u*sm72_dense_lane(sum, 2*(i/4)+i%2);
+            }
+        }
+    }
+    if constexpr (Pair) {
+        // Keep one accumulator per projection in sibling warps. The up
+        // warp hands off its result once, after the complete K reduction.
+        __shared__ float up[2][Tiles][8][32];
+        const int pair = threadIdx.y/2;
+        if (!gate) {
+#pragma unroll
+            for (int t = 0; t < Tiles; ++t) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) up[pair][t][i][lane] = result[t][i];
+            }
+        }
+        __syncthreads();
+        if (!gate) return;
+#pragma unroll
+        for (int t = 0; t < Tiles; ++t) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) result[t][i] = ggml_cuda_op_silu_single(result[t][i]) * up[pair][t][i][lane];
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < Tiles; ++t) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int col = 16*t + 2*p + 8*(i/4) + i%2;
+            y[col*m + tile*16 + g + 8*((i/2)%2)] = result[t][i];
+        }
+    }
+#endif
+}
+
 // Consume one or two complete 16-row tables in a warp. No barrier is
 // needed inside a tile. A caller reusing the inputs within one grid must
 // establish producer visibility before entering this function.

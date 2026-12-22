@@ -618,25 +618,102 @@ void pair_sweep(measurement & runner, gguf_context * meta, std::ifstream & model
     check(gate.checked == expected, "pair sweep");
     fprintf(stderr, "confirmed %s checked=%d\n",gate.suffix.c_str(),gate.checked);
 }
+// Compare against independent launches of the shipping 16-column kernels.
+// The input allocation for this sweep holds 64 FP32 columns.
+template<int Tiles, bool Pair>
+void wide_trial(shape & a, shape * b, bool reverse) {
+    constexpr int n = 16*Tiles;
+    const int k = a.k, m = a.m, nb = a.nb;
+    check((!Pair || (b && b->m == m && b->k == k)) && m%64 == 0 && k <= M &&
+          sizeof(sm72_dense_inputs)*Tiles*nb < (32u<<20) && size_t(n)*m*sizeof(float) <= (16u<<20),
+          "wide dimensions");
+    const uint4 * gate = Pair ? b->table : nullptr;
+    init_vector<<<(k*n+255)/256,256>>>(static_cast<float *>(a.r.b),k*n,k);
+    sm72_dense_pack<32><<<dim3(nb,Tiles*4),dim3(32,4)>>>(static_cast<const float4 *>(a.r.b),a.act,nb,n);
+    for (int t = 0; t < Tiles; ++t) {
+        if constexpr (Pair) {
+            sm72_pair_q4<2,6,0><<<m/32,dim3(32,2)>>>(a.table,gate,a.act+t*nb,a.ref+t*16*m,nb,m,16);
+        } else {
+            sm72_tile_q4<4,5,15,1,1,0,-1><<<m/64,dim3(32,4)>>>(a.w,a.table,a.act+t*nb,a.ref+t*16*m,nb,m,16);
+        }
+    }
+    const size_t bytes_out = size_t(n)*m*sizeof(float);
+    a.expected.resize(n*m);
+    a.observed.resize(n*m);
+    CUDA_SAFE(cudaMemcpy(a.expected.data(),a.ref,bytes_out,cudaMemcpyDeviceToHost));
+    check(std::all_of(a.expected.begin(),a.expected.end(),[](float x){return std::isfinite(x);}),"wide reference");
+    for (int pass = 0; pass < 2; ++pass) {
+        const bool reuse = (pass == 1) != reverse;
+        const std::string label = (reuse ? "reuse" : "tiles") + std::to_string(n) + a.suffix;
+        auto launch = [&] {
+            if (reuse) {
+                sm72_multi_q4<Tiles,Pair><<<m/(Pair ? 32 : 64),dim3(32,4)>>>(a.table,gate,a.act,a.y,nb,m);
+            } else if constexpr (Pair) {
+                sm72_pair_q4<2,6,0,false,true><<<dim3(m/32,Tiles),dim3(32,2)>>>(a.table,gate,a.act,a.y,nb,m,n);
+            } else {
+                sm72_tile_q4<4,5,15,1,1,0,-1,false,false,true><<<dim3(m/64,Tiles),dim3(32,4)>>>(
+                    a.w,a.table,a.act,a.y,nb,m,n);
+            }
+        };
+        auto validate = [&] {
+            CUDA_SAFE(cudaMemcpy(a.observed.data(),a.y,bytes_out,cudaMemcpyDeviceToHost));
+            check(std::memcmp(a.expected.data(),a.observed.data(),bytes_out)==0,"wide arithmetic");
+        };
+        CUDA_SAFE(cudaMemset(a.y,0xff,bytes_out));
+        launch();
+        validate();
+        const double weights = double(m)*nb*136*(Pair ? 2 : 1);
+        a.r.measure(label,m,k,n,2.*m*k*n*(Pair ? 2 : 1),weights,launch);
+        validate();
+    }
+}
+
+template<bool Pair>
+void wide_trials(shape & a, shape * b, bool reverse) {
+    wide_trial<2,Pair>(a,b,reverse);
+    wide_trial<3,Pair>(a,b,reverse);
+    wide_trial<4,Pair>(a,b,reverse);
+}
+
+void wide_sweep(measurement & runner, gguf_context * meta, std::ifstream & model, int layer, bool reverse) {
+    {
+        shape up(runner,meta,model,layer,"ffn_up",reverse);
+        up.prepare<15,1,0>("up",false);
+        shape gate(runner,meta,model,layer,"ffn_gate",reverse);
+        gate.prepare<15,1,0>("gate",false);
+        wide_trials<true>(up,&gate,reverse);
+    }
+    for (const char * name : {"ffn_down","attn_q","output"}) {
+        shape matrix(runner,meta,model,layer,name,reverse);
+        matrix.prepare<15,1,0>(name,false);
+        wide_trials<false>(matrix,nullptr,reverse);
+    }
+    std::fprintf(stderr,"confirmed wide layer=%d checked=24\n",layer);
+}
 } // namespace
 
 int main(int argc,char ** argv) try {
+    const bool wide = argc == 4 && std::string(argv[3]) == "--wide";
     const bool single = argc == 4 && std::string(argv[3]) == "--one";
     const bool narrow = argc == 4 && std::string(argv[3]) == "--narrow";
     const bool cache = argc == 4 && std::string(argv[3]) == "--cache";
     const bool pairs = argc == 4 && std::string(argv[3]) == "--pairs";
     const bool even = argc == 4 && std::string(argv[3]) == "--grid-even";
     const bool grid = even || (argc == 4 && std::string(argv[3]) == "--grid");
-    check((argc == 3 || narrow || single || pairs || grid || cache) && (std::string(argv[1]) == "time" || std::string(argv[1]) == "profile"),
-            "time|profile MODEL [--narrow|--one|--pairs|--grid|--grid-even|--cache]");
+    check((argc == 3 || narrow || single || pairs || grid || cache || wide) && (std::string(argv[1]) == "time" || std::string(argv[1]) == "profile"),
+            "time|profile MODEL [--narrow|--one|--pairs|--grid|--grid-even|--cache|--wide]");
     const bool profile=std::string(argv[1])=="profile";
     auto * meta=gguf_init_from_file(argv[2],{true,nullptr});
     std::ifstream model(argv[2],std::ios::binary);
     check(meta && model.good(),"GGUF");
-    measurement runner(profile,32,M);
+    measurement runner(profile,wide ? 128 : 32,M);
     if (profile) CUDA_SAFE(cudaProfilerStart());
     for (int r=0;r<2;++r) {
         const int layer=r?41:8;
+        if (wide) {
+            wide_sweep(runner,meta,model,layer,r);
+            continue;
+        }
         if (cache) {
             cache_projections(runner,meta,model,layer,r);
             continue;
