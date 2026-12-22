@@ -130,7 +130,7 @@ static void compare_logits() {
                     path.parent[j] = j-1;
                     path.token[j] = (pass*7 + j)%64;
                 }
-                GGML_ASSERT(llama_decode_greedy_path(ctx, batch.get(), &path) == 0);
+                GGML_ASSERT(llama_decode_greedy_path_v2(ctx, batch.get(), &path) == 0);
                 GGML_ASSERT(!path.count && !path.submitted);
             } else {
                 GGML_ASSERT(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
