@@ -13,7 +13,7 @@ import sys
 
 import numpy as np
 
-from check_glimmer_int4 import LAYERS, bf16, measure, summarize, tensor_index, trained_blocks, unpack_gguf
+from check_glimmer_int4 import LAYERS, bf16, logical_shape, measure, summarize, tensor_index, trained_blocks, unpack_gguf
 
 
 def schema(cfg):
@@ -84,7 +84,7 @@ def audit_matrix(tensor, get, module, heads, chunk):
     scales = get(module+".weight_scale")
     offsets = get(module+".weight_offset")
     if (tensor.tensor_type != gguf.GGMLQuantizationType.Q4_K or
-            tuple(tensor.shape) != (codes.shape[1]*2, codes.shape[0])):
+            logical_shape(tensor) != (codes.shape[1]*2, codes.shape[0])):
         raise ValueError("incompatible target tensor "+tensor.name)
     data = tensor.data.reshape(-1, 144)
     if len(data) != scales.size:
@@ -126,7 +126,7 @@ def scan(root, gguf_path, chunk=2048, workers=1):
             return dict(tensor=name, kind="Q4_K", weights=stats.pop("codes"), **stats)
         ref = reference_norm(get, module, transform, cfg)
         value = tensor.data.ravel()
-        if (tensor.tensor_type != gguf.GGMLQuantizationType.F32 or value.shape != ref.shape or
+        if (tensor.tensor_type != gguf.GGMLQuantizationType.F32 or logical_shape(tensor) != ref.shape or value.shape != ref.shape or
                 not np.isfinite(value).all() or not np.isfinite(ref).all()):
             raise ValueError("invalid norm "+name)
         return dict(tensor=name, kind="F32", weights=value.size, norm_differences=np.count_nonzero(value != ref),

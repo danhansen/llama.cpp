@@ -28,6 +28,16 @@ SAMPLES = (
 )
 
 
+def logical_shape(tensor):
+    """GGML implicitly pads slow axes with ones. Some writers store all four."""
+    shape = tuple(map(int, tensor.shape))
+    if not 1 <= len(shape) <= 4 or min(shape) < 1:
+        raise ValueError("invalid GGUF shape")
+    while len(shape) > 1 and shape[-1] == 1:
+        shape = shape[:-1]
+    return shape
+
+
 def trained_blocks(packed, scales, offsets, heads, count, start=0):
     if packed.ndim != 2 or scales.ndim != 2 or offsets.shape != scales.shape:
         raise ValueError("invalid source dimensions")
@@ -150,7 +160,7 @@ def run(root, path, count):
     for name, module, heads in SAMPLES:
         t = tensors[name+".weight"]
         raw = source(module+".weight_packed")
-        if t.tensor_type != gguf.GGMLQuantizationType.Q4_K or tuple(t.shape) != (raw.shape[1]*2, raw.shape[0]):
+        if t.tensor_type != gguf.GGMLQuantizationType.Q4_K or logical_shape(t) != (raw.shape[1]*2, raw.shape[0]):
             raise ValueError("incompatible target tensor "+name)
         sample = trained_blocks(raw, source(module+".weight_scale"), source(module+".weight_offset"), heads, count)
         data = t.data.reshape(-1, 144)[:count]

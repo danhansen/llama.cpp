@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import struct
 import tempfile
+from types import SimpleNamespace
 import unittest
 
 try:
@@ -12,10 +13,27 @@ except ImportError:
 else:
     from check_glimmer_int4 import bf16, compare, measure, summarize, tensor_index, trained_blocks
     from audit_glimmer_text import reference_norm, schema
+    from check_glimmer_int4 import logical_shape
+    from compare_glimmer_metadata import compare as compare_metadata
 
 
 @unittest.skipIf(np is None, "INT4 audit requires NumPy")
 class GlimmerINT4(unittest.TestCase):
+    def test_explicit_trailing_axes(self):
+        for dims, expected in [([6], (6,)), ([6, 1, 1, 1], (6,)), ([6, 2, 1, 1], (6, 2)),
+                               ([6, 1, 2, 1], (6, 1, 2)), ([1, 3], (1, 3))]:
+            self.assertEqual(logical_shape(SimpleNamespace(shape=dims)), expected)
+        for dims in ([], [1, 0], [1, 1, 1, 1, 1]):
+            with self.assertRaises(ValueError):
+                logical_shape(SimpleNamespace(shape=dims))
+
+    def test_metadata_differences(self):
+        ref = ({"template": b"a"}, {"token_embd.weight": (6, 9)})
+        compare_metadata(ref, ref)
+        for bad in (({}, ref[1]), ({"template": b"b"}, ref[1]), (ref[0], {"token_embd.weight": (9, 6)})):
+            with self.assertRaises(ValueError):
+                compare_metadata(ref, bad)
+
     def test_rotary_rows_across_shards(self):
         # Two four-row heads, two quantization blocks per row.
         ids = np.arange(16, dtype=np.uint8).reshape(8, 2)

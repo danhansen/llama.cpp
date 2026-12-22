@@ -30,9 +30,12 @@ For complete files, keep the three text shards and Meta’s `config.json` togeth
 
 ```bash
 export PYTHONPATH=gguf-py
+python3 -B benches/xavier/compare_glimmer_metadata.py "$PACKED_DIR" "$META_Q4" "$UNSLOTH_Q4" "$UNSLOTH_Q8"
 python3 -B benches/xavier/audit_glimmer_text.py "$PACKED_DIR" "$META_Q4" --workers 3 > meta-text.csv
 python3 -B benches/xavier/audit_glimmer_text.py "$PACKED_DIR" "$UNSLOTH_Q4" --workers 3 > xl-text.csv
 ```
+
+The metadata comparison covers the tokenizer, chat template and named tensor shapes. It treats an omitted automatic EOS flag as the BPE default of false. Some writers store four axes even for vectors. Only trailing singleton axes are implicit in GGML. An interior singleton must remain in place.
 
 A successful scan emits one row per tensor. Verify that all 731 rows are present and inspect nonzero differences. The scanner checks the global and local layer pattern, sliding window, rotary dimension and base, head geometry, soft cap and output multiplier. All 418 Q4_K matrices are compared in slices of 2,048 blocks by default. The row permutation is inverted for both Q and K, including when a slice ends inside a head. The relative RMS calculation combines the sums of squared errors and reference values before taking the square root.
 
