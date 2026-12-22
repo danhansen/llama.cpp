@@ -1090,6 +1090,7 @@ static __global__ void __launch_bounds__(128, Residency) sm72_resident_batch(
 
 #include "sm72-verify.cuh"
 #include "sm72-verify-n8.cuh"
+#include "sm72-verify-m8.cuh"
 
 void sm72_verify_prepare(const ggml_tensor * w, uint4 * dst, int * status, bool packed, cudaStream_t stream) {
     const int blocks=int(w->ne[0]/256), m=int(w->ne[1]);
@@ -1141,6 +1142,15 @@ template<bool Pair>
 static void sm72_verify_multi(const uint4 * a, const uint4 * b, const sm72_dense_inputs * x, float * y,
                               int blocks, int m, int n, cudaStream_t stream) {
     GGML_ASSERT(m%64 == 0 && sm72_wide_verify(n) == 2);
+    // At four 16-row tiles, the two 8x32 fragments keep the same table
+    // reuse with fewer registers. Keep smaller requests on their own paths.
+    static const bool m8 = ggml_cuda_env_flag("GGML_CUDA_SM72_VERIFY_M8");
+    if (m8 && n == 64) {
+        constexpr int warps = Pair ? 2 : 4;
+        constexpr int stride = 16*warps/(Pair ? 2 : 1);
+        sm72_m8_q4<2,Pair,2,warps,12><<<m/stride,dim3(32,warps),0,stream>>>(a,b,x,y,blocks,m);
+        return;
+    }
     auto kernel = n <= 32 ? sm72_multi_q4<2,Pair> : n == 48 ? sm72_multi_q4<3,Pair> : sm72_multi_q4<4,Pair>;
     kernel<<<m/(Pair ? 32 : 64),dim3(32,4),0,stream>>>(a,b,x,y,blocks,m,n);
 }

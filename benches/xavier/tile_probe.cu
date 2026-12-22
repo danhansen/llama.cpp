@@ -23,6 +23,7 @@ static __global__ void pair_reference(float * up, const float * gate, int count)
 
 #include "../../ggml/src/ggml-cuda/sm72-verify.cuh"
 #include "../../ggml/src/ggml-cuda/sm72-verify-n8.cuh"
+#include "../../ggml/src/ggml-cuda/sm72-verify-m8.cuh"
 
 namespace {
 static __global__ void init_vector(float * data,int count,int k) {
@@ -632,7 +633,15 @@ void resources(const std::string & label, Kernel fn, int warps) {
 }
 
 #include "activation_panels.cuh"
-#include "verification_m8.cuh"
+
+template<int Groups, bool Pair, int Halves, int Warps, int Target>
+void m8_trial(shape & a, const uint4 * gate, int n, const std::string & label, bool describe) {
+    constexpr int stride = 8*Halves*Warps/(Pair ? 2 : 1);
+    check(n == 32*Groups && a.m%stride == 0, "8x32 projection");
+    auto fn = sm72_m8_q4<Groups,Pair,Halves,Warps,Target>;
+    if (describe) return resources(label,fn,Warps);
+    fn<<<a.m/stride,dim3(32,Warps)>>>(a.table,gate,a.act,a.y,a.nb,a.m);
+}
 
 void device_limits() {
     cudaDeviceProp p{};

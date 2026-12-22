@@ -1,11 +1,11 @@
-// Measure the third SM72 WMMA INT8 shape using the same validated table
+// Cover 32 or 64 input columns on SM72 using the same validated table
 // and group-32 activation pack. The weight half selects eight of the
 // sixteen channels. The second operand spans two adjacent input panels.
 #pragma once
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 720
 template<int Shift>
-__device__ __forceinline__ void m8_dot(const uint2 codes, const uint4 lo, const uint4 hi,
+static __device__ __forceinline__ void sm72_m8_dot(const uint2 codes, const uint4 lo, const uint4 hi,
         const float4 l, const float4 h, float (&out)[8]) {
     using namespace nvcuda::wmma;
     fragment<matrix_a,8,32,16,signed char,row_major> a;
@@ -29,12 +29,13 @@ __device__ __forceinline__ void m8_dot(const uint2 codes, const uint4 lo, const 
 #endif
 
 template<int Groups, bool Pair, int Halves, int Warps, int Target>
-__global__ void __launch_bounds__(32*Warps,Target/Warps)
-m8_projection(const uint4 * __restrict__ a, const uint4 * __restrict__ b,
+static __global__ void __launch_bounds__(32*Warps,Target/Warps)
+sm72_m8_q4(const uint4 * __restrict__ a, const uint4 * __restrict__ b,
         const sm72_dense_inputs * __restrict__ x, float * __restrict__ y, int blocks, int m) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 720
     static_assert((Halves == 1 || Halves == 2) && (Groups == 1 || Groups == 2));
     static_assert(Warps%2 == 0 && Target%Warps == 0);
+    // Each CTA covers a whole output tile. Never split a pair across a barrier.
     const int lane = threadIdx.x, g = lane/4, p = lane%4, warp = threadIdx.y;
     const int base = (blockIdx.x*Warps+warp)/(Pair ? 2 : 1);
     const int tile = base/(2/Halves);
@@ -63,9 +64,9 @@ m8_projection(const uint4 * __restrict__ a, const uint4 * __restrict__ b,
                 const auto & r = x[(2*t+1)*blocks+j];
 #pragma unroll
                 for (int side = 0; side < Halves; ++side) {
-                    m8_dot<0>(codes[side],l.x[2*z][lane],r.x[2*z][lane],
+                    sm72_m8_dot<0>(codes[side],l.x[2*z][lane],r.x[2*z][lane],
                                l.scale[2*z][p],r.scale[2*z][p],partial[t][side]);
-                    m8_dot<4>(codes[side],l.x[2*z+1][lane],r.x[2*z+1][lane],
+                    sm72_m8_dot<4>(codes[side],l.x[2*z+1][lane],r.x[2*z+1][lane],
                                l.scale[2*z+1][p],r.scale[2*z+1][p],partial[t][side]);
                 }
             }
@@ -122,13 +123,4 @@ m8_projection(const uint4 * __restrict__ a, const uint4 * __restrict__ b,
         }
     }
 #endif
-}
-
-template<int Groups, bool Pair, int Halves, int Warps, int Target>
-void m8_trial(shape & a, const uint4 * gate, int n, const std::string & label, bool describe) {
-    constexpr int stride = 8*Halves*Warps/(Pair ? 2 : 1);
-    check(n == 32*Groups && a.m%stride == 0, "8x32 projection");
-    auto fn = m8_projection<Groups,Pair,Halves,Warps,Target>;
-    if (describe) return resources(label,fn,Warps);
-    fn<<<a.m/stride,dim3(32,Warps)>>>(a.table,gate,a.act,a.y,a.nb,a.m);
 }
