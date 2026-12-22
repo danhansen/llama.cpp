@@ -1091,6 +1091,7 @@ static __global__ void __launch_bounds__(128, Residency) sm72_resident_batch(
 #include "sm72-verify.cuh"
 #include "sm72-verify-n8.cuh"
 #include "sm72-verify-m8.cuh"
+#include "sm72-verify-mixed.cuh"
 
 void sm72_verify_prepare(const ggml_tensor * w, uint4 * dst, int * status, bool packed, cudaStream_t stream) {
     const int blocks=int(w->ne[0]/256), m=int(w->ne[1]);
@@ -1145,6 +1146,18 @@ static void sm72_verify_multi(const uint4 * a, const uint4 * b, const sm72_dense
     // At four 16-row tiles, the two 8x32 fragments keep the same table
     // reuse with fewer registers. Keep smaller requests on their own paths.
     static const bool m8 = ggml_cuda_env_flag("GGML_CUDA_SM72_VERIFY_M8");
+    // At 48 rows, target 16 resident warps per SM. Square fragments
+    // meet this bound without spilling on paired projections. For a
+    // single projection the mixed layout keeps its accumulators local
+    // to the register file at the same bound.
+    if (m8 && n == 48) {
+        if constexpr (Pair) {
+            sm72_bounded_q4<3,true,4><<<m/32,dim3(32,4),0,stream>>>(a,b,x,y,blocks,m,n);
+        } else {
+            sm72_mixed_q4<48,false,4,16><<<m/64,dim3(32,4),0,stream>>>(a,nullptr,x,y,blocks,m,n);
+        }
+        return;
+    }
     if (m8 && n == 64) {
         constexpr int warps = Pair ? 2 : 4;
         constexpr int stride = 16*warps/(Pair ? 2 : 1);

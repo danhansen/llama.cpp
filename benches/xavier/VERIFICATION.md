@@ -99,9 +99,11 @@ PY
 | 16 | None |
 | 8 or 12 | `LLAMA_DFLASH_VERIFY_ROWS` and `GGML_CUDA_SM72_VERIFY_SMALL=1`. Set `GGML_CUDA_SM72_VERIFY_N8=1` to try narrow fragments on the large single projections at 8. |
 | 20, 24, 28, 32 | `LLAMA_DFLASH_VERIFY_ROWS`, `GGML_CUDA_SM72_VERIFY_WIDE=2`, `GGML_CUDA_SM72_VERIFY_N8=1` |
-| 48 or 64 | `LLAMA_DFLASH_VERIFY_ROWS` and `GGML_CUDA_SM72_VERIFY_WIDE=2`. For the alternate 64-row kernel add `GGML_CUDA_SM72_VERIFY_M8=1`. |
+| 48 or 64 | `LLAMA_DFLASH_VERIFY_ROWS` and `GGML_CUDA_SM72_VERIFY_WIDE=2`. For the tuned schedules at either width add `GGML_CUDA_SM72_VERIFY_M8=1`. |
 
 For the wider controls, remove the N8 and M8 settings. Mode 1 uses individual 16-column tiles. Mode 2 shares a decoded table across tiles. Both keep the group-32 activation scales and the verification attention policy for the named widths. The GPU options are process-wide and shape-based. They also affect matching short prompt batches and tails. Keep the same prompt segmentation when comparing. Without a wide GPU option, a server-only change above 16 can select prefill arithmetic.
+
+At 48 rows, the M8 switch uses 8 × 32 with a 16 × 16 tail for single projections, plus three 16 × 16 fragments for paired up and gate. Both target four blocks of four warps per SM. Check `sm72_mixed_q4` and `sm72_bounded_q4` in a replay. At 64 rows it selects two 8 × 32 panels with a 12-warp target. Small split-K projections keep the existing path. The 16-row default is unchanged. These are launch bounds and resource limits. The actual runtime occupancy can be lower.
 
 The resized paths require one text slot, fixed context, no projector, sufficient batch and KV capacity, a 16-position draft, and enough leaves to fill the requested tree. A short verification must keep the draft block size and the available feature rows separate. For validation only, `LLAMA_DFLASH_PROPOSAL=2` checks against the CPU queue and `LLAMA_GREEDY_PATH=6` checks the sampler. Those checks transfer scores and invalidate speed comparisons. Leave them at their normal values for timings.
 

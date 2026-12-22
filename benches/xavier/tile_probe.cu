@@ -25,6 +25,7 @@ static __global__ void pair_reference(float * up, const float * gate, int count)
 #include "../../ggml/src/ggml-cuda/sm72-verify.cuh"
 #include "../../ggml/src/ggml-cuda/sm72-verify-n8.cuh"
 #include "../../ggml/src/ggml-cuda/sm72-verify-m8.cuh"
+#include "../../ggml/src/ggml-cuda/sm72-verify-mixed.cuh"
 
 namespace {
 static __global__ void init_vector(float * data,int count,int k) {
