@@ -39,8 +39,9 @@ void proposals() {
     buffer<float> lattice(data.size());
     buffer<transition> choices(sets*K);
     buffer<normalizer> norms(sets);
-    buffer<row> out(64);
-    row found[64];
+    constexpr int capacity = 65; // Guard the store after the largest supported tree.
+    buffer<row> out(capacity);
+    row found[capacity];
     int complete = 0, fallback = 0;
     for (int t = 0; t < 96; ++t) {
         for (int d = 1; d < rows; ++d) {
@@ -62,13 +63,21 @@ void proposals() {
         lattice.put(data.data(), data.size());
         proposal_prepare<K><<<(sets*K+127)/128,128>>>(lattice.ptr,stride,rows,vocab,temp,choices.ptr,norms.ptr);
         cuda_check(cudaGetLastError());
-        for (int budget : {20, 24, 32, 48, 64}) {
+        for (int budget : {20, 24, 28, 32, 48, 64}) {
+            cuda_check(cudaMemset(out.ptr,0xff,capacity*sizeof(row)));
             proposal_wide<K><<<1,32>>>(choices.ptr,norms.ptr,rows,anchor,leaves,bias,budget,out.ptr);
             cuda_check(cudaGetLastError());
-            out.get(found,budget);
+            out.get(found,capacity);
+            for (int i = budget; i < capacity; ++i) {
+                const auto * bytes = reinterpret_cast<const unsigned char *>(&found[i]);
+                check(std::all_of(bytes,bytes+sizeof(row),[](unsigned char b) { return b == 0xff; }),
+                      "proposal store after budget");
+            }
             const auto ref = dflash_tree::propose(data.data(),stride,K,rows,budget,anchor,vocab,leaves,temp,bias);
             if (int(ref.rows.size()) != budget) {
-                check(found[0].mask == 0, "underfilled proposal was used");
+                for (int i = 0; i < budget; ++i) {
+                    check(found[i].mask == 0, "underfilled proposal was used");
+                }
                 ++fallback;
                 continue;
             }
