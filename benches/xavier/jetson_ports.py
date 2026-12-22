@@ -47,6 +47,8 @@ def nvidia_devices(usb=Path("/sys/bus/usb/devices")):
             product = (root / "idProduct").read_text().strip().lower()
         except OSError:
             continue
+        if not re.fullmatch(r"[0-9a-f]{4}", product):
+            continue
         yield dict(usb_port=root.name, product=product)
 
 

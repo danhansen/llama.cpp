@@ -66,6 +66,18 @@ class TestJetsonPorts(unittest.TestCase):
             self.assertEqual(list(consoles(links, base / "tty")), [
                 dict(path=str(valid), tty="ttyUSB3", usb_port="3-9.2")])
 
+    def test_incomplete_device_ids(self):
+        with tempfile.TemporaryDirectory() as root:
+            usb = Path(root)
+            for i, product in enumerate((None, "", "702", "ZZZZ", "7019\n", "ABCD\n"), 1):
+                dev = usb / f"1-{i}"
+                dev.mkdir()
+                (dev / "idVendor").write_text("0955\n")
+                if product is not None:
+                    (dev / "idProduct").write_text(product)
+            self.assertEqual(list(nvidia_devices(usb)), [
+                dict(usb_port="1-5", product="7019"), dict(usb_port="1-6", product="abcd")])
+
     def test_missing_enumeration(self):
         with tempfile.TemporaryDirectory() as root:
             base = Path(root) / "not-mounted"
