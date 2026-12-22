@@ -101,6 +101,26 @@ void random_lattices() {
     }
 }
 
+void wide_budgets() {
+    // Equal scores create distinct first-token branches before going
+    // deeper, reaching the row bound exactly when the leaf limit binds.
+    constexpr int k = 8, block = 16, stride = k * (k + 1);
+    float lattice[block * stride] = {};
+    for (int d = 1; d < block; ++d) {
+        for (int j = 0; j < k; ++j) lattice[d * stride + j] = float(d * k + j);
+    }
+    for (int budget : {32, 48, 64}) {
+        const int short_limit = budget / block;
+        for (int leaves : {short_limit, short_limit + 1}) {
+            const auto t = propose(lattice, stride, k, block, budget, 0, block * k, leaves, 1.0, 0.0);
+            const int bound = dflash_tree::row_bound(block, leaves);
+            check(int(t.rows.size()) == std::min(bound, budget), "unexpected wide tree size");
+            check((bound < budget) == (leaves == short_limit), "wide tree leaf threshold");
+            check_masks(t, leaves);
+        }
+    }
+}
+
 void weighted_paths() {
     // The more likely second symbol depends on the chosen predecessor.
     const float l[] = {
@@ -143,6 +163,7 @@ void weighted_paths() {
 
 int main() try {
     random_lattices();
+    wide_budgets();
     weighted_paths();
     std::puts("DFlash2 selector, greedy equivalence and path masks passed");
     return 0;

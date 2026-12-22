@@ -15,6 +15,12 @@ namespace dflash_tree {
 constexpr int max_rows = 64;
 constexpr int max_leaves = 32;
 
+// Every leaf can add at most block-1 rows beyond the shared anchor.
+// Sharing longer prefixes can only reduce this upper bound.
+constexpr int row_bound(int block, int leaves) {
+    return 1 + (block - 1) * leaves;
+}
+
 struct node {
     int id;
     int parent;

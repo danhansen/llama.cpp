@@ -102,6 +102,10 @@ struct server_dflash_tree {
             throw std::invalid_argument("wide DFlash2 verification needs a fixed text context, a 16-position "
                                         "draft and space for 32, 48 or 64 target rows");
         }
+        // A shorter tree would always take the linear fallback.
+        if (verify_rows > dflash_tree::row_bound(width, leaves)) {
+            throw std::invalid_argument("LLAMA_DFLASH_TREE is too small for LLAMA_DFLASH_VERIFY_ROWS");
+        }
         // The original device proposal produces one row per draft position.
         if (verify_rows != width) proposal.mode = 0;
         temperature = option("LLAMA_DFLASH_TREE_TEMP", 1.0, 0.05, 10.0);
@@ -126,6 +130,7 @@ struct server_dflash_tree {
         if (llama_model_dflash_variant(m) != LLAMA_DFLASH_VARIANT_DFLASH2 ||
             llama_model_meta_val_str(m, "dflash.block_size", buf, sizeof(buf)) < 0 ||
             std::atoi(buf) != width || top_k <= 0 || top_k > 128 || top_k * (top_k + 1) > stride ||
+            (verify_rows > width && top_k == 1) ||
             llama_n_seq_max(target) < uint32_t(leaves) ||
             llama_n_batch(target) < uint32_t(verify_rows) || llama_n_ubatch(target) < uint32_t(verify_rows) ||
             llama_n_ubatch(draft) < uint32_t(width) ||
