@@ -133,6 +133,64 @@ static void test_compact_retry(llama_context * ctx) {
     }
 }
 
+// Verify the same physical draft by host sampling and by following the
+// device plan on the CPU. The output cap must not turn an interior EOG
+// into a replay's trailing EOG, which can have a bonus prediction.
+static void test_bounded_linear(llama_model * model, llama_context * ctx, common_params_sampling p) {
+    const auto * vocab = llama_model_get_vocab(model);
+    const llama_token end = llama_vocab_eos(vocab);
+    GGML_ASSERT(end == 2 && llama_vocab_is_eog(vocab, end));
+    auto test = [&](const llama_tokens & draft, const llama_tokens & predictions, const llama_tokens & expected) {
+        common_batch batch(ctx);
+        batch.add(3, 0, 0, true);
+        std::vector<int> indices{0};
+        for (llama_token t : draft) {
+            const int i = int(indices.size());
+            indices.push_back(i);
+            batch.add(t, i, 0, true);
+        }
+        for (int limit : {-1, 0, 1, 2, 3, 4}) {
+            const size_t n = limit < 0 ? expected.size() : std::min(size_t(limit), expected.size());
+            common_sampler_ptr host(common_sampler_init(model, p));
+            common_sampler_ptr other(common_sampler_init(model, p));
+            for (auto * s : {host.get(), other.get()}) common_sampler_accept(s, 3, true);
+
+            int calls = 0;
+            const auto select = [&](int row) {
+                GGML_ASSERT(row == calls);
+                ++calls;
+                return predictions.at(row);
+            };
+            const auto actual = common_sampler_accept_draft(host.get(), vocab, indices, draft, select, limit);
+            GGML_ASSERT(actual == llama_tokens(expected.begin(), expected.begin()+n) && size_t(calls) == n);
+
+            server_greedy_path device{};
+            device.mode = 1;
+            auto * path = device.prepare(ctx, other.get(), batch, draft, indices, {}, limit);
+            if (limit == 0) {
+                GGML_ASSERT(!path);
+            } else {
+                GGML_ASSERT(path);
+                for (int i = 0; i < path->rows; ++i) {
+                    if (i && (path->parent[i] < 0 || path->token[i] != predictions[i-1])) break;
+                    path->accepted[path->count++] = { i, predictions.at(i) };
+                }
+                GGML_ASSERT(device.accept_linear(ctx, other.get(), draft, limit) == actual);
+            }
+            GGML_ASSERT(common_sampler_last(host.get()) == (n ? expected[n-1] : 3));
+            GGML_ASSERT(common_sampler_prev_str(host.get(), ctx, 8) == common_sampler_prev_str(other.get(), ctx, 8));
+        }
+    };
+    test({end, 5}, {end, 5, 6}, {end});
+    test({4, end, 5}, {4, end, 5, 6}, {4, end});
+    test({end}, {end, 6}, {end, 6});
+    test({4, end}, {4, end, 6}, {4, end, 6});
+    test({4, 5}, {end, 5, 6}, {end});
+    test({4, 5}, {4, 7, 6}, {4, 7});
+    test({4, 5}, {4, 5, 6}, {4, 5, 6});
+    test({}, {4}, {4});
+}
+
 // Use a real CPU context and control one output row without loading a model file.
 static void test_sampler_state() {
     gguf_context_ptr meta(gguf_init_empty());
@@ -144,7 +202,16 @@ static void test_sampler_state() {
     gguf_set_val_u32(meta.get(), "llama.block_count", 1);
     gguf_set_val_u32(meta.get(), "llama.attention.head_count", 1);
     gguf_set_val_f32(meta.get(), "llama.attention.layer_norm_rms_epsilon", 1e-5f);
-    gguf_set_val_str(meta.get(), "tokenizer.ggml.model", "none");
+    // Give the synthetic model a real end token for linear verification.
+    gguf_set_val_str(meta.get(), "tokenizer.ggml.model", "test");
+    gguf_set_val_u32(meta.get(), "tokenizer.ggml.eos_token_id", 2);
+    std::vector<std::string> names(64);
+    std::vector<const char *> pieces(names.size());
+    for (size_t i = 0; i < names.size(); ++i) {
+        names[i] = i == 2 ? "</s>" : "token" + std::to_string(i);
+        pieces[i] = names[i].c_str();
+    }
+    gguf_set_arr_str(meta.get(), "tokenizer.ggml.tokens", pieces.data(), pieces.size());
     auto mp = llama_model_default_params();
     ggml_backend_dev_t devices[] = { nullptr };
     mp.devices = devices;
@@ -179,6 +246,7 @@ static void test_sampler_state() {
     common_params_sampling p;
     p.temp = 0.0f;
     p.seed = 72;
+    test_bounded_linear(model.get(), ctx.get(), p);
     common_sampler_ptr greedy(common_sampler_init(model.get(), p));
     GGML_ASSERT(common_sampler_can_unique_greedy(greedy.get(), ctx.get()));
     const auto chosen = common_sampler_try_unique_greedy(greedy.get(), ctx.get(), 0);

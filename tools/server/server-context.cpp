@@ -5435,10 +5435,8 @@ private:
                     // Keep the original draft extent for prompt/KV rollback.
                     GGML_ASSERT(!use_rejection && !slot.spec_is_replay && synth_probs.empty());
                     const auto * vocab = llama_model_get_vocab(llama_get_model(slot.ctx_tgt));
-                    accepted = common_sampler_accept_draft(slot.smpl.get(), vocab,
-                            {spec_i_batch.begin(), spec_i_batch.begin()+output_limit},
-                            {slot.spec_draft.begin(), slot.spec_draft.begin()+output_limit-1},
-                            [&](int idx) { return verifier.select_target(slot.ctx_tgt, slot.smpl.get(), idx); });
+                    accepted = common_sampler_accept_draft(slot.smpl.get(), vocab, spec_i_batch, slot.spec_draft,
+                            [&](int idx) { return verifier.select_target(slot.ctx_tgt, slot.smpl.get(), idx); }, output_limit);
                 } else if (!synth_probs.empty()) {
                     // synthetic acceptance replaces verification entirely, so it comes first
                     accepted = server_sample_and_accept_synth(

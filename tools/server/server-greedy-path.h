@@ -30,7 +30,7 @@ struct server_greedy_path {
         const int n = batch.size();
         const bool branching = !tree.rows.empty();
         const int positions = int(draft.size()) + 1;
-        if (!mode || !sampler || !batch.has_token() || batch.has_embd() || n < 1 || n > result.limit ||
+        if (!mode || !sampler || output_limit == 0 || !batch.has_token() || batch.has_embd() || n < 1 || n > result.limit ||
                 (!branching && n != positions) || (n > 1 && positions != int(indices.size())) ||
                 (branching && n != int(tree.rows.size())) ||
                 !common_sampler_can_unique_greedy(sampler, target)) {

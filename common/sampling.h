@@ -4,6 +4,7 @@
 
 #include "common.h"
 
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -72,11 +73,14 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
 template<typename Select>
 inline llama_tokens common_sampler_accept_draft(
         common_sampler * smpl, const llama_vocab * vocab, const std::vector<int> & idxs,
-        const llama_tokens & draft, Select select) {
+        const llama_tokens & draft, Select select, int output_limit = -1) {
     GGML_ASSERT(idxs.size() == draft.size() + 1 && "idxs.size() must be draft.size() + 1");
+    // Bound predictions without changing which physical draft token is
+    // last. Truncating the draft can turn an interior EOG into a bonus row.
+    const size_t count = output_limit < 0 ? idxs.size() : std::min(idxs.size(), size_t(output_limit));
     llama_tokens result;
-    result.reserve(idxs.size());
-    for (size_t i = 0; i < idxs.size(); ++i) {
+    result.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
         const llama_token id = select(idxs[i]);
         common_sampler_accept(smpl, id, true);
         result.push_back(id);
