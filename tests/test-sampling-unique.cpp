@@ -268,7 +268,7 @@ static void test_sampler_state() {
     common_batch next(ctx.get());
     next.add(3, 1, 0, true);
     next.add(4, 2, 0, true);
-    GGML_ASSERT(llama_decode_greedy_path(ctx.get(), next.get(), &path) == 0);
+    GGML_ASSERT(llama_decode_greedy_path_v2(ctx.get(), next.get(), &path) == 0);
     GGML_ASSERT(!path.submitted && path.count == 0);
     for (int i = 0; i < 2; ++i) {
         const float * scores = llama_get_logits_ith(ctx.get(), i);
@@ -373,6 +373,28 @@ static void test_draft_table() {
 }
 
 static void test_path() {
+    llama_greedy_path wide{};
+    wide.rows = 64;
+    wide.check = true;
+    for (int i = 0; i < wide.rows; ++i) {
+        wide.accepted[i] = {-1, -1};
+        wide.parent[i] = -1;
+    }
+    wide.parent[32] = 0;
+    wide.token[32] = 7;
+    wide.parent[63] = 32;
+    wide.token[63] = 8;
+    wide.accepted[0] = {0, 7};
+    wide.accepted[1] = {32, 8};
+    wide.accepted[2] = {63, 9};
+    wide.count = 3;
+    GGML_ASSERT(wide.valid(64));
+    wide.parent[30] = 0;
+    wide.token[30] = 7;
+    GGML_ASSERT(!wide.valid(64));
+    wide.rows = 65;
+    GGML_ASSERT(!wide.valid(64));
+
     llama_greedy_path path{};
     path.rows = 4;
     path.parent[0] = -1;

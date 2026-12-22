@@ -5132,7 +5132,7 @@ private:
         int ret = 0;
         queue_tasks.yield_to_queue([&]() {
             if (path) {
-                ret = llama_decode_greedy_path(ctx_tgt, batch.view.get(), path);
+                ret = llama_decode_greedy_path_v2(ctx_tgt, batch.view.get(), path);
             } else {
                 ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
                 if (ret == 0 && has_output) {

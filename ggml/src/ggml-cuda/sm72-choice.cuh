@@ -8,7 +8,7 @@
 
 namespace sm72_choice {
 
-constexpr int max_rows = 32;
+constexpr int max_rows = 64;
 constexpr unsigned full = 0xffffffffu;
 
 // The second pass reads one decision column per lane. Striped summaries
@@ -162,17 +162,58 @@ __device__ __forceinline__ int2 walk(const pick * summary, int groups, const tre
     return item;
 }
 
-template<int Threads, mapping Order>
+// For a second warp's worth of rows, keep both decisions in the same
+// lane. All lanes visit the same row. The lower ballot wins duplicate
+// edges, including when the match in the upper half has a lower lane ID.
+__device__ __forceinline__ void walk_wide(const pick * summary, int groups, const tree & plan, int2 (&items)[2]) {
+    const int lane = threadIdx.x;
+    int id[2], parent[2], edge[2];
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        const int index = 32*half + lane;
+        pick p{0, -1};
+        if (index < plan.rows) {
+            for (int j = 0; j < groups; ++j) p = merge(p, summary[index*groups + j]);
+        }
+        id[half] = p.id;
+        parent[half] = index < plan.rows ? plan.parent[index] : -1;
+        edge[half] = plan.token[index];
+        items[half] = make_int2(-1, -1);
+    }
+    int row = 0;
+    for (int i = 0; row >= 0; ++i) {
+        const int next = __shfl_sync(full, row < 32 ? id[0] : id[1], row & 31);
+        if (next < 0) {
+            items[0] = items[1] = make_int2(-1, -1);
+            return;
+        }
+        if (lane == i)      items[0] = make_int2(row, next);
+        if (lane + 32 == i) items[1] = make_int2(row, next);
+        const unsigned lo = __ballot_sync(full, parent[0] == row && edge[0] == next);
+        const unsigned hi = __ballot_sync(full, parent[1] == row && edge[1] == next);
+        row = lo ? __ffs(lo) - 1 : (hi ? __ffs(hi) + 31 : -1);
+    }
+}
+
+template<int Threads, mapping Order, bool Wide = false>
 __device__ __forceinline__ void finish(const pick * summary, int groups, const tree & plan, int2 * result,
                                       const float * src, float * dst, int width) {
-    __shared__ int path[max_rows];
+    static_assert(!Wide || Order == mapping::rows);
+    __shared__ int path[Wide ? 64 : 32];
     const int block = blockIdx.y * gridDim.x + blockIdx.x;
     if (threadIdx.x < 32) {
-        const int2 item = walk<Order>(summary, groups, plan);
-        if (block == 0 && threadIdx.x < plan.rows) {
-            result[threadIdx.x] = item;
+        int2 items[2];
+        if constexpr (Wide) {
+            walk_wide(summary, groups, plan, items);
+        } else {
+            items[0] = walk<Order>(summary, groups, plan);
         }
-        path[threadIdx.x] = item.x;
+#pragma unroll
+        for (int h = 0; h < (Wide ? 2 : 1); ++h) {
+            const int idx = threadIdx.x + h*32;
+            if (block == 0 && idx < plan.rows) result[idx] = items[h];
+            path[idx] = items[h].x;
+        }
     }
     if (width == 0) {
         return;
@@ -195,10 +236,10 @@ __device__ __forceinline__ void finish(const pick * summary, int groups, const t
 
 // Ordinary kernel boundary instead of a grid barrier. Optionally gather
 // features in the same launch as path selection, with no upload of row IDs.
-template<int Threads, mapping Order = mapping::rows>
+template<int Threads, mapping Order = mapping::rows, bool Wide = false>
 static __global__ void choice_finish(const pick * summary, int groups, tree plan, int2 * result,
                                      const float * src, float * dst, int width) {
-    finish<Threads, Order>(summary, groups, plan, result, src, dst, width);
+    finish<Threads, Order, Wide>(summary, groups, plan, result, src, dst, width);
 }
 
 // Launch only after checking cooperative launch support and occupancy for

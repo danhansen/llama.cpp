@@ -7,7 +7,7 @@
 // With count == 0 normal logits are available. A successful compact decode
 // has no host logits unless the caller explicitly requested a comparison.
 struct llama_greedy_path {
-    static constexpr int limit = 32;
+    static constexpr int limit = 64;
 
     struct step {
         int32_t row;
@@ -83,8 +83,8 @@ struct llama_greedy_path {
 };
 
 // Completes the decode before returning, including the normal fallback.
-// Keep a stable lookup name for optional callers when swapping libraries.
-extern "C" LLAMA_API int32_t llama_decode_greedy_path(llama_context * ctx, const llama_batch_ext * batch, llama_greedy_path * path);
+// Version the private entry point when the in-memory plan size changes.
+extern "C" LLAMA_API int32_t llama_decode_greedy_path_v2(llama_context * ctx, const llama_batch_ext * batch, llama_greedy_path * path);
 
 // One complete deterministic draft block. The compact table contains both
 // the tree and the ordinary greedy chain. Its rows never outlive the caller.

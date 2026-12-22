@@ -252,7 +252,7 @@ extern "C" {
         uint32_t max_rows;
     };
     typedef int32_t (*ggml_backend_dev_attn_rows_t)(ggml_backend_dev_t device, const struct ggml_backend_attn_rows_params * params);
-    // Optional "ggml_backend_greedy_path_v1". For 1..32 rows of final
+    // Optional "ggml_backend_greedy_path_v1". For 1..64 rows of final
     // F32 logits, follow unique maxima from row 0. A parent of -1 disables
     // an edge (e.g. an end token). Otherwise 0 <= parent[i] < i. Earlier
     // matching children win. Input arrays have one element per logit row

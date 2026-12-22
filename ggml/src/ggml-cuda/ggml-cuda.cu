@@ -5148,7 +5148,7 @@ static bool ggml_cuda_greedy_work(ggml_backend_t backend, const ggml_tensor * lo
     constexpr int threads = 256;
     auto kernel = choice_cooperative<true, threads>;
     int grid_groups = 0;
-    if (cap && cooperative) {
+    if (cap && cooperative && plan.rows <= 32) {
         int supported = 0;
         CUDA_CHECK(cudaDeviceGetAttribute(&supported, cudaDevAttrCooperativeLaunch, ctx.device));
         if (supported) {
@@ -5176,7 +5176,8 @@ static bool ggml_cuda_greedy_work(ggml_backend_t backend, const ggml_tensor * lo
             choice_scan<false, 128><<<grid, 128, 0, stream>>>(scores, cols, {}, partial.ptr);
         }
         CUDA_CHECK(cudaGetLastError());
-        choice_finish<128><<<width ? (width + 127)/128 : 1, 128, 0, stream>>>(
+        auto finish_kernel = plan.rows > 32 ? choice_finish<128, mapping::rows, true> : choice_finish<128>;
+        finish_kernel<<<width ? (width + 127)/128 : 1, 128, 0, stream>>>(
                 partial.ptr, groups, plan, output.ptr, state, state, width);
         CUDA_CHECK(cudaGetLastError());
     }

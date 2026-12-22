@@ -3161,7 +3161,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp, llama_greedy_path *
     return 0;
 }
 
-int32_t llama_decode_greedy_path(llama_context * ctx, const llama_batch_ext * batch, llama_greedy_path * path) {
+int32_t llama_decode_greedy_path_v2(llama_context * ctx, const llama_batch_ext * batch, llama_greedy_path * path) {
     if (!path || !ctx || !batch) {
         return -1;
     }
