@@ -633,6 +633,7 @@ void resources(const std::string & label, Kernel fn, int warps) {
 }
 
 #include "activation_panels.cuh"
+#include "verification_mixed.cuh"
 
 template<int Groups, bool Pair, int Halves, int Warps, int Target>
 void m8_trial(shape & a, const uint4 * gate, int n, const std::string & label, bool describe) {
@@ -662,7 +663,9 @@ void n8_trial(shape & a, const uint4 * gate, int n, const std::string & label, b
 
 // Compare against independent launches of the shipping 16-column kernels.
 // The input allocation for this sweep holds 64 FP32 columns.
-template<int n, bool Pair, bool CompareM8 = false>
+enum class sweep_kind { wide, m8, mixed };
+
+template<int n, bool Pair, sweep_kind Sweep = sweep_kind::wide>
 void wide_trial(shape & a, shape * b, bool reverse) {
     constexpr int Tiles = (n+15)/16, Groups = (n+7)/8;
     const int k = a.k, m = a.m, nb = a.nb;
@@ -686,42 +689,63 @@ void wide_trial(shape & a, shape * b, bool reverse) {
     check(std::all_of(a.expected.begin(),a.expected.end(),[](float x){return std::isfinite(x);}),"wide reference");
     // Use the same row count, pack and reference for each compiled schedule.
     // Vary the requested warp residency around each observed register limit.
-    using trial = void (*)(shape &, const uint4 *, int, const std::string &, bool);
-    constexpr int minimum = Groups == 1 ? 16 : Groups == 2 ? 12 : 8;
-    std::vector<trial> trials;
-    if constexpr (CompareM8) {
+    using trial = void (*)(shape &,const uint4 *,int,const std::string &,bool);
+    struct entry { std::string label; trial launch; };
+    std::vector<entry> trials;
+    if constexpr (Sweep == sweep_kind::mixed && n == 16) {
+        static_assert(Pair);
+        // The square control already uses two warps, six blocks and mode zero.
+        trials = {
+            {"regw2b7m0x",pair_trial<2,7,0>}, {"regw2b8m0x",pair_trial<2,8,0>},
+            {"regw4b3m0x",pair_trial<4,3,0>}, {"regw4b4m0x",pair_trial<4,4,0>},
+            {"regw2b6m1x",pair_trial<2,6,1>}, {"regw2b7m1x",pair_trial<2,7,1>},
+            {"regw2b8m1x",pair_trial<2,8,1>}, {"regw4b3m1x",pair_trial<4,3,1>},
+            {"regw4b4m1x",pair_trial<4,4,1>},
+        };
+    } else if constexpr (Sweep == sweep_kind::mixed) {
+        static_assert(n == 20 || n == 24 || n == 48);
+        constexpr int span = n <= 24 ? 24 : 48;
+        trials = {
+            {"mixw2r8x",mixed_trial<span,Pair,2,8>},   {"mixw4r8x",mixed_trial<span,Pair,4,8>},
+            {"mixw2r12x",mixed_trial<span,Pair,2,12>}, {"mixw4r12x",mixed_trial<span,Pair,4,12>},
+            {"mixw2r16x",mixed_trial<span,Pair,2,16>}, {"mixw4r16x",mixed_trial<span,Pair,4,16>},
+        };
+        if constexpr (n <= 24) {
+            trials.push_back({"n8w2r12x",n8_trial<3,Pair,2,12>});
+            trials.push_back({"n8w4r12x",n8_trial<3,Pair,4,12>});
+        }
+    } else if constexpr (Sweep == sweep_kind::m8) {
         static_assert(n == 32 || n == 64);
         constexpr int span = n/32;
         trials = {
-            m8_trial<span,Pair,1,2,8>,  m8_trial<span,Pair,1,4,8>,
-            m8_trial<span,Pair,1,2,12>, m8_trial<span,Pair,1,4,12>,
-            m8_trial<span,Pair,1,2,16>, m8_trial<span,Pair,1,4,16>,
-            m8_trial<span,Pair,2,2,8>,  m8_trial<span,Pair,2,4,8>,
-            m8_trial<span,Pair,2,2,12>, m8_trial<span,Pair,2,4,12>,
-            m8_trial<span,Pair,2,2,16>, m8_trial<span,Pair,2,4,16>,
+            {"m8h1w2r8x",m8_trial<span,Pair,1,2,8>},   {"m8h1w4r8x",m8_trial<span,Pair,1,4,8>},
+            {"m8h1w2r12x",m8_trial<span,Pair,1,2,12>}, {"m8h1w4r12x",m8_trial<span,Pair,1,4,12>},
+            {"m8h1w2r16x",m8_trial<span,Pair,1,2,16>}, {"m8h1w4r16x",m8_trial<span,Pair,1,4,16>},
+            {"m8h2w2r8x",m8_trial<span,Pair,2,2,8>},   {"m8h2w4r8x",m8_trial<span,Pair,2,4,8>},
+            {"m8h2w2r12x",m8_trial<span,Pair,2,2,12>}, {"m8h2w4r12x",m8_trial<span,Pair,2,4,12>},
+            {"m8h2w2r16x",m8_trial<span,Pair,2,2,16>}, {"m8h2w4r16x",m8_trial<span,Pair,2,4,16>},
         };
-        if constexpr (n == 32) trials.push_back(n8_trial<4,Pair,2,8>);
+        if constexpr (n == 32) trials.push_back({"n8w2r8x",n8_trial<4,Pair,2,8>});
     } else if constexpr (Groups <= 4) {
-        trials = {
-            n8_trial<Groups,Pair,2,minimum>, n8_trial<Groups,Pair,4,minimum>,
-            n8_trial<Groups,Pair,2,minimum+4>, n8_trial<Groups,Pair,4,minimum+4>,
-            n8_trial<Groups,Pair,2,minimum+8>, n8_trial<Groups,Pair,4,minimum+8>,
+        constexpr int minimum = Groups == 1 ? 16 : Groups == 2 ? 12 : 8;
+        auto add = [&](int minimum_warps, trial two, trial four) {
+            const std::string suffix = "r"+std::to_string(minimum_warps)+"x";
+            trials.push_back({"n8w2"+suffix,two});
+            trials.push_back({"n8w4"+suffix,four});
         };
+        add(minimum,   n8_trial<Groups,Pair,2,minimum>,   n8_trial<Groups,Pair,4,minimum>);
+        add(minimum+4, n8_trial<Groups,Pair,2,minimum+4>, n8_trial<Groups,Pair,4,minimum+4>);
+        add(minimum+8, n8_trial<Groups,Pair,2,minimum+8>, n8_trial<Groups,Pair,4,minimum+8>);
     }
     constexpr int controls = Tiles > 1 ? 2 : 1;
     const int cases = controls + int(trials.size());
     for (int pass = 0; pass < cases; ++pass) {
         const int mode = reverse ? cases-1-pass : pass;
         const int variant = mode-controls;
-        std::string kind = mode == 0 ? "tiles" : "reuse";
-        if (variant >= 0) {
-            const int h = CompareM8 && variant < 12 ? 1+variant/6 : 0;
-            kind = (h ? "m8h"+std::to_string(h) : "n8") + "w"+std::to_string(2+2*(variant%2)) +
-                   "r"+std::to_string(minimum+4*((variant%6)/2))+"x";
-        }
+        const std::string kind = variant >= 0 ? trials[variant].label : mode == 0 ? "tiles" : "reuse";
         const std::string label = kind + std::to_string(n) + a.suffix;
         auto run = [&](bool describe) {
-            if (variant >= 0) return trials[variant](a,gate,n,label,describe);
+            if (variant >= 0) return trials[variant].launch(a,gate,n,label,describe);
             if constexpr (Tiles > 1) {
                 if (mode == 1) {
                     auto kernel = sm72_multi_q4<Tiles,Pair>;
@@ -761,10 +785,17 @@ void wide_trial(shape & a, shape * b, bool reverse) {
 }
 
 template<bool Pair>
-void wide_trials(shape & a, shape * b, bool reverse, bool m8) {
-    if (m8) {
-        wide_trial<32,Pair,true>(a,b,reverse);
-        wide_trial<64,Pair,true>(a,b,reverse);
+void wide_trials(shape & a, shape * b, bool reverse, sweep_kind sweep) {
+    if (sweep == sweep_kind::mixed) {
+        if constexpr (Pair) wide_trial<16,Pair,sweep_kind::mixed>(a,b,reverse);
+        wide_trial<20,Pair,sweep_kind::mixed>(a,b,reverse);
+        wide_trial<24,Pair,sweep_kind::mixed>(a,b,reverse);
+        wide_trial<48,Pair,sweep_kind::mixed>(a,b,reverse);
+        return;
+    }
+    if (sweep == sweep_kind::m8) {
+        wide_trial<32,Pair,sweep_kind::m8>(a,b,reverse);
+        wide_trial<64,Pair,sweep_kind::m8>(a,b,reverse);
         return;
     }
     wide_trial<8,Pair>(a,b,reverse);
@@ -784,7 +815,7 @@ void wide_split_check(shape & a) {
     const int m = a.m, nb = a.nb;
     const size_t scratch = nb*256*sizeof(float);
     check(m <= 256 && nb >= 13 && nb <= 32, "split dimensions");
-    for (int n : {20, 24, 32, 48, 64}) {
+    for (int n : {20, 24, 28, 32, 48, 64}) {
         const int tiles = (n+15)/16;
         const size_t bytes = size_t(m)*tiles*16*sizeof(float);
         init_vector<<<(a.k*n+255)/256,256>>>(static_cast<float *>(a.r.b),a.k*n,a.k);
@@ -808,8 +839,8 @@ void wide_split_check(shape & a) {
     }
 }
 
-void wide_sweep(measurement & runner, gguf_context * meta, std::ifstream & model, int layer, bool reverse, bool m8) {
-    if (!m8) {
+void wide_sweep(measurement & runner, gguf_context * meta, std::ifstream & model, int layer, bool reverse, sweep_kind sweep) {
+    if (sweep != sweep_kind::m8) {
         shape kv(runner,meta,model,layer,reverse ? "attn_v" : "attn_k",reverse);
         kv.prepare<15,1,0>("kv",false);
         wide_split_check(kv);
@@ -819,25 +850,27 @@ void wide_sweep(measurement & runner, gguf_context * meta, std::ifstream & model
         up.prepare<15,1,0>("up",false);
         shape gate(runner,meta,model,layer,"ffn_gate",reverse);
         gate.prepare<15,1,0>("gate",false);
-        wide_trials<true>(up,&gate,reverse,m8);
+        wide_trials<true>(up,&gate,reverse,sweep);
     }
     for (const char * name : {"ffn_down","attn_q","output"}) {
         shape matrix(runner,meta,model,layer,name,reverse);
         matrix.prepare<15,1,0>(name,false);
-        wide_trials<false>(matrix,nullptr,reverse,m8);
+        wide_trials<false>(matrix,nullptr,reverse,sweep);
     }
-    if (m8) {
+    if (sweep == sweep_kind::m8) {
         std::fprintf(stderr,"confirmed m8 layer=%d checked=116\n",layer);
         return;
     }
-    std::fprintf(stderr,"confirmed split layer=%d checked=5\n",layer);
-    std::fprintf(stderr,"confirmed wide layer=%d checked=228\n",layer);
+    std::fprintf(stderr,"confirmed split layer=%d checked=6\n",layer);
+    if (sweep == sweep_kind::mixed) std::fprintf(stderr,"confirmed mixed layer=%d checked=122\n",layer);
+    else std::fprintf(stderr,"confirmed wide layer=%d checked=228\n",layer);
 }
 } // namespace
 
 int main(int argc,char ** argv) try {
     const bool m8 = argc == 4 && std::string(argv[3]) == "--m8";
-    const bool wide = m8 || (argc == 4 && std::string(argv[3]) == "--wide");
+    const bool mixed = argc == 4 && std::string(argv[3]) == "--mixed";
+    const bool wide = m8 || mixed || (argc == 4 && std::string(argv[3]) == "--wide");
     const bool panels = argc == 4 && std::string(argv[3]) == "--panels";
     const bool single = argc == 4 && std::string(argv[3]) == "--one";
     const bool narrow = argc == 4 && std::string(argv[3]) == "--narrow";
@@ -846,7 +879,7 @@ int main(int argc,char ** argv) try {
     const bool even = argc == 4 && std::string(argv[3]) == "--grid-even";
     const bool grid = even || (argc == 4 && std::string(argv[3]) == "--grid");
     check((argc == 3 || narrow || single || pairs || grid || cache || wide || panels) && (std::string(argv[1]) == "time" || std::string(argv[1]) == "profile"),
-            "time|profile MODEL [--narrow|--one|--pairs|--grid|--grid-even|--cache|--wide|--panels|--m8]");
+            "time|profile MODEL [--narrow|--one|--pairs|--grid|--grid-even|--cache|--wide|--panels|--m8|--mixed]");
     const bool profile=std::string(argv[1])=="profile";
     auto * meta=gguf_init_from_file(argv[2],{true,nullptr});
     std::ifstream model(argv[2],std::ios::binary);
@@ -861,7 +894,7 @@ int main(int argc,char ** argv) try {
             continue;
         }
         if (wide) {
-            wide_sweep(runner,meta,model,layer,r,m8);
+            wide_sweep(runner,meta,model,layer,r,m8 ? sweep_kind::m8 : mixed ? sweep_kind::mixed : sweep_kind::wide);
             continue;
         }
         if (cache) {

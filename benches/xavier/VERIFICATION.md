@@ -37,7 +37,7 @@ For the weight tests set `MODEL` to the [Q4_K target](MUSE.md#files-and-build) a
 ```bash
 nvcc -arch=sm_72 -std=c++17 -O3 -use_fast_math -Xptxas=-v -I"$NVTX" -Iggml/include \
     benches/xavier/tile_probe.cu -L"$bin" -lggml-base -lcublas -ldl -o "$tmp/tiles"
-for suite in wide m8 panels; do
+for suite in wide m8 mixed panels; do
     "$tmp/tiles" time "$MODEL" "--$suite" >"$tmp/$suite.csv" 2>"$tmp/$suite.log"
     nsys profile --trace=cuda,nvtx --sample=none --cpuctxsw=none \
         --capture-range=cudaProfilerApi --capture-range-end=stop -o "$tmp/$suite" \
@@ -47,6 +47,7 @@ done
 
 - `--wide` compares 16 × 16 and 32 × 8 INT8 fragments, independent and shared weight loads, thread blocks and register budgets. It checks split-K output separately.
 - `--m8` compares 8 × 32 fragments on 32 and 64 rows with the same weights and a fresh control. The 32-row test also includes a 32 × 8 schedule.
+- `--mixed` combines square and rectangular fragments for 20, 24 and 48 rows. It also varies register pressure and weight load order for the 16-row up and gate pair.
 - `--panels` includes the activation pack in the timing. It changes group sum stores, stride, load policy, shared memory preferences and staging at 16 rows.
 
 The first dimension is output channels, the second is input tokens and the reduction step is 16. The activation scales cover 32 values. For each shape, take the median of 11 timed launches after three warmups. Layers 8 and 41 run the variants in opposite order. The vocabulary sample repeats the same first 65,536 channels. CUDA's occupancy calculation gives a residency ceiling. Nsight Systems confirms launch geometry and elapsed time. Neither measures an L2 hit rate.
