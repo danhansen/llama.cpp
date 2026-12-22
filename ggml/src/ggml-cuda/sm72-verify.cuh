@@ -246,9 +246,9 @@ static __global__ void __launch_bounds__(128, Tiles < 4 ? 3 : 2) sm72_multi_q4(
 // Consume one or two complete 16-row tables in a warp. No barrier is
 // needed inside a tile. A caller reusing the inputs within one grid must
 // establish producer visibility before entering this function.
-template<int Matrices, bool Interleave = false, typename Read = sm72_verify_read>
+template<int Matrices, bool Interleave = false, typename Read = sm72_verify_read, typename Inputs = const sm72_dense_inputs *>
 static __device__ __forceinline__ void sm72_q4_accumulate(
-        const uint4 * const (&src)[Matrices], const sm72_dense_inputs * x,
+        const uint4 * const (&src)[Matrices], Inputs x,
         int tile, int blocks, float (&result)[Matrices][8], Read read = {}) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 720
     static_assert(Matrices == 1 || Matrices == 2);

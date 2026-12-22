@@ -631,6 +631,8 @@ void resources(const std::string & label, Kernel fn, int warps) {
                  attr.sharedSizeBytes,attr.localSizeBytes,blocks);
 }
 
+#include "activation_panels.cuh"
+
 void device_limits() {
     cudaDeviceProp p{};
     CUDA_SAFE(cudaGetDeviceProperties(&p,0));
@@ -800,23 +802,28 @@ void wide_sweep(measurement & runner, gguf_context * meta, std::ifstream & model
 
 int main(int argc,char ** argv) try {
     const bool wide = argc == 4 && std::string(argv[3]) == "--wide";
+    const bool panels = argc == 4 && std::string(argv[3]) == "--panels";
     const bool single = argc == 4 && std::string(argv[3]) == "--one";
     const bool narrow = argc == 4 && std::string(argv[3]) == "--narrow";
     const bool cache = argc == 4 && std::string(argv[3]) == "--cache";
     const bool pairs = argc == 4 && std::string(argv[3]) == "--pairs";
     const bool even = argc == 4 && std::string(argv[3]) == "--grid-even";
     const bool grid = even || (argc == 4 && std::string(argv[3]) == "--grid");
-    check((argc == 3 || narrow || single || pairs || grid || cache || wide) && (std::string(argv[1]) == "time" || std::string(argv[1]) == "profile"),
-            "time|profile MODEL [--narrow|--one|--pairs|--grid|--grid-even|--cache|--wide]");
+    check((argc == 3 || narrow || single || pairs || grid || cache || wide || panels) && (std::string(argv[1]) == "time" || std::string(argv[1]) == "profile"),
+            "time|profile MODEL [--narrow|--one|--pairs|--grid|--grid-even|--cache|--wide|--panels]");
     const bool profile=std::string(argv[1])=="profile";
     auto * meta=gguf_init_from_file(argv[2],{true,nullptr});
     std::ifstream model(argv[2],std::ios::binary);
     check(meta && model.good(),"GGUF");
     measurement runner(profile,wide ? 128 : 32,M);
-    if (wide) device_limits();
+    if (wide || panels) device_limits();
     if (profile) CUDA_SAFE(cudaProfilerStart());
     for (int r=0;r<2;++r) {
         const int layer=r?41:8;
+        if (panels) {
+            panel_sweep(runner,meta,model,layer,r);
+            continue;
+        }
         if (wide) {
             wide_sweep(runner,meta,model,layer,r);
             continue;

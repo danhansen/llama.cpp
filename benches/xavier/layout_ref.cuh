@@ -26,9 +26,9 @@ static __device__ __forceinline__ float sm72_dense_amax(float4 f) {
 }
 #endif
 
-template<int Group, bool GroupSums>
+template<int Group, bool GroupSums, typename Panel>
 static __device__ __forceinline__ void sm72_pack_warp(
-        const float4 * x, sm72_dense_inputs * tmp, int blocks, int n, int kb, int t) {
+        const float4 * x, Panel * tmp, int blocks, int n, int kb, int t) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 720
     const int lane = threadIdx.x, col = t%16;
     auto & out = tmp[(t/16)*blocks+kb];
