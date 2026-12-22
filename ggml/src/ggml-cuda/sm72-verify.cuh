@@ -44,9 +44,15 @@ static __global__ void __launch_bounds__(32*Warps,Residency) sm72_tile_q4(
 #pragma unroll
             for (int t=0;t<step;++t) {
                 if (Bits&(1<<(z+t))) {
-                    const auto * pcode = codes+(offset++)*32+lane;
-                    if constexpr (Streaming) raw[t] = __ldcs(pcode);
-                    else raw[t] = *pcode;
+                    // Keep the indexed load in the default path. On sm_72,
+                    // hoisting pcode across both branches changes register use
+                    // and instruction selection even when streaming is off.
+                    if constexpr (Streaming) {
+                        const auto * pcode = codes+(offset++)*32+lane;
+                        raw[t] = __ldcs(pcode);
+                    } else {
+                        raw[t] = codes[(offset++)*32+lane];
+                    }
                 } else {
                     raw[t]=sm72_dense_words(a,b,z+t);
                 }
