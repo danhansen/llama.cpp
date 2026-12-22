@@ -25,7 +25,8 @@ struct server_greedy_path {
     }
 
     llama_greedy_path * prepare(llama_context * target, common_sampler * sampler, const common_batch & batch,
-            const llama_tokens & draft, const std::vector<int> & indices, const dflash_tree::plan & tree) {
+            const llama_tokens & draft, const std::vector<int> & indices, const dflash_tree::plan & tree,
+            int output_limit = -1) {
         const int n = batch.size();
         const bool branching = !tree.rows.empty();
         const int positions = int(draft.size()) + 1;
@@ -51,7 +52,12 @@ struct server_greedy_path {
             }
             // As in common_sampler_accept_draft, keep the bonus prediction
             // after the last linear draft token. Trees stop on every EOG.
-            const bool terminal = i && (branching || i+1 < n) && llama_vocab_is_eog(vocab, row.id);
+            // A row consumes its input and predicts the *next* token.
+            // Cut outgoing edges at the last allowed prediction before
+            // compacting any features. Keep the physical batch unchanged.
+            const int depth = branching ? tree.rows[i].depth : i;
+            const bool terminal = (output_limit > 0 && depth >= output_limit) ||
+                                  (i && (branching || i+1 < n) && llama_vocab_is_eog(vocab, row.id));
             result.parent[i] = terminal ? -1 : (branching ? tree.rows[i].parent : i-1);
             result.token[i] = row.id;
         }
@@ -81,7 +87,8 @@ struct server_greedy_path {
         return step.id;
     }
 
-    llama_tokens accept_linear(llama_context * ctx, common_sampler * sampler, const llama_tokens & draft) const {
+    llama_tokens accept_linear(llama_context * ctx, common_sampler * sampler, const llama_tokens & draft,
+                               int output_limit = -1) const {
         llama_tokens ids;
         ids.reserve(result.count);
         const auto * vocab = llama_model_get_vocab(llama_get_model(ctx));
@@ -91,7 +98,7 @@ struct server_greedy_path {
             }
             const llama_token id = choice(ctx, sampler, i);
             if (result.check) {
-                const bool last = i == int(draft.size()) || draft[i] != id ||
+                const bool last = i+1 == output_limit || i == int(draft.size()) || draft[i] != id ||
                         (i+1 < int(draft.size()) && llama_vocab_is_eog(vocab, id));
                 if (last != (i+1 == result.count)) {
                     throw std::runtime_error("device stopped at a different linear position");

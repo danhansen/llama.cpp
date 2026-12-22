@@ -198,6 +198,18 @@ static void test_sampler_state() {
         tree.rows = { {3,-1,0,0,0,0}, {4,0,1,0,0,0}, {3,0,1,1,1,0} };
         path = server.prepare(ctx.get(), greedy.get(), view, {4,5}, {0,1,2}, tree);
         GGML_ASSERT(path && path->gather && path->parent[2] == 0 && path->token[2] == 3);
+        // A budget limits depth, not row index. Both children may still
+        // match at depth one. One remaining output only uses the root.
+        for (int budget : {1, 2, 3, -1}) {
+            path = server.prepare(ctx.get(), greedy.get(), view, {4,5}, {0,1,2}, tree, budget);
+            GGML_ASSERT(path && path->gather && path->rows == 3);
+            GGML_ASSERT(path->parent[1] == (budget == 1 ? -1 : 0));
+            GGML_ASSERT(path->parent[2] == path->parent[1]);
+            path = server.prepare(ctx.get(), greedy.get(), view, {4,3}, {0,1,2}, {}, budget);
+            GGML_ASSERT(path && !path->gather && path->rows == 3);
+            GGML_ASSERT(path->parent[1] == (budget == 1 ? -1 : 0));
+            GGML_ASSERT(path->parent[2] == (budget == 1 || budget == 2 ? -1 : 1));
+        }
         // Only a tree can verify fewer rows than the original draft.
         GGML_ASSERT(!server.prepare(ctx.get(), greedy.get(), view, {4,5,6}, {0,1,2,3}, {}));
         path = server.prepare(ctx.get(), greedy.get(), view, {4,5,6}, {0,1,2,3}, tree);

@@ -29,6 +29,24 @@ On SM72 a warp's register allocation rounds to a multiple of 256. For the launch
 
 Values are means of two medians at layers 8 and 41, with opposite test order. The same increase in residency had very different effects. At 48 rows the paired square schedule and mixed single schedules both fit the four-block target without spilling. In a warmed 4,096-token Rust prompt with a 1,024-token answer this improved the matched 48-row control from 14.31 to 16.01 tok/s. It did not catch 16 rows. The 16-row release measured 26.53 tok/s in the original width comparison.
 
+### Keep the verification graph near an output cap
+
+`LLAMA_DFLASH_TAIL=1` enables a fixed-width final draft for a single greedy text slot with an ordinary, unresized tree and no context shift. Start from the grouped convolution and streaming head configuration with `GGML_CUDA_SM72_VERIFY_RMS=2`. Leave `LLAMA_DFLASH_TAIL` unset for the control. The switch is experimental.
+
+When two to 15 outputs remain and there is space for the usual 16-position block, the drafter can still submit a complete proposal. The greedy path cuts edges at the output limit by depth. Siblings at the same depth are allowed even if their row index is larger. The host sampler uses the same limit. Rollback still accounts for the original number of temporary rows. A one-token remainder, requested probabilities, an incompatible sampler, a replay or insufficient space keeps the ordinary draft bound.
+
+Each row uses a warmed 4,096-token prompt with a 3,072-token hit, 512 outputs, 12 leaves, FP16 KV and an allocated 28-layer expansion bank. The measured fresh tail uses the GPU. Run a separate Nsight replay per timing. A large proposal read is a 416 KiB transfer to the host.
+
+| Task | Control → full tree (s) | Time saved | Target passes | Large proposal reads |
+| --- | ---: | ---: | ---: | ---: |
+| Rust, two pairs in reverse order | 27.904 → 27.471 | 1.55% | 119 → 117 | 6 → 0 |
+| C++, one pair | 26.647 → 26.549 | 0.37% | 112 → 112 | 2 → 0 |
+| Python, one pair | 25.979 → 25.679 | 1.16% | 108 → 108 | 3 → 0 |
+
+All 512 output IDs per task matched the control and each replay. Only the Rust pairs saved passes. A single comparison can include timing noise. Natural end-of-generation before the cap removes the opportunity.
+
+For a diagnostic run set `LLAMA_GREEDY_PATH=6` and `LLAMA_DFLASH_PROPOSAL=2` to compare GPU decisions with the host. Reuse a cached prompt at each cap from 1 through 17. After each response, append its returned IDs and request two more. Check against a longer continuation, including the number of cached tokens. The Xavier test passed these 34 requests. Also request probabilities, test a prompt eight positions short of the context size, and stop just before, at and after a natural end token. The 42-request check covered all of these, including warm-up and references. Keep diagnostics out of performance timings.
+
 ### Changes that helped at 16 rows
 
 In the [server experiment](#running-the-server-experiments), replace the 24-row `env.update` call with the following. Leave the default verification budget and leaf limit in place. The switches are experimental and affect both draft and target operations depending on shape.

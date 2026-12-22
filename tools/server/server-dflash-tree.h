@@ -20,6 +20,7 @@ struct server_dflash_tree {
     int width = 0;       // fixed number of draft positions including the anchor
     int verify_rows = 0; // target queries, including alternate prefixes
     bool reuse = false;
+    bool full_tail = false;
     bool shared_prefix = false;
     bool media = false;
     int high = 1;
@@ -97,6 +98,11 @@ struct server_dflash_tree {
         width = d.n_max + 1;
         const double budget = option("LLAMA_DFLASH_VERIFY_ROWS", width, std::min(width, 8), dflash_tree::max_rows);
         verify_rows = int(budget);
+        const double tail = option("LLAMA_DFLASH_TAIL", 0, 0, 1);
+        if (tail != int(tail) || (tail && (!reuse || media || budget != width))) {
+            throw std::invalid_argument("LLAMA_DFLASH_TAIL needs a fixed text tree with the original row budget");
+        }
+        full_tail = tail == 1;
         if (budget != width && (budget != verify_rows || width != 16 ||
                 verify_rows % 4 || (verify_rows > 32 && verify_rows % width) ||
                 verify_rows > p.n_ubatch || verify_rows > p.n_batch || !reuse || media)) {
@@ -279,7 +285,7 @@ struct server_dflash_tree {
     }
 
     llama_tokens accept(llama_context * target, llama_context * draft, common_sampler * sampler,
-                        std::vector<int> & indices, const server_greedy_path & device) {
+                        std::vector<int> & indices, const server_greedy_path & device, int output_limit = -1) {
         // A tree replaces one complete, ordered, all-output target batch.
         // Keep the server's draft bookkeeping at the original block length.
         GGML_ASSERT(int(indices.size()) == width && int(plan.rows.size()) == verify_rows);
@@ -293,7 +299,7 @@ struct server_dflash_tree {
                 const int row = accepted.accepted[i].row;
                 const llama_token id = device.choice(target, sampler, i);
                 if (accepted.check) {
-                    const int next = llama_vocab_is_eog(dict, id) ? -1 : plan.child(row, id);
+                    const int next = i+1 == output_limit || llama_vocab_is_eog(dict, id) ? -1 : plan.child(row, id);
                     if (next != (i+1 < accepted.count ? accepted.accepted[i+1].row : -1)) {
                         throw std::runtime_error("device followed a different draft branch");
                     }
@@ -309,7 +315,7 @@ struct server_dflash_tree {
                 const llama_token id = select_target(target, sampler, row);
                 common_sampler_accept(sampler, id, true);
                 result.push_back(id);
-                if (llama_vocab_is_eog(dict, id)) break;
+                if (int(result.size()) == output_limit || llama_vocab_is_eog(dict, id)) break;
                 row = plan.child(row, id);
             }
         }

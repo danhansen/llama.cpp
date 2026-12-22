@@ -4234,7 +4234,19 @@ private:
                 const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
                 const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
 
-                const int n_draft_max = slot.get_n_draft_max();
+                int n_draft_max = slot.get_n_draft_max();
+                // DFlash2 computes the full block even for a short final
+                // draft. Keep its fixed graph only when the output budget
+                // alone shortened the draft. Never expand a replay or fill
+                // the context past the normal safety margin.
+                if (verifier.full_tail && n_draft_max > 0 && n_draft_max < verifier.width - 1 &&
+                        slot.n_remaining() == n_draft_max + 1 && slot.spec_draft.empty() && !slot.spec_is_replay &&
+                        int64_t(slot.prompt.n_tokens()) + verifier.width + 1 <= slot.n_ctx &&
+                        slot.task->need_sampling() && slot.task->params.sampling.temp <= 0 &&
+                        slot.task->params.sampling.n_probs == 0 &&
+                        common_sampler_can_unique_greedy(slot.smpl.get(), slot.ctx_tgt)) {
+                    n_draft_max = verifier.width - 1;
+                }
 
                 if (n_draft_max > 0) {
                     GGML_ASSERT(slot.can_speculate());
@@ -5095,7 +5107,7 @@ private:
             if (slot.state == SLOT_STATE_GENERATING && slot.task && slot.task->need_sampling() &&
                     slot.task->params.sampling.n_probs == 0 && !slot.spec_is_replay && slot.spec_draft_q.empty()) {
                 path = device_path.prepare(ctx_tgt, slot.smpl.get(), batch.view, slot.spec_draft,
-                                           slot.spec_i_batch, verifier.plan);
+                                           slot.spec_i_batch, verifier.plan, verifier.full_tail ? slot.n_remaining() : -1);
             }
         }
 
@@ -5412,10 +5424,21 @@ private:
                 const bool use_rejection = slot.use_spec_rejection() && !slot.spec_draft_q.empty();
 
                 std::vector<llama_token> accepted;
+                const int output_limit = verifier.full_tail ? slot.n_remaining() : -1;
                 if (verifier.active()) {
-                    accepted = verifier.accept(ctx_tgt, ctx_dft, slot.smpl.get(), spec_i_batch, device_path);
+                    accepted = verifier.accept(ctx_tgt, ctx_dft, slot.smpl.get(), spec_i_batch, device_path, output_limit);
                 } else if (device_path.ready()) {
-                    accepted = device_path.accept_linear(slot.ctx_tgt, slot.smpl.get(), slot.spec_draft);
+                    accepted = device_path.accept_linear(slot.ctx_tgt, slot.smpl.get(), slot.spec_draft, output_limit);
+                } else if (output_limit > 0 && output_limit <= int(n_draft)) {
+                    // A one-leaf proposal or a device miss can still need a
+                    // linear host fallback. Sample only the visible prefix.
+                    // Keep the original draft extent for prompt/KV rollback.
+                    GGML_ASSERT(!use_rejection && !slot.spec_is_replay && synth_probs.empty());
+                    const auto * vocab = llama_model_get_vocab(llama_get_model(slot.ctx_tgt));
+                    accepted = common_sampler_accept_draft(slot.smpl.get(), vocab,
+                            {spec_i_batch.begin(), spec_i_batch.begin()+output_limit},
+                            {slot.spec_draft.begin(), slot.spec_draft.begin()+output_limit-1},
+                            [&](int idx) { return verifier.select_target(slot.ctx_tgt, slot.smpl.get(), idx); });
                 } else if (!synth_probs.empty()) {
                     // synthetic acceptance replaces verification entirely, so it comes first
                     accepted = server_sample_and_accept_synth(
@@ -5436,6 +5459,7 @@ private:
                 }
 
                 GGML_ASSERT(accepted.size() >= 1);
+                GGML_ASSERT(output_limit < 0 || int(accepted.size()) <= output_limit);
 
                 const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
 
