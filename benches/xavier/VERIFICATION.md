@@ -156,6 +156,24 @@ The resized paths require one text slot, fixed context, no projector, sufficient
 
 Two independent experiments are `LLAMA_DFLASH_GROUPED_CONV=1` for the two-tap FP32 draft operation and `GGML_CUDA_SM72_VERIFY_STREAM=1` for the load policy on 16-row complete tables of at least 512 MiB. The latter should affect the two vocabulary projections here. Check the actual trace before attributing a result to either one.
 
+### Residual and input pack experiments
+
+With the same Balanced options, `GGML_CUDA_SM72_VERIFY_RMS=1` combines the two RMS normalizations, gains and residual addition for eligible 16-row graphs. It retains the FP32 residual and final activations. Mode 2 also builds one 32-element-group panel per result. Multiple projections, including a zero-offset reshape, can reuse it within the same evaluation. A distinct scratch layout tag keeps the 16-row panel separate from prefill buffers. Other row counts follow the existing dispatch. The switch defaults to zero.
+
+Build [the regression test](MUSE.md#files-and-build) from [check_rms_tail.cpp](check_rms_tail.cpp) against the matching backend. Use a fresh directory, the same SM72 policy in all processes and CUDA graphs enabled.
+
+```bash
+export GGML_CUDA_SM72_RMS=2 GGML_CUDA_SM72_DA8=32 GGML_CUDA_SM72_DA8_MAX=128 GGML_CUDA_SM72_DA8_WIDE=256
+export GGML_CUDA_SM72_LT8=2 GGML_CUDA_SM72_LT8_MIN=129 GGML_CUDA_SM72_LT8_OUTLIERS=7 GGML_CUDA_CONVERT_SCRATCH=1
+results=$(mktemp -d)
+for mode in 0 1 2; do
+    GGML_CUDA_SM72_VERIFY_RMS="$mode" build/bin/check_rms_tail "$results/$mode.f32" --verify
+    cmp "$results/0.f32" "$results/$mode.f32"
+done
+```
+
+Compare all 5,849,088 saved floats per mode, then verify the dispatch under Nsight Systems including graph nodes. The 48 fixtures include a changed input and an identical replay. On Xavier the three processes issued 0, 18 and 18 paired normalization kernels and 576, 576 and 522 standalone packs. These checks cover both sides of the width and reduction bounds. An unchanged tensor alone cannot tell you whether a kernel ran.
+
 ## Reading a verification trace
 
 Capture an NVTX range around generation with CUDA graph node tracing. Export it as a SQLite file with Nsight Systems. Keep the range and database from the same replay.

@@ -1282,6 +1282,32 @@ bool sm72_resident_supported(const ggml_tensor * y, int cc) {
     // Only the two-word COL32 path consumes the reversible layout directly.
     return policy == 2 && x->ne[1] >= 129 && sm72_lt_supports(w, x, y, cc, policy);
 }
+
+// A complete 16-column group-32 panel has a different layout from both
+// cuBLASLt inputs. A consumer must check the conversion lifetime, layout
+// and extent before bypassing its own pack, including on graph capture.
+static constexpr int sm72_verify_panel_layout = 0x563332;
+
+static int sm72_verify_rms_mode() {
+    static const int mode = ggml_cuda_env_int("GGML_CUDA_SM72_VERIFY_RMS", 0);
+    return mode == 1 || mode == 2 ? mode : 0;
+}
+
+static const sm72_dense_inputs * sm72_verify_panel(const ggml_backend_cuda_context & ctx, const ggml_tensor * x) {
+    if (sm72_verify_rms_mode() != 2 || x->ne[1] != 16 || !ggml_is_matrix(x) || x->ne[0]%256 != 0) {
+        return nullptr;
+    }
+    const auto * data = ggml_cuda_convert_lookup(ctx, x, GGML_TYPE_I8);
+    if (!data) {
+        return nullptr;
+    }
+    const auto * scratch = ggml_cuda_convert_scratch(ggml_cuda_convert_producer(x));
+    if (ggml_get_op_params_i32(scratch, sm72_pack_layout_param) != sm72_verify_panel_layout ||
+        ggml_nbytes(scratch) < size_t(x->ne[0]/256)*sizeof(sm72_dense_inputs)) {
+        return nullptr;
+    }
+    return static_cast<const sm72_dense_inputs *>(data);
+}
 #endif
 
 static bool sm72_try_dense_imma(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * x,
@@ -1307,24 +1333,34 @@ static bool sm72_try_dense_imma(ggml_backend_cuda_context & ctx, const ggml_tens
             constexpr int T = decltype(count)::value;
             constexpr int R = decltype(occupancy)::value;
             const int groups = (tiles+T-1)/T;
-            ggml_cuda_pool_alloc<sm72_dense_inputs> tmp(ctx.pool(),groups*T*nb);
-            // The packer zeroes missing columns in the final group.
-            sm72_dense_pack<G><<<dim3(nb,groups*T*4),dim3(32,4),0,stream>>>(
-                static_cast<const float4 *>(x->data),tmp.get(),nb,n);
+            ggml_cuda_pool_alloc<sm72_dense_inputs> tmp(ctx.pool());
+            const sm72_dense_inputs * panel = nullptr;
+#if CUDART_VERSION >= 11080
+            if constexpr (G == 32 && T == 1) {
+                panel = sm72_verify_panel(ctx, x);
+            }
+#endif
+            if (!panel) {
+                // The packer zeroes missing columns in the final group.
+                auto * data = tmp.alloc(groups*T*nb);
+                sm72_dense_pack<G><<<dim3(nb,groups*T*4),dim3(32,4),0,stream>>>(
+                    static_cast<const float4 *>(x->data),data,nb,n);
+                panel = data;
+            }
 #if CUDART_VERSION >= 11080
             if constexpr (G==256) {
                 if (n>16 && sm72_resident_packed(w)) {
                     sm72_resident_batch<T,R><<<dim3(m/64,groups),dim3(32,4),0,stream>>>(
-                        static_cast<const uint4 *>(w->data),tmp.get(),static_cast<float *>(y->data),nb,m,n);
+                        static_cast<const uint4 *>(w->data),panel,static_cast<float *>(y->data),nb,m,n);
                     return;
                 }
             }
             if constexpr (G==32 && T==1) {
-                if (sm72_verify_mat(w,tmp.get(),static_cast<float *>(y->data),nb,m,n,stream)) return;
+                if (sm72_verify_mat(w,panel,static_cast<float *>(y->data),nb,m,n,stream)) return;
             }
 #endif
             sm72_dense_imma<G,T,R><<<dim3((m+63)/64,groups),dim3(32,4),0,stream>>>(
-                static_cast<const block_q4_K *>(w->data),tmp.get(),static_cast<float *>(y->data),nb,m,n);
+                static_cast<const block_q4_K *>(w->data),panel,static_cast<float *>(y->data),nb,m,n);
         };
         using two   = std::integral_constant<int,2>;
         using three = std::integral_constant<int,3>;
@@ -1847,7 +1883,7 @@ static __device__ __forceinline__ float sm72_rms_reduce(const float (&sum)[N], f
 // Keep the same sum order as the vectorized 1024-thread RMS kernel.
 // The FP32 result remains available to every graph consumer. In parallel,
 // produce one signed activation matrix in cuBLASLt COL4_4R2_8C layout.
-template<bool Pair, bool Corrected = false>
+template<bool Pair, bool Corrected = false, bool NormalizeOnly = false>
 static __global__ void __launch_bounds__(Corrected ? 512 : 1024) sm72_rms_pack(
         const float4 * x, const float4 * mul, float4 * y, unsigned * __restrict__ codes,
         float * __restrict__ gains, int k, int n, int valid, float eps,
@@ -1898,8 +1934,12 @@ static __global__ void __launch_bounds__(Corrected ? 512 : 1024) sm72_rms_pack(
             const float4 u = make_float4(scale*f.x*a.x, scale*f.y*a.y, scale*f.z*a.z, scale*f.w*a.w);
             y[offset+i] = u;
             v[j] = u;
-            if constexpr (!Corrected) top = fmaxf(top, sm72_amax4(u));
+            if constexpr (!Corrected && !NormalizeOnly) top = fmaxf(top, sm72_amax4(u));
         }
+    }
+    if constexpr (NormalizeOnly) {
+        static_assert(Pair && !Corrected);
+        return;
     }
     if constexpr (Corrected) {
         auto * entries = reinterpret_cast<sm72_tail_entry *>(gains+n);
@@ -2031,8 +2071,9 @@ bool sm72_rms_can_pack(const ggml_backend_cuda_context & ctx, const ggml_tensor 
 }
 
 static bool sm72_rms_valid(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_tensor * mul,
-                           const ggml_tensor * dst, const ggml_tensor * scratch) {
-    if (!sm72_rms_can_pack(ctx, x) || x->ne[1] < 17 || x->ne[1] < sm72_lt_min_rows() || x->ne[1] > 2048 ||
+                           const ggml_tensor * dst, const ggml_tensor * scratch, bool verify = false) {
+    const bool rows = verify ? x->ne[1] == 16 : x->ne[1] >= 17 && x->ne[1] >= sm72_lt_min_rows() && x->ne[1] <= 2048;
+    if (!rows || !sm72_rms_can_pack(ctx, x) ||
         mul->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
         !ggml_are_same_shape(x, dst) || !ggml_is_vector(mul) || mul->ne[0] != x->ne[0] ||
         !ggml_is_contiguous(x) || !ggml_is_contiguous(mul) || !ggml_is_contiguous(dst) ||
@@ -2040,6 +2081,9 @@ static bool sm72_rms_valid(ggml_backend_cuda_context & ctx, const ggml_tensor * 
         return false;
     }
     const int k = x->ne[0], valid = x->ne[1], n = GGML_PAD(valid, 32);
+    if (verify) {
+        return ggml_nbytes(scratch) >= size_t(k/256)*sizeof(sm72_dense_inputs);
+    }
     if (ggml_nbytes(scratch) < sm72_pack_bytes(k, n, sm72_ordinary_only)) {
         return false;
     }
@@ -2049,8 +2093,9 @@ static bool sm72_rms_valid(ggml_backend_cuda_context & ctx, const ggml_tensor * 
 bool sm72_rms_sequence(ggml_backend_cuda_context & ctx, ggml_tensor * post, ggml_tensor * weighted,
                        ggml_tensor * sum, ggml_tensor * pre, ggml_tensor * dst, bool prefer_tail) {
     static const int rms = ggml_cuda_env_int("GGML_CUDA_SM72_RMS", 0);
+    const int mode = sum->ne[1] == 16 && sm72_dense_group() == 32 ? sm72_verify_rms_mode() : 0;
     if (rms != 2 || ctx.curr_stream_no != 0 || pre->src[0] != sum || weighted->src[0] != post ||
-        sum->src[0] != weighted || dst->src[0] != pre || sum->ne[1] < 17) {
+        sum->src[0] != weighted || dst->src[0] != pre || (!mode && sum->ne[1] < 17)) {
         return false;
     }
     auto * scratch = ggml_cuda_convert_scratch(dst);
@@ -2058,7 +2103,7 @@ bool sm72_rms_sequence(ggml_backend_cuda_context & ctx, ggml_tensor * post, ggml
     auto * post_mul = weighted->src[1];
     auto * skip = sum->src[1];
     auto * mul = dst->src[1];
-    if (!scratch || !sm72_rms_valid(ctx, x, mul, dst, scratch) ||
+    if (!scratch || !sm72_rms_valid(ctx, x, mul, dst, scratch, mode != 0) ||
         !ggml_are_same_shape(skip, x) || !ggml_are_same_shape(sum, x) ||
         !ggml_is_vector(post_mul) || post_mul->ne[0] != x->ne[0] ||
         ggml_cuda_tensors_overlap(sum,dst)) {
@@ -2076,6 +2121,26 @@ bool sm72_rms_sequence(ggml_backend_cuda_context & ctx, ggml_tensor * post, ggml
                 return false;
             }
         }
+    }
+    if (mode) {
+        // Preserve both FP32 outputs. A later consumer may still be on
+        // the ordinary path. Publish only complete, initialized panels.
+        const int k = x->ne[0], rows = x->ne[1];
+        auto * out = static_cast<float4 *>(dst->data);
+        sm72_rms_pack<true,false,true><<<rows,1024,0,ctx.stream()>>>(
+            static_cast<const float4 *>(x->data), static_cast<const float4 *>(mul->data), out,
+            nullptr, nullptr, k, rows, rows, ggml_get_op_params_f32(post,0),
+            static_cast<const float4 *>(post_mul->data), static_cast<const float4 *>(skip->data),
+            static_cast<float4 *>(sum->data), ggml_get_op_params_f32(pre,0), 0.0f);
+        CUDA_CHECK(cudaGetLastError());
+        if (mode == 2) {
+            sm72_dense_pack<32><<<dim3(k/256,4),dim3(32,4),0,ctx.stream()>>>(
+                out,static_cast<sm72_dense_inputs *>(scratch->data),k/256,rows);
+            CUDA_CHECK(cudaGetLastError());
+            ggml_set_op_params_i32(scratch, sm72_pack_layout_param, sm72_verify_panel_layout);
+            ctx.convert_scratch_set(scratch, rows, GGML_TYPE_I8);
+        }
+        return true;
     }
     sm72_launch_rms<true>(ctx, x, mul, dst, scratch, prefer_tail, ggml_get_op_params_f32(post,0),
             static_cast<const float4 *>(post_mul->data), static_cast<const float4 *>(skip->data),
@@ -2480,29 +2545,34 @@ bool sm72_verify_pair(ggml_backend_cuda_context & ctx, const ggml_tensor * up,
     auto * dst = static_cast<float *>(glu->data);
     const auto stream = ctx.stream();
     const int tiles = (n+15)/16;
-    ggml_cuda_pool_alloc<sm72_dense_inputs> packed(ctx.pool(), blocks*tiles);
-    sm72_dense_pack<32><<<dim3(blocks, 4*tiles), dim3(32, 4), 0, stream>>>(
-        static_cast<const float4 *>(x->data), packed.get(), blocks, n);
+    ggml_cuda_pool_alloc<sm72_dense_inputs> tmp(ctx.pool());
+    const auto * panel = sm72_verify_panel(ctx, x);
+    if (!panel) {
+        auto * data = tmp.alloc(blocks*tiles);
+        sm72_dense_pack<32><<<dim3(blocks, 4*tiles), dim3(32, 4), 0, stream>>>(
+            static_cast<const float4 *>(x->data), data, blocks, n);
+        panel = data;
+    }
     if (paired && sm72_verify_n8<true>(static_cast<const uint4 *>(a->data), static_cast<const uint4 *>(b->data),
-                                      packed.get(), dst, blocks, m, n, stream)) {
+                                      panel, dst, blocks, m, n, stream)) {
         CUDA_CHECK(cudaGetLastError());
         return true;
     }
     if (sm72_wide_verify(n) == 2) {
         sm72_verify_multi<true>(static_cast<const uint4 *>(a->data), static_cast<const uint4 *>(b->data),
-                                packed.get(), dst, blocks, m, n, stream);
+                                panel, dst, blocks, m, n, stream);
         CUDA_CHECK(cudaGetLastError());
         return true;
     }
     if (n > 16) {
         sm72_pair_q4<2, 6, 0, false, true><<<dim3(m/32,tiles), dim3(32,2), 0, stream>>>(
-            static_cast<const uint4 *>(a->data), static_cast<const uint4 *>(b->data), packed.get(), dst, blocks, m, n);
+            static_cast<const uint4 *>(a->data), static_cast<const uint4 *>(b->data), panel, dst, blocks, m, n);
         CUDA_CHECK(cudaGetLastError());
         return true;
     }
     if (single) {
         sm72_pair_q4<2, 6, 0, true><<<m/32, dim3(32, 2), 0, stream>>>(
-            static_cast<const uint4 *>(a->data), static_cast<const uint4 *>(b->data), packed.get(), dst, blocks, m, n);
+            static_cast<const uint4 *>(a->data), static_cast<const uint4 *>(b->data), panel, dst, blocks, m, n);
         CUDA_CHECK(cudaGetLastError());
         return true;
     }
@@ -2510,14 +2580,14 @@ bool sm72_verify_pair(ggml_backend_cuda_context & ctx, const ggml_tensor * up,
         // Both tables use the same tile geometry. One warp keeps the
         // two 16x16 accumulators live and stores only the final product.
         sm72_pair_q4<2, 6, 0><<<m/32, dim3(32, 2), 0, stream>>>(
-            static_cast<const uint4 *>(a->data), static_cast<const uint4 *>(b->data), packed.get(), dst, blocks, m, n);
+            static_cast<const uint4 *>(a->data), static_cast<const uint4 *>(b->data), panel, dst, blocks, m, n);
         CUDA_CHECK(cudaGetLastError());
         return true;
     }
     sm72_tile_q4<4, 5, 15, 1, 1, 0, -1><<<m/64, dim3(32, 4), 0, stream>>>(
-        static_cast<const block_q4_K *>(a->data), static_cast<const uint4 *>(a->data), packed.get(), dst, blocks, m, n);
+        static_cast<const block_q4_K *>(a->data), static_cast<const uint4 *>(a->data), panel, dst, blocks, m, n);
     sm72_tile_q4<4, 5, 15, 1, 1, 0, -1, true><<<m/64, dim3(32, 4), 0, stream>>>(
-        static_cast<const block_q4_K *>(b->data), static_cast<const uint4 *>(b->data), packed.get(), dst, blocks, m, n);
+        static_cast<const block_q4_K *>(b->data), static_cast<const uint4 *>(b->data), panel, dst, blocks, m, n);
     CUDA_CHECK(cudaGetLastError());
     return true;
 }

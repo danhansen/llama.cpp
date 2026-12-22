@@ -54,11 +54,11 @@ int column(int row, int pass, int index, int k) {
     return (row+pass+51*index)%k;
 }
 
-enum class fixture { rms, gate, compact_gate };
+enum class fixture { rms, gate, compact_gate, verify };
 
 size_t exercise(ggml_backend_t gpu, ggml_backend_t cpu, FILE * out, int k, int n, bool pair, bool mixed,
                 fixture mode = fixture::rms) {
-    const bool sigmoid = mode != fixture::rms;
+    const bool sigmoid = mode == fixture::gate || mode == fixture::compact_gate;
     constexpr int width = 256;
     check(n >= 6 && k > 65*6*6, "correction fixture extent");
     auto * data = ggml_init({1<<20, nullptr, true});
@@ -223,14 +223,29 @@ int main(int argc, char ** argv) try {
     fixture mode = fixture::rms;
     if (argc == 3 && std::strcmp(argv[2], "--gate")==0) mode = fixture::gate;
     if (argc == 3 && std::strcmp(argv[2], "--gate-compact")==0) mode = fixture::compact_gate;
-    check(argc==2 || mode != fixture::rms, "usage: check_rms_tail OUTPUT.f32 [--gate|--gate-compact]");
+    if (argc == 3 && std::strcmp(argv[2], "--verify")==0) mode = fixture::verify;
+    check(argc==2 || mode != fixture::rms, "usage: check_rms_tail OUTPUT.f32 [--gate|--gate-compact|--verify]");
     FILE * out = std::fopen(argv[1], "wbx");
     check(out, "create a fresh output file");
     auto * gpu = ggml_backend_cuda_init(0);
     auto * cpu = ggml_backend_cpu_init();
     check(gpu && cpu, "backends");
     size_t total = 0;
-    if (mode != fixture::rms) {
+    if (mode == fixture::verify) {
+        // Complete panels only. Neighboring row counts and the first
+        // reduction extent exercise the ordinary fallback. Every graph
+        // has both a direct reader and a zero-offset view, with changed
+        // inputs followed by an identical replay.
+        for (int k : {4096,4352,6656,8192}) {
+            for (bool pair : {false,true}) {
+                for (bool mixed : {false,true}) {
+                    for (int n : {15,16,17}) {
+                        total += exercise(gpu,cpu,out,k,n,pair,mixed,mode);
+                    }
+                }
+            }
+        }
+    } else if (mode != fixture::rms) {
         for (int k : {4096,4352,8192}) {
             for (bool mixed : {false,true}) {
                 for (int n : {128,129,256}) {
