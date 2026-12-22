@@ -135,6 +135,52 @@ class TileProfile(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "unsupported " + name):
                     list(summarize(self.db, "generate"))
 
+    def test_verification_shapes(self):
+        for name, args, warps, gy, capacity, outputs, tables in (
+                ("sm72_tile_q4", "4,5,15,1,1,0,-1,false,false,true,false", 4, 3, 48, 4096, 1),
+                ("sm72_split_q4", "13,2,1,false,true", 13, 2, 32, 1024, 1),
+                ("sm72_pair_q4", "2,6,0,false,true", 2, 2, 32, 2048, 2),
+                ("sm72_n8_q4", "3,true,2,12", 2, 1, 24, 2048, 2),
+                ("sm72_n8_q4", "1,false,2,16", 2, 1, 8, 4096, 1),
+                ("sm72_m8_q4", "2,false,2,4,12", 4, 1, 64, 4096, 1),
+                ("sm72_m8_q4", "2,true,2,2,12", 2, 1, 64, 1024, 2),
+                ("sm72_multi_q4", "3,false", 4, 1, 48, 4096, 1),
+                ("sm72_mixed_q4", "48,false,4,16", 4, 1, 48, 4096, 1),
+                ("sm72_mixed_q4", "24,false,4,16", 4, 1, 24, 8192, 1),
+                ("sm72_bounded_q4", "3,true,4", 4, 1, 48, 2048, 2)):
+            with self.subTest(name=name, args=args):
+                self.db.execute("delete from CUPTI_ACTIVITY_KIND_KERNEL")
+                self.kernel(200, 300, 4, width=26)
+                panels = (capacity+15)//16
+                self.db.execute("update CUPTI_ACTIVITY_KIND_KERNEL set gridY=?", (4*panels,))
+                self.specialization(name, args, warps, gy)
+                row, = summarize(self.db, "generate", verification=True)
+                self.assertEqual((row["outputs"], row["inputs"], row["column_capacity"]), (outputs, 6656, capacity))
+                self.assertEqual((row["kernel"], row["input_panels"], row["grid_y"]), (name, panels, gy))
+                logical_bytes = outputs * 6656 * 136 // 256 * tables
+                self.assertEqual(row["logical_GB"], logical_bytes / 1e9)
+                self.assertEqual(row["grid_table_GB"], gy * logical_bytes / 1e9)
+                self.assertEqual(row["input_pack_ms"], .0001)
+                self.assertEqual(row["tile_ms"], .0006)
+
+    def test_reject_verification_mismatch(self):
+        for name, args, warps, gy in (
+                ("sm72_mixed_q4", "48,false,4,16", 4, 1),  # missing panels
+                ("sm72_multi_q4", "2,true", 2, 1),        # wrong block
+                ("sm72_bounded_q4", "3,true,4", 4, 2),   # repeated grid
+                ("sm72_m8_q4", "1,false,1,4,12", 4, 1),  # unsupported half
+                ("sm72_n8_q4", "1,2,2,12", 2, 1),       # bad pair flag
+                ("sm72_n8_q4", "1,false,2,13", 2, 1),   # fractional bound
+                ("sm72_n8_q4", "1,false,4,12", 2, 1),   # wrong warp count
+                ("sm72_tile_q4", "4,5,15,1,1,0,-1,false,true,true,false", 4, 2),
+                ("sm72_pair_q4", "2,6,0,false,false", 2, 2)):
+            with self.subTest(name=name, args=args):
+                self.db.execute("delete from CUPTI_ACTIVITY_KIND_KERNEL")
+                self.kernel(200, 300, 4)
+                self.specialization(name, args, warps, gy)
+                with self.assertRaises(ValueError):
+                    list(summarize(self.db, "generate", verification=True))
+
     def test_invalid_sequence(self):
         for reason in ("unresolved", "threads", "group", "duration", "gate"):
             with self.subTest(reason=reason):

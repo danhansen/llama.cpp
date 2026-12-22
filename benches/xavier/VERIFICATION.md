@@ -109,6 +109,21 @@ The resized paths require one text slot, fixed context, no projector, sufficient
 
 Two independent experiments are `LLAMA_DFLASH_GROUPED_CONV=1` for the two-tap FP32 draft operation and `GGML_CUDA_SM72_VERIFY_STREAM=1` for the load policy on 16-row complete tables of at least 512 MiB. The latter should affect the two vocabulary projections here. Check the actual trace before attributing a result to either one.
 
+## Reading a verification trace
+
+Capture an NVTX range around generation with CUDA graph node tracing. Export it as a SQLite file with Nsight Systems. Keep the range and database from the same replay.
+
+```bash
+python3 benches/xavier/tile_profile.py --verification window.sqlite long_generate
+(cd benches/xavier && python3 -B -m unittest test_tile_profile)
+```
+
+The opt-in CSV adds the entry point, scheduled column capacity, 16-column activation panel count, grid Y size and a table traffic estimate to the [single-tile report](MUSE.md). A 20-row request with three 32 × 8 fragments has a column capacity of 24 and two activation panels. The same grid could serve 24 live rows. Use the request log or decision kernel to establish the live count.
+
+`logical_GB` counts the packed weights once per projection, including both tables in a paired launch. `grid_table_GB` also counts repeated weight reads when grid Y splits independent sets of columns. One weight read can serve three activation panels in a warp. Both byte counts are estimates. Cache hits, instruction-level reloads and transfers to DRAM require separate measurement.
+
+This report covers complete group-32 Q4_K table kernels on the server. Other projections, including short tails that use a different format, are outside its totals. Unsupported cap probes, inconsistent grid dimensions and mismatched panel counts fail explicitly.
+
 ## Interpreting the results
 
 Changing the schedule for a fixed tree should preserve token IDs. Changing the tree can change the grouping of accepted positions and the next target scores, especially near a tie. Treat those as separate tests. The measured workload was one 4,096-token Rust task with a 1,024-token cap and one request at a time. Larger batches, longer histories, other prompts, and other GPUs need their own comparisons.

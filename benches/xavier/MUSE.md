@@ -1013,6 +1013,6 @@ python3 benches/xavier/tile_profile.py window.sqlite long_generate
 
 The report groups full-table launches by the input and output widths derived from the producer grid and the projection tile. The grid stays fixed for a partial 16-token tile.
 
-Streaming table loads appear under producer `pack_stream`. The report rejects wide, rectangular and register-capped schedules to avoid partial totals. Inspect those specializations separately as described in the [verification experiments](VERIFICATION.md).
+Streaming table loads appear under producer `pack_stream`. The default report covers the single 16-column tile. For verification kernels that use additional fragments or a wider grid, pass `--verification` as described in the [verification guide](VERIFICATION.md#reading-a-verification-trace). Register-capped microbenchmarks have their own timing and resource logs.
 
 Use the request log for the live token count and confirm which weight tables are resident at startup. A fused gate row with producer `up` reuses the activation pack of its immediate predecessor. Each input pack is counted once. For a given shape compare the total time across both projections, packing, activation and gaps. The stream-local delay column may overlap other work. Logical GB/s divides the minimum packed weight bytes by kernel duration. A memory clock sweep or counters are needed to establish bandwidth sensitivity.
