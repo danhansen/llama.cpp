@@ -77,16 +77,11 @@ static void panel_trial(shape & a, shape * b, const std::string & label) {
         panel_pack<Panel><<<dim3(a.nb,4),dim3(32,4)>>>(input,x,a.nb);
         fn<<<a.m/(16*Warps),dim3(32,Warps)>>>(a.table,gate,x,a.y,a.nb,a.m);
     };
-    const size_t bytes = a.expected.size()*sizeof(float);
-    auto validate = [&] {
-        CUDA_SAFE(cudaMemcpy(a.observed.data(),a.y,bytes,cudaMemcpyDeviceToHost));
-        check(std::memcmp(a.observed.data(),a.expected.data(),bytes)==0,"panel arithmetic");
-    };
     a.poison();
     launch();
-    validate();
+    a.validate(label);
     a.r.measure(name,a.m,a.k,16,a.work*sides,double(a.m)*a.nb*136*sides,launch);
-    validate();
+    a.validate(label);
     CUDA_SAFE(cudaFuncSetAttribute(fn,cudaFuncAttributePreferredSharedMemoryCarveout,-1));
 }
 
@@ -102,18 +97,25 @@ static void panel_trials(shape & a, shape * b, bool reverse) {
             sm72_tile_q4<4,5,15,1,1,0,-1><<<a.m/64,dim3(32,4)>>>(a.w,a.table,a.act,a.y,a.nb,a.m,16);
         }
     };
-    // Construct the paired or single reference with the production kernels.
+    // Each shape saved its independent GGUF-order projection on the host.
+    // Keep those as the oracle so a stale or swapped table also fails the control.
+    check(a.n == 16, "panel width");
+    if constexpr (Pair) {
+        check(b && a.m == b->m && a.k == b->k && a.n == b->n, "paired panel dimensions");
+        const int count = a.m*a.n;
+        const size_t bytes = size_t(count)*sizeof(float);
+        CUDA_SAFE(cudaMemcpy(a.y,a.expected.data(),bytes,cudaMemcpyHostToDevice));
+        CUDA_SAFE(cudaMemcpy(a.ref,b->expected.data(),bytes,cudaMemcpyHostToDevice));
+        pair_reference<<<(count+255)/256,256>>>(a.y,a.ref,count);
+        CUDA_SAFE(cudaMemcpy(a.expected.data(),a.y,bytes,cudaMemcpyDeviceToHost));
+        check(std::all_of(a.expected.begin(),a.expected.end(),[](float x){return std::isfinite(x);}),"panel reference");
+    }
     a.poison();
     baseline();
-    a.expected.resize(a.m*16);
-    a.observed.resize(a.expected.size());
-    const size_t bytes = a.expected.size()*sizeof(float);
-    CUDA_SAFE(cudaMemcpy(a.expected.data(),a.y,bytes,cudaMemcpyDeviceToHost));
-    check(std::all_of(a.expected.begin(),a.expected.end(),[](float x){return std::isfinite(x);}),"panel reference");
+    a.validate("panel control");
     auto reference = [&](const std::string & name) {
         a.r.measure(name+a.suffix,a.m,a.k,16,a.work*(Pair?2:1),double(a.m)*a.nb*136*(Pair?2:1),baseline);
-        CUDA_SAFE(cudaMemcpy(a.observed.data(),a.y,bytes,cudaMemcpyDeviceToHost));
-        check(std::memcmp(a.observed.data(),a.expected.data(),bytes)==0,"panel control");
+        a.validate(name);
     };
     using slim = compact_inputs<16>;
     using aligned = compact_inputs<128>;
@@ -144,10 +146,13 @@ static void panel_trials(shape & a, shape * b, bool reverse) {
 
 static void panel_sweep(measurement & r, gguf_context * meta, std::ifstream & model, int layer, bool reverse) {
     {
-        shape a(r,meta,model,layer,"ffn_up",reverse), b(r,meta,model,layer,"ffn_gate",reverse);
-        a.prepare<15,1,0>("up",false);
-        b.prepare<15,1,0>("gate",false);
-        panel_trials<true>(a,&b,reverse);
+        // Both shapes share the raw weight buffer. Finish packing each
+        // independent table before constructing the next shape.
+        shape up(r,meta,model,layer,"ffn_up",reverse);
+        up.prepare<15,1,0>("up",false);
+        shape gate(r,meta,model,layer,"ffn_gate",reverse);
+        gate.prepare<15,1,0>("gate",false);
+        panel_trials<true>(up,&gate,reverse);
     }
     for (const char * key:{"ffn_down","attn_q","output"}) {
         shape a(r,meta,model,layer,key,reverse);
