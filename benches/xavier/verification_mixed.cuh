@@ -3,6 +3,28 @@
 // 32x8 fragment. For 48 rows, use two 8x32 fragments and a square tail.
 #pragma once
 
+// Express the accumulator layout once. The column used for the Q4 minimum
+// correction must select the same activation as the final store. In an
+// 8x32 fragment each lane has four different columns in each 16-row panel.
+struct mixed_element {
+    int row;
+    int col;
+};
+
+template<int Columns>
+__host__ __device__ constexpr mixed_element mixed_offset(int t, int i) {
+    const int square_row = 8*((i/2)%2);
+    const int square_col = 8*(i/4) + i%2;
+    if constexpr (Columns == 24) {
+        if (t == 2) return {8*(i/2),16+i%2};
+        return {16*t + square_row,square_col};
+    } else {
+        static_assert(Columns == 48);
+        if (t == 2) return {square_row,32+square_col};
+        return {8*t,8*(i/2)+i%2};
+    }
+}
+
 template<int Columns, bool Pair, int Warps, int Target>
 static __global__ void __launch_bounds__(32*Warps,Target/Warps)
 mixed_projection(const uint4 * __restrict__ a, const uint4 * __restrict__ b, const sm72_dense_inputs * __restrict__ x,
@@ -67,11 +89,12 @@ mixed_projection(const uint4 * __restrict__ a, const uint4 * __restrict__ b, con
         for (int t = 0; t < 3; ++t) {
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
-                const float4 dm = ((t == 2 ? i/4 : t) == 1) ? coeff1 : coeff0;
-                const bool high = !short_tile && t < 2 ? t == 1 : (i&2);
+                const auto pos = mixed_offset<Columns>(t,i);
+                const float4 dm = pos.row >= 16 ? coeff1 : coeff0;
+                const bool high = (pos.row&8) != 0;
                 const float d = high ? dm.z : dm.x, u = high ? dm.w : dm.y;
-                const int panel = short_tile ? int(t == 2) : (t == 2 ? 2 : i/4);
-                const int col = short_tile && t == 2 ? i%2 : i%2+2*(i/4);
+                const int panel = pos.col/16;
+                const int col = 2*((pos.col/8)%2) + pos.col%2;
                 const float sum = sm72_dense_lane(x[panel*blocks+j].sum_block[p],col);
                 result[t][i] += d*partial[t][i] - u*sum;
             }
@@ -98,17 +121,9 @@ mixed_projection(const uint4 * __restrict__ a, const uint4 * __restrict__ b, con
     for (int t = 0; t < 3; ++t) {
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            const int square_col = 2*p + 8*(i/4) + i%2;
-            const int square_row = g + 8*((i/2)%2);
-            if constexpr (short_tile) {
-                const int col = t == 2 ? 16 + 2*p + i%2 : square_col;
-                const int row = t == 2 ? g + 8*(i/2) : 16*t + square_row;
-                if (col < n) y[col*m+tile*16+row] = result[t][i];
-            } else {
-                const int col = t == 2 ? 32 + square_col : 2*p + 8*(i/2) + i%2;
-                const int row = t == 2 ? square_row : 8*t + g;
-                y[col*m+tile*16+row] = result[t][i];
-            }
+            const auto pos = mixed_offset<Columns>(t,i);
+            const int col = pos.col + 2*p;
+            if (!short_tile || col < n) y[col*m+tile*16+pos.row+g] = result[t][i];
         }
     }
 #endif
