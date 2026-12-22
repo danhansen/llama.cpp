@@ -79,6 +79,8 @@ Only use the counts if the token IDs and every final logit agree byte for byte. 
 
 ## Interpreting expert counts
 
+Use the [Xavier tile selection rules](SM72.md#pick-a-tile-before-compiling-a-sweep) with the distribution of routed counts below. The register budget comes from the compiled expert kernel. Matrix dimensions and activation layouts differ from Glimmer's dense examples.
+
 [The summary tool](route_summary.py) checks all 256 counts, layer coverage, and the row totals. It pools counts including zeros across the 39 full layers at each position. Use the optional `--candidate` argument to check that a second capture agrees on the count vectors and ordered ID hashes. Also compare the saved logits as shown above.
 
 ```bash

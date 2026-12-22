@@ -12,6 +12,8 @@ Measure elapsed time and output per pass together. In a 1,024-token completion t
 
 ## What the Xavier resource limits predicted
 
+See the [register thresholds and worked block calculation](SM72.md#register-thresholds) for the allocation rules, commands to reproduce them and examples where higher occupancy cost time.
+
 The benchmark queries the actual device. Our AGX Xavier reported 8 SMs, 65,536 registers and 96 KiB of shared memory per SM, and 512 KiB of shared L2. The 16-row paired FFN reads 134.67 MiB of full-table weights per projection, while its activation panel needs 131.625 KiB at K = 6,656. Even a compact activation panel of 118.625 KiB exceeds available shared memory per block. Only stage smaller chunks when repeated use justifies the copies and barriers.
 
 On SM72 a warp's register allocation rounds to a multiple of 256. For the launches here, count the warps that fit in each of four 16,384-register partitions, then fit whole blocks. Check that count against the per-block limits, shared memory and thread limits. The [CUDA occupancy API](https://docs.nvidia.com/cuda/archive/12.6.3/cuda-c-programming-guide/index.html#occupancy-calculator) gives a ceiling. Measure speed and inspect local memory independently. The [interactive kernel sweep](https://danhansen.github.io/agent-dashboard-pages/projects/xavier-sm72/glimmer_verification.html#kernels) includes an adjustable register model.

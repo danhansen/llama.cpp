@@ -6,6 +6,8 @@ The Qwen4 35B A3B runs below use a 32,768-token slot, F16 KV, full GPU offload a
 
 For the dense text model, see [Muse Glimmer 1.5 on Xavier](MUSE.md). Its guide includes prefill and DFlash2 switches, kernel checks and paired accuracy measurements. A separate [native prefill guide](native/GLIMMER.md) describes the optional GPU and DLA build.
 
+For kernel work, start with the [AGX Xavier tuning guide](SM72.md). It connects NVIDIA's Volta and Tegra documentation to measured tile sizes, register thresholds and bandwidth on SM 7.2.
+
 ## Build
 
 ```bash

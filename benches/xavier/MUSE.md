@@ -2,7 +2,7 @@
 
 These tests use one 32 GB Jetson AGX Xavier, SM72, CUDA 12.6 and one request stream. Unless otherwise specified, the context is 32,768 tokens. The baseline and optimized runs use the same official INT4 Q4_K weights. The model files are unmodified.
 
-See the [verification sweep and tests](VERIFICATION.md) for the experimental branch. The standard text preset still verifies 16 rows.
+See the [verification sweep and tests](VERIFICATION.md) for the experimental branch and the [SM 7.2 tuning guide](SM72.md) for the register and memory budgets behind each tile. The standard text preset still verifies 16 rows.
 
 ## Files and build
 
