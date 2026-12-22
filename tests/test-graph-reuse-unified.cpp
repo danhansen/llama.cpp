@@ -51,7 +51,7 @@ static void test_deferred_cap() {
 
 // Compare changing path masks to a context which has to rebuild its graph
 // after every width change. Both contexts use the same in-memory weights.
-static void compare_logits() {
+static void compare_logits(bool swa_full) {
     gguf_context_ptr meta(gguf_init_empty());
     gguf_set_val_str(meta.get(), "general.architecture", "muse-glimmer");
     gguf_set_val_str(meta.get(), "tokenizer.ggml.model", "none");
@@ -84,9 +84,12 @@ static void compare_logits() {
     auto cp = llama_context_default_params();
     cp.n_ctx = 1024;
     cp.n_seq_max = 12;
-    cp.n_batch = cp.n_ubatch = 32;
+    cp.n_batch = cp.n_ubatch = llama_greedy_path::limit;
+    cp.n_outputs_max = cp.n_batch;
+    cp.n_outputs_max_per_seq = 16;
     cp.n_threads = cp.n_threads_batch = 1;
     cp.kv_unified = true;
+    cp.swa_full = swa_full;
     cp.no_perf = false;
     llama_context_ptr cached(llama_init_from_model(model.get(), cp));
     llama_context_ptr rebuilt(llama_init_from_model(model.get(), cp));
@@ -98,15 +101,22 @@ static void compare_logits() {
     const bool disabled = env && std::atoi(env) != 0;
     llama_pos start = 0;
     const int paths[] = { 1, 3, 12, 2, 9, 5, 8, 4, 7, 6, 10, 11 };
-    for (int pass = 0; pass < 72; ++pass) {
-        const int count = paths[pass % 12];
+    // First exercise the same width across a cache padding boundary.
+    // Then change width and repeat it with different branch memberships.
+    constexpr int widths[] = {8, 12, 20, 24, 28, 32, 48, 64};
+    constexpr int fixed = 72;
+    constexpr int passes = fixed + 2*(sizeof(widths)/sizeof(widths[0]));
+    for (int pass = 0; pass < passes; ++pass) {
+        const int rows = pass < fixed ? 16 : widths[(pass-fixed)/2];
+        const int count = pass < fixed ? paths[pass % 12] : 6 + pass%2;
+        const auto reused_before = llama_perf_context(cached.get()).n_reused;
         for (auto * ctx : { cached.get(), rebuilt.get() }) {
             const auto mem = llama_get_memory(ctx);
             for (int i = 1; i < count; ++i) {
                 llama_memory_seq_cp(mem, 0, i, 0, start);
             }
             llama_batch_ext_ptr batch(llama_batch_ext_init(ctx));
-            for (int j = 0; j < 16; ++j) {
+            for (int j = 0; j < rows; ++j) {
                 const int seq = j == 0 ? 0 : (j-1)%count;
                 const llama_pos pos = start + (j == 0 ? 0 : (j-1)/count + 1);
                 GGML_ASSERT(llama_batch_ext_add_token(batch.get(), seq, (pass*7 + j)%64) == j);
@@ -123,11 +133,11 @@ static void compare_logits() {
             // eligible pass and all scores must match ordinary decoding.
             if (ctx == (pass % 2 == 0 ? rebuilt.get() : cached.get())) {
                 llama_greedy_path path{};
-                path.rows = 16;
+                path.rows = rows;
                 path.defer_cap = true;
                 path.cooperative = pass % 4 == 0;
                 for (int j = 0; j < path.rows; ++j) {
-                    path.parent[j] = j-1;
+                    path.parent[j] = j > count ? j-count : (j ? 0 : -1);
                     path.token[j] = (pass*7 + j)%64;
                 }
                 GGML_ASSERT(llama_decode_greedy_path_v2(ctx, batch.get(), &path) == 0);
@@ -136,7 +146,7 @@ static void compare_logits() {
                 GGML_ASSERT(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
             }
         }
-        for (int j = 0; j < 16; ++j) {
+        for (int j = 0; j < rows; ++j) {
             const auto * a = llama_get_logits_ith(cached.get(), j);
             const auto * b = llama_get_logits_ith(rebuilt.get(), j);
             GGML_ASSERT(a && b);
@@ -158,10 +168,15 @@ static void compare_logits() {
         }
         start = llama_memory_seq_pos_max(llama_get_memory(cached.get()), 0) + 1;
         GGML_ASSERT(start == llama_memory_seq_pos_max(llama_get_memory(rebuilt.get()), 0) + 1);
+        if (pass >= fixed && pass % 2 == 0) {
+            GGML_ASSERT(llama_perf_context(cached.get()).n_reused == reused_before);
+        }
+        if (pass+1 == fixed) {
+            GGML_ASSERT(start > 256);
+            GGML_ASSERT(llama_perf_context(cached.get()).n_reused < fixed-1);
+        }
     }
-    GGML_ASSERT(start > 256);
     GGML_ASSERT(llama_perf_context(rebuilt.get()).n_reused == 0);
-    GGML_ASSERT(llama_perf_context(cached.get()).n_reused < 71);
 }
 
 
@@ -332,6 +347,7 @@ int main() {
     other.ubatch.n_seqs_unq = 2;
     GGML_ASSERT(!p.allow_reuse(other, true));
     test_deferred_cap();
-    compare_logits();
+    compare_logits(true);
+    compare_logits(false);
     return 0;
 }
