@@ -2,6 +2,8 @@
 
 These tests use one 32 GB Jetson AGX Xavier, SM72, CUDA 12.6 and one request stream. Unless otherwise specified, the context is 32,768 tokens. The baseline and optimized runs use the same official INT4 Q4_K weights. The model files are unmodified.
 
+See the [verification sweep and tests](VERIFICATION.md) for the experimental branch. The standard text preset still verifies 16 rows.
+
 ## Files and build
 
 Follow [the build instructions](README.md#build) with `CMAKE_CUDA_ARCHITECTURES=72`. For text, use the two files from [Meta's GGUF release](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/tree/916bf4e6737f6e99751310a7d4c569f21da516aa). The target works by itself. DFlash2 also requires the draft. The optional image projector is listed below.
@@ -95,7 +97,7 @@ For token-only greedy tree verification, including single-path passes and short 
 
 `LLAMA_GREEDY_PATH=2` validates device selection against the full sampler for single-client, token-only direct decode and DFlash2 trees. Mode 1 uses the device decisions and only requests full scores on an ambiguous path. The default is 0. Modes 3 and 4 defer a supported output scale and tanh cap into the GPU scan. Modes 5 and 6 additionally request one cooperative grid when the occupancy check permits it. Each odd mode uses the device result directly. Its even companion also materializes scores and compares with the sampler. An unsupported graph keeps the original output operations. Check the trace for `choice_scan` and `choice_finish` or `choice_cooperative`, and for `choice_materialize` on a comparison or miss.
 
-With a deterministic single-client tree, the separate `LLAMA_DFLASH_PROPOSAL=2` checks the device draft sequence against the ordinary transition walk and all node IDs, parents, depths, candidates, ranks and membership masks against the CPU queue. Mode 1 skips the score readback on success. Mode 0 is the default. Top-k 8 or 16 and at most 16 rows are supported. A miss keeps the ordinary lattice. Check the proposal counters and look for `proposal_prepare` followed by `proposal_walk` before the device-to-host copy of seven 32-bit integers per row. The standalone [proposal probe](proposal_probe.cu) labels this pair `warp` and also benchmarks the older `proposal_select` kernel under `device`.
+With a deterministic single-client tree, the separate `LLAMA_DFLASH_PROPOSAL=2` checks the device draft sequence against the ordinary transition walk and all node IDs, parents, depths, candidates, ranks and membership masks against the CPU queue. Mode 1 skips the score readback on success. Mode 0 is the default. A draft block has at most 16 positions and uses top-k 8 or 16. The [verification experiments](VERIFICATION.md) vary the target budget separately, up to 64 rows. A miss keeps the ordinary lattice. Check the proposal counters and look for `proposal_prepare` followed by `proposal_walk` or `proposal_wide` before the device-to-host copy of seven 32-bit integers per row. The standalone [proposal probe](proposal_probe.cu) labels this pair `warp` and also benchmarks the older `proposal_select` kernel under `device`.
 
 This is independent of the CPU shortcut. The first token still uses prompt evaluation. The server reports attempts, actual submissions, completed paths, selected tokens and gathers when the slot is released. Check those counters before comparing performance. A backend without the optional procedure keeps the ordinary path.
 
