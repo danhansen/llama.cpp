@@ -41,6 +41,25 @@ A successful scan emits one row per tensor. Verify that all 731 rows are present
 
 For the 313 unquantized vectors, compare the four centered layer norms per layer with the original BF16 values plus one. Use the original unshifted final norm. Check the synthesized query multiplier and identity key vector separately. A discrepancy in a vector can have a different cause from a discrepancy in Q4_K coefficients. This audit checks the weights and selected metadata. It does not exercise the sampler, GPU arithmetic or chat template.
 
+## Results across all 731 official text tensors
+
+The [official Meta Q4_K](MUSE.md#files-and-build) file matched **all 27,853,389,824 trained codes** in 418 matrices. All 870,418,432 effective subgroup scales matched the repeated training scales. Each additive minimum was within the smallest representable absolute error at the original scale. Relative RMS error across entire matrices ranged from 0.0045012% to 0.0091183%. This is a stricter coverage check than the first 1,280 blocks of each sampled matrix. The extremes from a smaller sample can differ.
+
+After rounding both reconstructions to BF16, 950,160,327 weights (3.41%) landed in different bins. This counts changed rounding outcomes, including very small differences. The optimized integer kernels do their own rescaling. Equal code streams alone cannot establish equal answers.
+
+### Isolate one normalization choice
+
+All 313 normalization vectors agree after BF16 rounding. There is an independently testable difference before that step. The [Transformers centered layer](https://github.com/huggingface/transformers/blob/22a44c7aec9f62e79f2d8c259dc4507acb762ccb/src/transformers/models/muse_glimmer/modeling_muse_glimmer.py#L108-L122) converts the learned weight to FP32 before adding one. In the official GGUF all 208 centered vectors equal that sum rounded to BF16, then represented as FP32. The extra rounding changes 1,008,642 of 1,384,448 coefficients. Relative RMS difference was 0.18611%, with a largest absolute difference of 0.015625. The final normalization, query multiplier and key identity agreed exactly.
+
+Use an independent output path for a paired ablation. The source is read-only and pinned to the official digest. The tool verifies every replacement against the original bytes, refuses existing destinations and publishes only after checking the source digest. The local derivative was independently checked against the GGUF header and all 731 tensor contents. Exactly the 208 centered vectors changed. Keep this a private test artifact, separate from the regular launcher.
+
+```bash
+PYTHONPATH=gguf-py python3 -B benches/xavier/glimmer_norm_control.py \
+    "$PACKED_DIR" "$META_Q4" --write "$out/centered-f32.gguf"
+```
+
+The test copy has SHA-256 `7c4f756bd61ded0619b479fc86ed0c7408f647a797ebff8b0a825855d6b97edc`. Use the same Q4 configuration for both files. This isolates one possible source of drift without changing any 4-bit block.
+
 ## Isolate the runtime with identical histories
 
 Use [the fixed windows](MUSE.md#full-2048-token-prompt-batches) for a quality test on one Xavier. The [generator](make_windows.py) alternates files from a pinned upstream llama.cpp tree and articles from WikiText-2 train. These are ordinary source and prose, potentially present in pretraining. This tests conditional prediction. Agent task success also depends on sampling, planning, tools, templates and recovery from earlier mistakes.
@@ -89,6 +108,6 @@ The paired estimator uses 20,000 bootstrap draws of whole documents per domain. 
 
 ## Interpretation
 
-A corrupted code stream or a simple scale mix-up is unlikely in these samples. This does not cover all layers or exclude a runtime error. The two checkpoints can differ beyond the final GGUF conversion. [Meta's training recipe](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4/blob/a40eef960bfbb0afd41ced4ba1fc168f46d968bf/qat_quantization_spec.json) uses per-token INT8 activations and 4-bit global KV. The optimized verifier uses 32-value activation groups and the default KV cache is FP16. Compare token distributions on the same histories and test task success before changing a default.
+The full comparison rules out a changed code stream and scale mismatch in the official file. A runtime error or a genuine training difference remains possible. The two checkpoints can differ beyond the final GGUF conversion. [Meta's training recipe](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4/blob/a40eef960bfbb0afd41ced4ba1fc168f46d968bf/qat_quantization_spec.json) uses per-token INT8 activations and 4-bit global KV. The optimized verifier uses 32-value activation groups and the default KV cache is FP16. Compare token distributions on the same histories and test task success before changing a default.
 
 See [the projection comparison](SHARDING.md) for local timings and the limits of two-board estimates.
