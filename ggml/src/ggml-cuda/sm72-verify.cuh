@@ -2,11 +2,13 @@
 // the group-32 input, packed table and integer fragment helpers.
 #pragma once
 
-// Keep the same template signature in server profiles and standalone trials.
+// A kernel cannot specify a launch bound and a register cap together.
+// Keep production launch bounds and capped experiments as separate entry
+// points. Force-inline the same arithmetic into both for the comparison.
 // Wide grids add independent 16-row query tiles along the second dimension.
-template<int Warps,int Residency,int Bits,int Convert,int Stripe,int Order,int Preload, bool ApplyGate = false,
-         bool Single = false, bool Wide = false, bool Streaming = false>
-static __global__ void __launch_bounds__(32*Warps,Residency) sm72_tile_q4(
+template<int Warps, int Bits, int Convert, int Stripe, int Order, int Preload,
+         bool ApplyGate, bool Single, bool Wide, bool Streaming>
+static __device__ __forceinline__ void sm72_tile_q4_body(
         const block_q4_K * __restrict__ w, const uint4 * __restrict__ table,
         const sm72_dense_inputs * __restrict__ x, float * __restrict__ y, int blocks,int m,int n) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 720
@@ -98,6 +100,14 @@ static __global__ void __launch_bounds__(32*Warps,Residency) sm72_tile_q4(
 #endif
 }
 
+template<int Warps,int Residency,int Bits,int Convert,int Stripe,int Order,int Preload, bool ApplyGate = false,
+         bool Single = false, bool Wide = false, bool Streaming = false>
+static __global__ void __launch_bounds__(32*Warps,Residency) sm72_tile_q4(
+        const block_q4_K * __restrict__ w, const uint4 * __restrict__ table,
+        const sm72_dense_inputs * __restrict__ x, float * __restrict__ y, int blocks,int m,int n) {
+    sm72_tile_q4_body<Warps,Bits,Convert,Stripe,Order,Preload,ApplyGate,Single,Wide,Streaming>(w,table,x,y,blocks,m,n);
+}
+
 // K and V can have only a few 16-row output tiles. Distribute the
 // quantization blocks of each tile across a CTA. Retire the contributions
 // in their original order, including when the last round is incomplete.
@@ -185,7 +195,7 @@ struct sm72_verify_read {
 // float4 coefficients. Share each read across whole 16-column WMMA tiles,
 // preserving the order of every integer dot product and FP32 correction.
 template<int Tiles, bool Pair>
-static __global__ void __launch_bounds__(128, Tiles < 4 ? 3 : 2) sm72_multi_q4(
+static __device__ __forceinline__ void sm72_multi_q4_body(
         const uint4 * __restrict__ a, const uint4 * __restrict__ b,
         const sm72_dense_inputs * __restrict__ x, float * __restrict__ y, int blocks, int m, int n) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 720
@@ -254,6 +264,13 @@ static __global__ void __launch_bounds__(128, Tiles < 4 ? 3 : 2) sm72_multi_q4(
 #endif
 }
 
+template<int Tiles, bool Pair>
+static __global__ void __launch_bounds__(128, Tiles < 4 ? 3 : 2) sm72_multi_q4(
+        const uint4 * __restrict__ a, const uint4 * __restrict__ b,
+        const sm72_dense_inputs * __restrict__ x, float * __restrict__ y, int blocks, int m, int n) {
+    sm72_multi_q4_body<Tiles,Pair>(a,b,x,y,blocks,m,n);
+}
+
 // Consume one or two complete 16-row tables in a warp. No barrier is
 // needed inside a tile. A caller reusing the inputs within one grid must
 // establish producer visibility before entering this function.
@@ -294,8 +311,8 @@ static __device__ __forceinline__ void sm72_q4_accumulate(
 
 // Mode 0 accumulates one table at a time within a block of 256 weights.
 // Mode 1 alternates operands. Mode 2 uses two sibling warps per tile.
-template<int Warps, int Residency, int Mode, bool Single = false, bool Wide = false>
-static __global__ void __launch_bounds__(32*Warps, Residency) sm72_pair_q4(
+template<int Warps, int Mode, bool Single, bool Wide>
+static __device__ __forceinline__ void sm72_pair_q4_body(
         const uint4 * __restrict__ up, const uint4 * __restrict__ gate,
         const sm72_dense_inputs * __restrict__ x, float * __restrict__ y,
         int blocks, int m, int n) {
@@ -351,4 +368,12 @@ static __global__ void __launch_bounds__(32*Warps, Residency) sm72_pair_q4(
         }
     }
 #endif
+}
+
+template<int Warps, int Residency, int Mode, bool Single = false, bool Wide = false>
+static __global__ void __launch_bounds__(32*Warps, Residency) sm72_pair_q4(
+        const uint4 * __restrict__ up, const uint4 * __restrict__ gate,
+        const sm72_dense_inputs * __restrict__ x, float * __restrict__ y,
+        int blocks, int m, int n) {
+    sm72_pair_q4_body<Warps,Mode,Single,Wide>(up,gate,x,y,blocks,m,n);
 }
