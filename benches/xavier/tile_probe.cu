@@ -632,6 +632,7 @@ void resources(const std::string & label, Kernel fn, int warps) {
 }
 
 #include "activation_panels.cuh"
+#include "verification_m8.cuh"
 
 void device_limits() {
     cudaDeviceProp p{};
@@ -652,7 +653,7 @@ void n8_trial(shape & a, const uint4 * gate, int n, const std::string & label, b
 
 // Compare against independent launches of the shipping 16-column kernels.
 // The input allocation for this sweep holds 64 FP32 columns.
-template<int n, bool Pair>
+template<int n, bool Pair, bool CompareM8 = false>
 void wide_trial(shape & a, shape * b, bool reverse) {
     constexpr int Tiles = (n+15)/16, Groups = (n+7)/8;
     const int k = a.k, m = a.m, nb = a.nb;
@@ -679,7 +680,19 @@ void wide_trial(shape & a, shape * b, bool reverse) {
     using trial = void (*)(shape &, const uint4 *, int, const std::string &, bool);
     constexpr int minimum = Groups == 1 ? 16 : Groups == 2 ? 12 : 8;
     std::vector<trial> trials;
-    if constexpr (Groups <= 4) {
+    if constexpr (CompareM8) {
+        static_assert(n == 32 || n == 64);
+        constexpr int span = n/32;
+        trials = {
+            m8_trial<span,Pair,1,2,8>,  m8_trial<span,Pair,1,4,8>,
+            m8_trial<span,Pair,1,2,12>, m8_trial<span,Pair,1,4,12>,
+            m8_trial<span,Pair,1,2,16>, m8_trial<span,Pair,1,4,16>,
+            m8_trial<span,Pair,2,2,8>,  m8_trial<span,Pair,2,4,8>,
+            m8_trial<span,Pair,2,2,12>, m8_trial<span,Pair,2,4,12>,
+            m8_trial<span,Pair,2,2,16>, m8_trial<span,Pair,2,4,16>,
+        };
+        if constexpr (n == 32) trials.push_back(n8_trial<4,Pair,2,8>);
+    } else if constexpr (Groups <= 4) {
         trials = {
             n8_trial<Groups,Pair,2,minimum>, n8_trial<Groups,Pair,4,minimum>,
             n8_trial<Groups,Pair,2,minimum+4>, n8_trial<Groups,Pair,4,minimum+4>,
@@ -691,8 +704,12 @@ void wide_trial(shape & a, shape * b, bool reverse) {
     for (int pass = 0; pass < cases; ++pass) {
         const int mode = reverse ? cases-1-pass : pass;
         const int variant = mode-controls;
-        const std::string kind = mode == 0 ? "tiles" : variant < 0 ? "reuse" :
-            "n8w"+std::to_string(2+2*(variant%2))+"r"+std::to_string(minimum+4*(variant/2))+"x";
+        std::string kind = mode == 0 ? "tiles" : "reuse";
+        if (variant >= 0) {
+            const int h = CompareM8 && variant < 12 ? 1+variant/6 : 0;
+            kind = (h ? "m8h"+std::to_string(h) : "n8") + "w"+std::to_string(2+2*(variant%2)) +
+                   "r"+std::to_string(minimum+4*((variant%6)/2))+"x";
+        }
         const std::string label = kind + std::to_string(n) + a.suffix;
         auto run = [&](bool describe) {
             if (variant >= 0) return trials[variant](a,gate,n,label,describe);
@@ -735,7 +752,12 @@ void wide_trial(shape & a, shape * b, bool reverse) {
 }
 
 template<bool Pair>
-void wide_trials(shape & a, shape * b, bool reverse) {
+void wide_trials(shape & a, shape * b, bool reverse, bool m8) {
+    if (m8) {
+        wide_trial<32,Pair,true>(a,b,reverse);
+        wide_trial<64,Pair,true>(a,b,reverse);
+        return;
+    }
     wide_trial<8,Pair>(a,b,reverse);
     wide_trial<12,Pair>(a,b,reverse);
     wide_trial<16,Pair>(a,b,reverse);
@@ -777,8 +799,8 @@ void wide_split_check(shape & a) {
     }
 }
 
-void wide_sweep(measurement & runner, gguf_context * meta, std::ifstream & model, int layer, bool reverse) {
-    {
+void wide_sweep(measurement & runner, gguf_context * meta, std::ifstream & model, int layer, bool reverse, bool m8) {
+    if (!m8) {
         shape kv(runner,meta,model,layer,reverse ? "attn_v" : "attn_k",reverse);
         kv.prepare<15,1,0>("kv",false);
         wide_split_check(kv);
@@ -788,12 +810,16 @@ void wide_sweep(measurement & runner, gguf_context * meta, std::ifstream & model
         up.prepare<15,1,0>("up",false);
         shape gate(runner,meta,model,layer,"ffn_gate",reverse);
         gate.prepare<15,1,0>("gate",false);
-        wide_trials<true>(up,&gate,reverse);
+        wide_trials<true>(up,&gate,reverse,m8);
     }
     for (const char * name : {"ffn_down","attn_q","output"}) {
         shape matrix(runner,meta,model,layer,name,reverse);
         matrix.prepare<15,1,0>(name,false);
-        wide_trials<false>(matrix,nullptr,reverse);
+        wide_trials<false>(matrix,nullptr,reverse,m8);
+    }
+    if (m8) {
+        std::fprintf(stderr,"confirmed m8 layer=%d checked=116\n",layer);
+        return;
     }
     std::fprintf(stderr,"confirmed split layer=%d checked=5\n",layer);
     std::fprintf(stderr,"confirmed wide layer=%d checked=228\n",layer);
@@ -801,7 +827,8 @@ void wide_sweep(measurement & runner, gguf_context * meta, std::ifstream & model
 } // namespace
 
 int main(int argc,char ** argv) try {
-    const bool wide = argc == 4 && std::string(argv[3]) == "--wide";
+    const bool m8 = argc == 4 && std::string(argv[3]) == "--m8";
+    const bool wide = m8 || (argc == 4 && std::string(argv[3]) == "--wide");
     const bool panels = argc == 4 && std::string(argv[3]) == "--panels";
     const bool single = argc == 4 && std::string(argv[3]) == "--one";
     const bool narrow = argc == 4 && std::string(argv[3]) == "--narrow";
@@ -810,7 +837,7 @@ int main(int argc,char ** argv) try {
     const bool even = argc == 4 && std::string(argv[3]) == "--grid-even";
     const bool grid = even || (argc == 4 && std::string(argv[3]) == "--grid");
     check((argc == 3 || narrow || single || pairs || grid || cache || wide || panels) && (std::string(argv[1]) == "time" || std::string(argv[1]) == "profile"),
-            "time|profile MODEL [--narrow|--one|--pairs|--grid|--grid-even|--cache|--wide|--panels]");
+            "time|profile MODEL [--narrow|--one|--pairs|--grid|--grid-even|--cache|--wide|--panels|--m8]");
     const bool profile=std::string(argv[1])=="profile";
     auto * meta=gguf_init_from_file(argv[2],{true,nullptr});
     std::ifstream model(argv[2],std::ios::binary);
@@ -825,7 +852,7 @@ int main(int argc,char ** argv) try {
             continue;
         }
         if (wide) {
-            wide_sweep(runner,meta,model,layer,r);
+            wide_sweep(runner,meta,model,layer,r,m8);
             continue;
         }
         if (cache) {
