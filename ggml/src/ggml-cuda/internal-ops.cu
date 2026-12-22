@@ -1,6 +1,7 @@
 #include "common-context.cuh"
 #include "common-launch.cuh"
 #include "internal-ops.cuh"
+#include "ggml-grouped-conv.h"
 #include "top-k-mask.cuh"
 
 #include <algorithm>
@@ -1091,7 +1092,32 @@ struct ggml_cuda_internal_op {
     void (*forward)(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 };
 
+// One thread owns both taps. Never read the previous block at a boundary.
+static __global__ void grouped_conv_2_f32(const float * x, const float * delta, const float * base, float * out,
+                                         int count, int channels, int groups, int step, int block) {
+    const unsigned i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= unsigned(count)) return;
+    const int token = i/channels, c = i%channels;
+    const int index = token*step + c/(channels/groups);
+    const float prev = token%block ? x[i-channels] : 0.0f;
+    // Prevent contraction. The graph multiplies both taps before adding.
+    const float a = __fmul_rn(base[c] + delta[index], x[i]);
+    const float b = __fmul_rn(base[c+channels] + delta[index+groups], prev);
+    out[i] = a + b;
+}
+
+static void ggml_cuda_grouped_conv_2(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    GGML_ASSERT(ggml_grouped_conv_2_supported(dst));
+    const auto * delta = dst->src[1];
+    const int64_t n = ggml_nelements(dst);
+    grouped_conv_2_f32<<<(n+255)/256,256,0,ctx.stream()>>>(
+            (const float *) dst->src[0]->data, (const float *) delta->data, (const float *) dst->src[2]->data,
+            (float *) dst->data, n, dst->ne[0], delta->ne[0], delta->nb[2]/sizeof(float),
+            dst->op_params[GGML_INTERNAL_OP_PARAMS]);
+}
+
 static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
+    { "ggml_internal_grouped_conv_2", ggml_grouped_conv_2_supported, ggml_cuda_grouped_conv_2 },
     { "ggml_internal_saxpy",        ggml_cuda_internal_saxpy_supported,        ggml_cuda_internal_saxpy        },
     { "ggml_internal_top_k_rows",   ggml_cuda_internal_top_k_rows_supported,   ggml_cuda_op_top_k_rows         },
 #ifdef GGML_CUDA_INTERNAL_CACHE_OPS

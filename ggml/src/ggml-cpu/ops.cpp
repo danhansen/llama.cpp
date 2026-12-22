@@ -2,6 +2,7 @@
 
 #include "ggml-cpu.h"
 #include "ggml-impl.h"
+#include "ggml-grouped-conv.h"
 #include "binary-ops.h"
 #include "simd-gemm.h"
 #include "ggml.h"
@@ -12458,6 +12459,25 @@ static void ggml_compute_forward_internal_saxpy(
     }
 }
 
+static void ggml_compute_grouped_conv_2(const ggml_compute_params * params, ggml_tensor * dst) {
+    GGML_ASSERT(ggml_grouped_conv_2_supported(dst));
+    const float * x = (const float *) dst->src[0]->data;
+    const float * delta = (const float *) dst->src[1]->data;
+    const float * base = (const float *) dst->src[2]->data;
+    float * out = (float *) dst->data;
+    const int block = dst->op_params[GGML_INTERNAL_OP_PARAMS];
+    const int channels = dst->ne[0], groups = dst->src[1]->ne[0], step = dst->src[1]->nb[2]/sizeof(float);
+    const int64_t count = ggml_nelements(dst);
+    for (int i = count*params->ith/params->nth; i < count*(params->ith + 1)/params->nth; ++i) {
+        const int token = i/channels, c = i%channels, g = c/(channels/groups);
+        const float prev = token%block ? x[i-channels] : 0.0f;
+        // Force the two product roundings of the unfused graph.
+        const volatile float a = (base[c] + delta[token*step+g])*x[i];
+        const volatile float b = (base[c+channels] + delta[token*step+g+groups])*prev;
+        out[i] = a + b;
+    }
+}
+
 typedef void (*ggml_internal_op_fun)(const ggml_compute_params * params, ggml_tensor * dst);
 
 static const struct {
@@ -12465,6 +12485,7 @@ static const struct {
     ggml_internal_op_fun fun;
 } ggml_internal_ops[] = {
     { "ggml_internal_saxpy",      ggml_compute_forward_internal_saxpy },
+    { "ggml_internal_grouped_conv_2", ggml_compute_grouped_conv_2 },
     { "ggml_internal_top_k_rows", ggml_compute_forward_top_k_rows     },
 };
 

@@ -2,6 +2,9 @@
 
 #include "llama-impl.h"
 
+#include <cstdlib>
+#include <cstring>
+
 void llama_model_dflash::load_tensors_dflash2() {
     LLAMA_LOAD_LOCALS;
 
@@ -76,11 +79,30 @@ ggml_tensor * llama_model_dflash::build_dflash2_conv(
     if (!ggml_is_contiguous(dynamic) || dynamic->ne[1] != n_tokens) {
         dynamic = ggml_cont_2d(ctx0, dynamic, dynamic->ne[0], n_tokens);
     }
-    ggml_tensor * blocks = ggml_reshape_3d(ctx0, hidden, hidden_size, block_size, n_blocks);
     ggml_tensor * coeffs = ggml_reshape_4d(ctx0, dynamic, n_groups, kernel_size, 2, n_tokens);
     ggml_tensor * coeffs_side = ggml_view_3d(ctx0, coeffs, n_groups, kernel_size, n_tokens,
             coeffs->nb[1], coeffs->nb[3], side * coeffs->nb[2]);
 
+    // Preserve the generic graph for other tap counts, layouts and types.
+    static const bool grouped = [] {
+        const char * mode = std::getenv("LLAMA_DFLASH_GROUPED_CONV");
+        return mode && std::strcmp(mode, "1") == 0;
+    }();
+    if (grouped && kernel_size == 2 && block_size >= 2 && n_tokens <= INT32_MAX &&
+            hidden_size > 0 && hidden_size <= INT32_MAX/2 && n_tokens <= INT32_MAX/hidden_size &&
+            hidden->type == GGML_TYPE_F32 && dynamic->type == GGML_TYPE_F32 && base->type == GGML_TYPE_F32 &&
+            ggml_is_matrix(hidden) && ggml_is_contiguous(base) && base->ne[0] == hidden_size &&
+            base->ne[1] == 2 && base->ne[2] == 2 && base->ne[3] == 1 &&
+            n_groups > 0 && hidden_size % n_groups == 0 && coeffs_side->nb[2]/sizeof(float) <= size_t(INT32_MAX/n_tokens)) {
+        ggml_tensor * fixed = ggml_view_2d(ctx0, base, hidden_size, 2, base->nb[1], side * base->nb[2]);
+        ggml_tensor * args[] = { hidden, coeffs_side, fixed };
+        auto * out = ggml_custom_4d(ctx0, GGML_TYPE_F32, hidden_size, n_tokens, 1, 1, args, 3, nullptr,
+                GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_grouped_conv_2"));
+        out->op_params[GGML_INTERNAL_OP_PARAMS] = int32_t(block_size);
+        return out;
+    }
+
+    ggml_tensor * blocks = ggml_reshape_3d(ctx0, hidden, hidden_size, block_size, n_blocks);
     ggml_tensor * coeff_all = ggml_cont(ctx0, coeffs_side);
     coeff_all = ggml_reshape_4d(ctx0, coeff_all, 1, n_groups, kernel_size, n_tokens);
     coeff_all = ggml_repeat_4d(ctx0, coeff_all, group_size, n_groups, kernel_size, n_tokens);
