@@ -20,6 +20,14 @@ def consoles(serial=Path("/dev/serial/by-path"), tty=Path("/sys/class/tty")):
                 continue
             node = (tty / device.name / "device").resolve(strict=True)
             ancestor = next(d for d in node.parents if (d / "idVendor").is_file())
+            # ttyUSB numbers can be recycled before udev removes old links.
+            # For sysfs 3-9.2:1.3 the route in by-path ends in :9.2:1.3-port0.
+            route = ancestor.name.partition("-")[2]
+            interface = ancestor / f"{ancestor.name}:1.3"
+            if not route or not path.name.endswith(f":{route}:1.3-port0"):
+                continue
+            if node != interface and interface not in node.parents:
+                continue
             ids = [(ancestor / key).read_text().strip().lower() for key in ("idVendor", "idProduct")]
             if ids != ["0403", "6011"]:
                 continue

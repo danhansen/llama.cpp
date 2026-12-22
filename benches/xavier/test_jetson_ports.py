@@ -29,8 +29,9 @@ class TestJetsonPorts(unittest.TestCase):
                     interface = dev / f"{port}:1.{j}"
                     interface.mkdir()
                     (tty / name / "device").symlink_to(interface)
+                    route = port.split("-", 1)[1]
                     for variant in ("usb", "usbv2"):
-                        (links / f"pci-{variant}-0:{port}:1.{j}-port0").symlink_to(base / name)
+                        (links / f"pci-{variant}-0:{route}:1.{j}-port0").symlink_to(base / name)
             (links / "gone-usb-0:56:1.3-port0").symlink_to(base / "missing")
             ports = list(consoles(links, tty))
             self.assertEqual([(p["tty"], p["usb_port"]) for p in ports],
@@ -38,6 +39,32 @@ class TestJetsonPorts(unittest.TestCase):
             self.assertTrue(all("-usb-" in p["path"] for p in ports))
             self.assertEqual(list(nvidia_devices(usb)), [
                 dict(usb_port="2-1.1", product="7019"), dict(usb_port="3-2", product="7020")])
+
+    def test_stale_links_after_tty_reuse(self):
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root)
+            links = base / "by-path"
+            links.mkdir()
+            usb = base / "devices" / "3-9.2"
+            usb.mkdir(parents=True)
+            (usb / "idVendor").write_text("0403")
+            (usb / "idProduct").write_text("6011")
+            for j in (0, 3):
+                name = f"ttyUSB{j}"
+                (base / name).touch()
+                (base / "tty" / name).mkdir(parents=True)
+                # A USB-serial child may sit between the tty and the interface.
+                node = usb / f"{usb.name}:1.{j}" / name
+                node.mkdir(parents=True)
+                (base / "tty" / name / "device").symlink_to(node)
+            # An old link from another port sorts before the valid alias.
+            (links / "pci-usb-0:8:1.3-port0").symlink_to(base / "ttyUSB3")
+            # The correct route alone cannot identify a recycled interface.
+            (links / "pci-usb-0:9.2:1.3-port0").symlink_to(base / "ttyUSB0")
+            valid = links / "pci-usbv2-0:9.2:1.3-port0"
+            valid.symlink_to(base / "ttyUSB3")
+            self.assertEqual(list(consoles(links, base / "tty")), [
+                dict(path=str(valid), tty="ttyUSB3", usb_port="3-9.2")])
 
     def test_missing_enumeration(self):
         with tempfile.TemporaryDirectory() as root:
