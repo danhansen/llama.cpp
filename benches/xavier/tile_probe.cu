@@ -920,7 +920,8 @@ int main(int argc,char ** argv) try {
     const bool mixed = argc == 4 && std::string(argv[3]) == "--mixed";
     const bool caps = argc == 4 && std::string(argv[3]) == "--caps";
     const bool wide = caps || m8 || mixed || (argc == 4 && std::string(argv[3]) == "--wide");
-    const bool panels = argc == 4 && std::string(argv[3]) == "--panels";
+    const bool routes = argc == 4 && std::string(argv[3]) == "--routes";
+    const bool panels = routes || (argc == 4 && std::string(argv[3]) == "--panels");
     const bool single = argc == 4 && std::string(argv[3]) == "--one";
     const bool narrow = argc == 4 && std::string(argv[3]) == "--narrow";
     const bool cache = argc == 4 && std::string(argv[3]) == "--cache";
@@ -928,7 +929,7 @@ int main(int argc,char ** argv) try {
     const bool even = argc == 4 && std::string(argv[3]) == "--grid-even";
     const bool grid = even || (argc == 4 && std::string(argv[3]) == "--grid");
     check((argc == 3 || narrow || single || pairs || grid || cache || wide || panels) && (std::string(argv[1]) == "time" || std::string(argv[1]) == "profile"),
-            "time|profile MODEL [--narrow|--one|--pairs|--grid|--grid-even|--cache|--wide|--panels|--m8|--mixed|--caps]");
+            "time|profile MODEL [--narrow|--one|--pairs|--grid|--grid-even|--cache|--wide|--panels|--routes|--m8|--mixed|--caps]");
     const bool profile=std::string(argv[1])=="profile";
     auto * meta=gguf_init_from_file(argv[2],{true,nullptr});
     std::ifstream model(argv[2],std::ios::binary);
@@ -939,7 +940,7 @@ int main(int argc,char ** argv) try {
     for (int r=0;r<2;++r) {
         const int layer=r?41:8;
         if (panels) {
-            panel_sweep(runner,meta,model,layer,r);
+            panel_sweep(runner,meta,model,layer,r,routes);
             continue;
         }
         if (wide) {

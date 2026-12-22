@@ -84,7 +84,7 @@ For the weight tests set `MODEL` to the [Q4_K target](MUSE.md#files-and-build) a
 ```bash
 nvcc -arch=sm_72 -std=c++17 -O3 -use_fast_math -Xptxas=-v -I"$NVTX" -Iggml/include \
     benches/xavier/tile_probe.cu -L"$bin" -lggml-base -lcublas -ldl -o "$tmp/tiles"
-for suite in wide m8 mixed panels caps; do
+for suite in wide m8 mixed panels routes caps; do
     "$tmp/tiles" time "$MODEL" "--$suite" >"$tmp/$suite.csv" 2>"$tmp/$suite.log"
     nsys profile --trace=cuda,nvtx --sample=none --cpuctxsw=none \
         --capture-range=cudaProfilerApi --capture-range-end=stop -o "$tmp/$suite" \
@@ -96,9 +96,18 @@ done
 - `--m8` compares 8 × 32 fragments on 32 and 64 rows with the same weights and a fresh control. The 32-row test also includes a 32 × 8 schedule.
 - `--mixed` combines square and rectangular fragments for 20, 24 and 48 rows. It also varies register pressure and weight load order for the 16-row up and gate pair.
 - `--panels` includes the activation pack in the timing. It changes group sum stores, stride, load policy, shared memory preferences and staging at 16 rows.
+- `--routes` keeps the production 16-column pack and compares one and two shared activation buffers, gate/up warp handoff, streaming reads and coefficient prefetch. Two layers each have 54 timed cases including the ordinary controls at both ends. The second layer reverses candidate order. Every case checks the output against independent GGUF-order projections before and after timing.
 - `--caps` uses CUDA 12.6 or newer to measure eight explicit register limits on the same square-tile bodies at 16, 32, 48 and 64 rows. At wider sizes it also repeats the rectangular control and two launch bounds with the original argument list. A register cap and a launch bound can produce different instruction sequences at the same register count. Read the actual number of registers, local storage and occupancy from the device. The [compiler register limit](https://docs.nvidia.com/cuda/archive/12.6.3/cuda-c-programming-guide/index.html#maximum-number-of-registers-per-thread) is an upper bound. Remove this suite when using an older compiler.
 
 The first dimension is output channels, the second is input tokens and the reduction step is 16. The activation scales cover 32 values. For each shape, take the median of 11 timed launches after three warmups. Layers 8 and 41 run the variants in opposite order. The vocabulary sample repeats the same first 65,536 channels. CUDA's occupancy calculation gives a residency ceiling. Nsight Systems confirms launch geometry and elapsed time. Neither measures an L2 hit rate.
+
+### Reading the activation and weight tests
+
+Use the average of **before** and **after** for each shape, layer and iteration. The ordinary kernel is what a new implementation must beat. The `matched` entry is an experimental control for the new reader. Inspect its compiled code too. On Xavier the single-projection matched reader had a 16-byte spill in a build where the reference kernel did not. Use the compiler report to check the function that actually ran in the replay.
+
+Each warp uses the same packed activations across output channels. A shared staging buffer can replace repeated input loads, but copying a panel and waiting at every 256 input channels has a cost. In a two-buffer loop, the barrier at iteration j + 1 must cover all consumers of j before any thread can write to that buffer at j + 2. Keep all participating warps alive until the gate and up results have been exchanged.
+
+With the 6,656-input Glimmer FFN, the best shared pair in this sweep took 14.3% longer than the existing pair. Fetching the 128-byte coefficient line one block ahead into L2 took 4.2% longer on the paired projection. These are kernel measurements including the activation pack on two layers. Neither experiment changes server dispatch.
 
 ## Running the server experiments
 

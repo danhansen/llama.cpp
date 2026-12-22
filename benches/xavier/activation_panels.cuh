@@ -13,6 +13,8 @@ struct alignas(Alignment) compact_inputs {
 static_assert(sizeof(compact_inputs<16>) == 4672);
 static_assert(sizeof(compact_inputs<128>) == 4736);
 
+#include "verification_routes.cuh"
+
 template<typename Panel> static __global__ void panel_pack(const float4 * x, Panel * dst, int nb) {
     sm72_pack_warp<32,false>(x,dst,nb,16,blockIdx.x,4*blockIdx.y+threadIdx.y);
 }
@@ -86,7 +88,7 @@ static void panel_trial(shape & a, shape * b, const std::string & label) {
 }
 
 template<bool Pair>
-static void panel_trials(shape & a, shape * b, bool reverse) {
+static int panel_trials(shape & a, shape * b, bool reverse, bool routes) {
     constexpr int w = Pair ? 2 : 4;
     constexpr int active = Pair ? 12 : 20;
     auto baseline = [&] {
@@ -117,6 +119,12 @@ static void panel_trials(shape & a, shape * b, bool reverse) {
         a.r.measure(name+a.suffix,a.m,a.k,16,a.work*(Pair?2:1),double(a.m)*a.nb*136*(Pair?2:1),baseline);
         a.validate(name);
     };
+    reference("before");
+    if (routes) {
+        const int n = verification_routes::sweep<Pair>(a,b,reverse);
+        reference("after");
+        return 2 + n;
+    }
     using slim = compact_inputs<16>;
     using aligned = compact_inputs<128>;
     using run = void (*)(shape &,shape *,const std::string &);
@@ -135,16 +143,17 @@ static void panel_trials(shape & a, shape * b, bool reverse) {
         {"stage8",panel_trial<Pair,slim,8,Pair?8:16,true>},
         {"stageStream",panel_trial<Pair,slim,4,active,true,2>},
     };
-    reference("before");
     const int count = sizeof(tests)/sizeof(tests[0]);
     for (int i=0;i<count;++i) {
         const auto & t = tests[reverse ? count-1-i : i];
         t.fn(a,b,t.tag);
     }
     reference("after");
+    return 2 + count;
 }
 
-static void panel_sweep(measurement & r, gguf_context * meta, std::ifstream & model, int layer, bool reverse) {
+static void panel_sweep(measurement & r, gguf_context * meta, std::ifstream & model, int layer, bool reverse, bool routes = false) {
+    int checked = 0;
     {
         // Both shapes share the raw weight buffer. Finish packing each
         // independent table before constructing the next shape.
@@ -152,12 +161,12 @@ static void panel_sweep(measurement & r, gguf_context * meta, std::ifstream & mo
         up.prepare<15,1,0>("up",false);
         shape gate(r,meta,model,layer,"ffn_gate",reverse);
         gate.prepare<15,1,0>("gate",false);
-        panel_trials<true>(up,&gate,reverse);
+        checked += panel_trials<true>(up,&gate,reverse,routes);
     }
     for (const char * key:{"ffn_down","attn_q","output"}) {
         shape a(r,meta,model,layer,key,reverse);
         a.prepare<15,1,0>(key,false);
-        panel_trials<false>(a,nullptr,reverse);
+        checked += panel_trials<false>(a,nullptr,reverse,routes);
     }
-    std::fprintf(stderr,"confirmed panels layer=%d checked=56\n",layer);
+    std::fprintf(stderr,"confirmed %s layer=%d checked=%d\n",routes ? "routes" : "panels",layer,checked);
 }
