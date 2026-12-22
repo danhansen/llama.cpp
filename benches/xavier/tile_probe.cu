@@ -5,6 +5,7 @@
 #include <cooperative_groups.h>
 #include <cstring>
 #include <fstream>
+#include <utility>
 #include "layout_ref.cuh"
 #include "verify_q4.cuh"
 #include "tile_q4.cuh"
@@ -634,6 +635,10 @@ void resources(const std::string & label, Kernel fn, int warps) {
 
 #include "activation_panels.cuh"
 #include "verification_mixed.cuh"
+#if defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__*100 + __CUDACC_VER_MINOR__ >= 1206)
+#define SM72_PROBE_CAPS
+#include "verification_caps.cuh"
+#endif
 
 template<int Groups, bool Pair, int Halves, int Warps, int Target>
 void m8_trial(shape & a, const uint4 * gate, int n, const std::string & label, bool describe) {
@@ -663,7 +668,7 @@ void n8_trial(shape & a, const uint4 * gate, int n, const std::string & label, b
 
 // Compare against independent launches of the shipping 16-column kernels.
 // The input allocation for this sweep holds 64 FP32 columns.
-enum class sweep_kind { wide, m8, mixed };
+enum class sweep_kind { wide, m8, mixed, caps };
 
 template<int n, bool Pair, sweep_kind Sweep = sweep_kind::wide>
 void wide_trial(shape & a, shape * b, bool reverse) {
@@ -692,7 +697,25 @@ void wide_trial(shape & a, shape * b, bool reverse) {
     using trial = void (*)(shape &,const uint4 *,int,const std::string &,bool);
     struct entry { std::string label; trial launch; };
     std::vector<entry> trials;
-    if constexpr (Sweep == sweep_kind::mixed && n == 16) {
+    if constexpr (Sweep == sweep_kind::caps) {
+#ifdef SM72_PROBE_CAPS
+        static_assert(n%16 == 0);
+        if constexpr (n == 16 && !Pair) {
+            add_caps<Tiles,Pair>(trials,std::integer_sequence<int,72,80,88,96,104,112,120,128>{});
+        } else if constexpr (n == 64) {
+            add_caps<Tiles,Pair>(trials,std::integer_sequence<int,120,128,136,144,152,160,176,192>{});
+        } else {
+            add_caps<Tiles,Pair>(trials,std::integer_sequence<int,112,120,128,136,144,152,160,168>{});
+        }
+        // Repeat a rectangular alternative in the same run as the square
+        // controls. The labels retain both warp count and residency target.
+        if constexpr (n == 32) trials.push_back({"n8w2r8x",n8_trial<4,Pair,2,8>});
+        if constexpr (n == 48 && Pair) trials.push_back({"mixw2r8x",mixed_trial<48,Pair,2,8>});
+        if constexpr (n == 48 && !Pair) trials.push_back({"mixw4r16x",mixed_trial<48,Pair,4,16>});
+        if constexpr (n == 64 && Pair) trials.push_back({"m8h2w2r12x",m8_trial<2,Pair,2,2,12>});
+        if constexpr (n == 64 && !Pair) trials.push_back({"m8h2w4r12x",m8_trial<2,Pair,2,4,12>});
+#endif
+    } else if constexpr (Sweep == sweep_kind::mixed && n == 16) {
         static_assert(Pair);
         // The square control already uses two warps, six blocks and mode zero.
         trials = {
@@ -786,6 +809,17 @@ void wide_trial(shape & a, shape * b, bool reverse) {
 
 template<bool Pair>
 void wide_trials(shape & a, shape * b, bool reverse, sweep_kind sweep) {
+    if (sweep == sweep_kind::caps) {
+#ifdef SM72_PROBE_CAPS
+        wide_trial<16,Pair,sweep_kind::caps>(a,b,reverse);
+        wide_trial<32,Pair,sweep_kind::caps>(a,b,reverse);
+        wide_trial<48,Pair,sweep_kind::caps>(a,b,reverse);
+        wide_trial<64,Pair,sweep_kind::caps>(a,b,reverse);
+#else
+        check(false,"--caps requires nvcc 12.6 or newer");
+#endif
+        return;
+    }
     if (sweep == sweep_kind::mixed) {
         if constexpr (Pair) wide_trial<16,Pair,sweep_kind::mixed>(a,b,reverse);
         wide_trial<20,Pair,sweep_kind::mixed>(a,b,reverse);
@@ -862,7 +896,8 @@ void wide_sweep(measurement & runner, gguf_context * meta, std::ifstream & model
         return;
     }
     std::fprintf(stderr,"confirmed split layer=%d checked=6\n",layer);
-    if (sweep == sweep_kind::mixed) std::fprintf(stderr,"confirmed mixed layer=%d checked=122\n",layer);
+    if (sweep == sweep_kind::caps) std::fprintf(stderr,"confirmed caps layer=%d checked=168\n",layer);
+    else if (sweep == sweep_kind::mixed) std::fprintf(stderr,"confirmed mixed layer=%d checked=122\n",layer);
     else std::fprintf(stderr,"confirmed wide layer=%d checked=228\n",layer);
 }
 } // namespace
@@ -870,7 +905,8 @@ void wide_sweep(measurement & runner, gguf_context * meta, std::ifstream & model
 int main(int argc,char ** argv) try {
     const bool m8 = argc == 4 && std::string(argv[3]) == "--m8";
     const bool mixed = argc == 4 && std::string(argv[3]) == "--mixed";
-    const bool wide = m8 || mixed || (argc == 4 && std::string(argv[3]) == "--wide");
+    const bool caps = argc == 4 && std::string(argv[3]) == "--caps";
+    const bool wide = caps || m8 || mixed || (argc == 4 && std::string(argv[3]) == "--wide");
     const bool panels = argc == 4 && std::string(argv[3]) == "--panels";
     const bool single = argc == 4 && std::string(argv[3]) == "--one";
     const bool narrow = argc == 4 && std::string(argv[3]) == "--narrow";
@@ -879,7 +915,7 @@ int main(int argc,char ** argv) try {
     const bool even = argc == 4 && std::string(argv[3]) == "--grid-even";
     const bool grid = even || (argc == 4 && std::string(argv[3]) == "--grid");
     check((argc == 3 || narrow || single || pairs || grid || cache || wide || panels) && (std::string(argv[1]) == "time" || std::string(argv[1]) == "profile"),
-            "time|profile MODEL [--narrow|--one|--pairs|--grid|--grid-even|--cache|--wide|--panels|--m8|--mixed]");
+            "time|profile MODEL [--narrow|--one|--pairs|--grid|--grid-even|--cache|--wide|--panels|--m8|--mixed|--caps]");
     const bool profile=std::string(argv[1])=="profile";
     auto * meta=gguf_init_from_file(argv[2],{true,nullptr});
     std::ifstream model(argv[2],std::ios::binary);
@@ -894,7 +930,9 @@ int main(int argc,char ** argv) try {
             continue;
         }
         if (wide) {
-            wide_sweep(runner,meta,model,layer,r,m8 ? sweep_kind::m8 : mixed ? sweep_kind::mixed : sweep_kind::wide);
+            const auto sweep = caps ? sweep_kind::caps : m8 ? sweep_kind::m8 :
+                               mixed ? sweep_kind::mixed : sweep_kind::wide;
+            wide_sweep(runner,meta,model,layer,r,sweep);
             continue;
         }
         if (cache) {
