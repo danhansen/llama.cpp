@@ -81,7 +81,11 @@ def compare(source, raw):
     # Enumerate the nearest half for all nonzero choices and include zero.
     coeff = np.arange(1, 64)
     target = -d*z
-    errors = np.abs((target/coeff).astype("<f2").astype(np.float64)*coeff-target)
+    # The product of two finite source halves can exceed the half range.
+    # Infinity would discard a valid endpoint, including for multiplier 63.
+    limit = float(np.finfo(np.float16).max)
+    nearest = np.clip(target/coeff, -limit, limit).astype("<f2").astype(np.float64)
+    errors = np.abs(nearest*coeff-target)
     best = np.minimum(np.abs(target[:, 0]), errors.min(axis=1))
     return dict(blocks=count, codes=q.size,
                 code_differences=np.count_nonzero(q != codes.reshape(count, 256)),
