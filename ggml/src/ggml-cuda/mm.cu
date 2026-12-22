@@ -622,18 +622,11 @@ struct sm72_dense_inputs {
     float4 sum_block[4];
 };
 
-template<int Group>
-static __global__ void sm72_dense_pack(
-        const float4 * __restrict__ x, sm72_dense_inputs * __restrict__ tmp, int blocks, int n) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 720
-    const int lane = threadIdx.x, t = blockIdx.y*4 + threadIdx.y;
-    const int col = t%16;
-    const int kb = blockIdx.x;
-    auto & out = tmp[(t/16)*blocks+kb];
-    const int base = (t*blocks+kb)*64+lane;
-    const float4 zero = make_float4(0.f,0.f,0.f,0.f);
-    const float4 a = t < n ? x[base] : zero;
-    const float4 b = t < n ? x[base+32] : zero;
+// One warp supplies the two 128-value halves of a complete activation block.
+template<int Group>
+static __device__ __forceinline__ void sm72_pack_fragment(
+        float4 a, float4 b, sm72_dense_inputs & out, int col, int lane) {
     float l = sm72_amax4(a), h = sm72_amax4(b);
     if constexpr (Group == 256) {
         l = fmaxf(l,h);
@@ -677,6 +670,22 @@ static __global__ void sm72_dense_pack(
     s += __shfl_xor_sync(0xffffffffu,s,8);
     s += __shfl_xor_sync(0xffffffffu,s,16);
     if (lane == 0) reinterpret_cast<float *>(out.sum_block)[z] = s;
+}
+#endif
+
+template<int Group>
+static __global__ void sm72_dense_pack(
+        const float4 * __restrict__ x, sm72_dense_inputs * __restrict__ tmp, int blocks, int n) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 720
+    const int lane = threadIdx.x, t = blockIdx.y*4 + threadIdx.y;
+    const int col = t%16;
+    const int kb = blockIdx.x;
+    auto & out = tmp[(t/16)*blocks+kb];
+    const int base = (t*blocks+kb)*64+lane;
+    const float4 zero = make_float4(0.f,0.f,0.f,0.f);
+    const float4 a = t < n ? x[base] : zero;
+    const float4 b = t < n ? x[base+32] : zero;
+    sm72_pack_fragment<Group>(a,b,out,col,lane);
 #endif
 }
 
@@ -1290,11 +1299,11 @@ static constexpr int sm72_verify_panel_layout = 0x563332;
 
 static int sm72_verify_rms_mode() {
     static const int mode = ggml_cuda_env_int("GGML_CUDA_SM72_VERIFY_RMS", 0);
-    return mode == 1 || mode == 2 ? mode : 0;
+    return mode >= 1 && mode <= 3 ? mode : 0;
 }
 
 static const sm72_dense_inputs * sm72_verify_panel(const ggml_backend_cuda_context & ctx, const ggml_tensor * x) {
-    if (sm72_verify_rms_mode() != 2 || x->ne[1] != 16 || !ggml_is_matrix(x) || x->ne[0]%256 != 0) {
+    if (sm72_verify_rms_mode() < 2 || x->ne[1] != 16 || !ggml_is_matrix(x) || x->ne[0]%256 != 0) {
         return nullptr;
     }
     const auto * data = ggml_cuda_convert_lookup(ctx, x, GGML_TYPE_I8);
@@ -1883,7 +1892,7 @@ static __device__ __forceinline__ float sm72_rms_reduce(const float (&sum)[N], f
 // Keep the same sum order as the vectorized 1024-thread RMS kernel.
 // The FP32 result remains available to every graph consumer. In parallel,
 // produce one signed activation matrix in cuBLASLt COL4_4R2_8C layout.
-template<bool Pair, bool Corrected = false, bool NormalizeOnly = false>
+template<bool Pair, bool Corrected = false, bool NormalizeOnly = false, bool PackPanel = false>
 static __global__ void __launch_bounds__(Corrected ? 512 : 1024) sm72_rms_pack(
         const float4 * x, const float4 * mul, float4 * y, unsigned * __restrict__ codes,
         float * __restrict__ gains, int k, int n, int valid, float eps,
@@ -1937,8 +1946,33 @@ static __global__ void __launch_bounds__(Corrected ? 512 : 1024) sm72_rms_pack(
             if constexpr (!Corrected && !NormalizeOnly) top = fmaxf(top, sm72_amax4(u));
         }
     }
+    static_assert(!PackPanel || NormalizeOnly);
     if constexpr (NormalizeOnly) {
         static_assert(Pair && !Corrected);
+        if constexpr (PackPanel) {
+            // One 16-token panel. The 1024-thread reduction assigns
+            // adjacent halves of a 256-element block to adjacent warps.
+            // Only the odd warp's values have to cross the barrier.
+            __shared__ float4 upper[2][16][32];
+            const int lane = tid%32, pair = tid/64;
+            if (tid & 32) {
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    upper[j][pair][lane] = v[j];
+                }
+            }
+            __syncthreads();
+            if (!(tid & 32)) {
+                auto * out = reinterpret_cast<sm72_dense_inputs *>(codes);
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    const int kb = j*16 + pair;
+                    if (kb < k/256) {
+                        sm72_pack_fragment<32>(v[j],upper[j][pair][lane],out[kb],r,lane);
+                    }
+                }
+            }
+        }
         return;
     }
     if constexpr (Corrected) {
@@ -2127,16 +2161,26 @@ bool sm72_rms_sequence(ggml_backend_cuda_context & ctx, ggml_tensor * post, ggml
         // the ordinary path. Publish only complete, initialized panels.
         const int k = x->ne[0], rows = x->ne[1];
         auto * out = static_cast<float4 *>(dst->data);
-        sm72_rms_pack<true,false,true><<<rows,1024,0,ctx.stream()>>>(
-            static_cast<const float4 *>(x->data), static_cast<const float4 *>(mul->data), out,
-            nullptr, nullptr, k, rows, rows, ggml_get_op_params_f32(post,0),
-            static_cast<const float4 *>(post_mul->data), static_cast<const float4 *>(skip->data),
-            static_cast<float4 *>(sum->data), ggml_get_op_params_f32(pre,0), 0.0f);
-        CUDA_CHECK(cudaGetLastError());
+        auto launch = [&](auto fuse) {
+            auto * codes = fuse.value ? static_cast<unsigned *>(scratch->data) : nullptr;
+            sm72_rms_pack<true,false,true,decltype(fuse)::value><<<rows,1024,0,ctx.stream()>>>(
+                static_cast<const float4 *>(x->data), static_cast<const float4 *>(mul->data), out,
+                codes, nullptr, k, rows, rows, ggml_get_op_params_f32(post,0),
+                static_cast<const float4 *>(post_mul->data), static_cast<const float4 *>(skip->data),
+                static_cast<float4 *>(sum->data), ggml_get_op_params_f32(pre,0), 0.0f);
+            CUDA_CHECK(cudaGetLastError());
+        };
+        if (mode == 3) {
+            launch(std::true_type{});
+        } else {
+            launch(std::false_type{});
+        }
         if (mode == 2) {
             sm72_dense_pack<32><<<dim3(k/256,4),dim3(32,4),0,ctx.stream()>>>(
                 out,static_cast<sm72_dense_inputs *>(scratch->data),k/256,rows);
             CUDA_CHECK(cudaGetLastError());
+        }
+        if (mode >= 2) {
             ggml_set_op_params_i32(scratch, sm72_pack_layout_param, sm72_verify_panel_layout);
             ctx.convert_scratch_set(scratch, rows, GGML_TYPE_I8);
         }
