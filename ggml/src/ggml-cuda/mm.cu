@@ -1109,9 +1109,9 @@ bool sm72_direct_imma(int64_t rows) {
 template<bool Pair>
 static void sm72_verify_multi(const uint4 * a, const uint4 * b, const sm72_dense_inputs * x, float * y,
                               int blocks, int m, int n, cudaStream_t stream) {
-    GGML_ASSERT(m%64 == 0 && (n == 32 || n == 48 || n == 64));
-    auto kernel = n == 32 ? sm72_multi_q4<2,Pair> : n == 48 ? sm72_multi_q4<3,Pair> : sm72_multi_q4<4,Pair>;
-    kernel<<<m/(Pair ? 32 : 64),dim3(32,4),0,stream>>>(a,b,x,y,blocks,m);
+    GGML_ASSERT(m%64 == 0 && sm72_wide_verify(n) == 2);
+    auto kernel = n <= 32 ? sm72_multi_q4<2,Pair> : n == 48 ? sm72_multi_q4<3,Pair> : sm72_multi_q4<4,Pair>;
+    kernel<<<m/(Pair ? 32 : 64),dim3(32,4),0,stream>>>(a,b,x,y,blocks,m,n);
 }
 
 static bool sm72_verify_mat(const ggml_tensor * w, const sm72_dense_inputs * x, float * y,
@@ -1128,7 +1128,7 @@ static bool sm72_verify_mat(const ggml_tensor * w, const sm72_dense_inputs * x, 
         const bool single = sm72_direct_imma(n) && sm72_resident_packed(w);
         if (((split_k && n >= 4) || single) && m <= 256 && blocks >= 13 && blocks <= 32) {
             if (n > 16) {
-                sm72_split_q4<13, 2, 1, false, true><<<dim3(m/16,n/16), dim3(32,13), blocks*256*sizeof(float), stream>>>(
+                sm72_split_q4<13, 2, 1, false, true><<<dim3(m/16,(n+15)/16), dim3(32,13), blocks*256*sizeof(float), stream>>>(
                     data, x, y, blocks, m, n);
                 return true;
             }
@@ -1139,7 +1139,7 @@ static bool sm72_verify_mat(const ggml_tensor * w, const sm72_dense_inputs * x, 
         if (sm72_wide_verify(n) == 2) {
             sm72_verify_multi<false>(data, nullptr, x, y, blocks, m, n, stream);
         } else if (n > 16) {
-            sm72_tile_q4<4,5,15,1,1,0,-1,false,false,true><<<dim3(m/64,n/16),dim3(32,4),0,stream>>>(
+            sm72_tile_q4<4,5,15,1,1,0,-1,false,false,true><<<dim3(m/64,(n+15)/16),dim3(32,4),0,stream>>>(
                 src,data,x,y,blocks,m,n);
         } else if (single) {
             sm72_tile_q4<4,5,15,1,1,0,-1,false,true><<<m/64,dim3(32,4),0,stream>>>(src,data,x,y,blocks,m,n);
@@ -1148,7 +1148,7 @@ static bool sm72_verify_mat(const ggml_tensor * w, const sm72_dense_inputs * x, 
         }
     } else {
         if (n > 16) {
-            sm72_tile_q4<4,4,0,1,1,0,1,false,false,true><<<dim3(m/64,n/16),dim3(32,4),0,stream>>>(
+            sm72_tile_q4<4,4,0,1,1,0,1,false,false,true><<<dim3(m/64,(n+15)/16),dim3(32,4),0,stream>>>(
                 src,data,x,y,blocks,m,n);
         } else {
             sm72_tile_q4<4,4,0,1,1,0,1><<<m/64,dim3(32,4),0,stream>>>(src,data,x,y,blocks,m,n);

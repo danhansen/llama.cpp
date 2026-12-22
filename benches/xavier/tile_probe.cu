@@ -621,8 +621,8 @@ void pair_sweep(measurement & runner, gguf_context * meta, std::ifstream & model
 // Compare against independent launches of the shipping 16-column kernels.
 // The input allocation for this sweep holds 64 FP32 columns.
 template<int Tiles, bool Pair>
-void wide_trial(shape & a, shape * b, bool reverse) {
-    constexpr int n = 16*Tiles;
+void wide_trial(shape & a, shape * b, bool reverse, int n = 16*Tiles) {
+    check((n+15)/16 == Tiles, "wide tile count");
     const int k = a.k, m = a.m, nb = a.nb;
     check((!Pair || (b && b->m == m && b->k == k)) && m%64 == 0 && k <= M &&
           sizeof(sm72_dense_inputs)*Tiles*nb < (32u<<20) && size_t(n)*m*sizeof(float) <= (16u<<20),
@@ -647,7 +647,7 @@ void wide_trial(shape & a, shape * b, bool reverse) {
         const std::string label = (reuse ? "reuse" : "tiles") + std::to_string(n) + a.suffix;
         auto launch = [&] {
             if (reuse) {
-                sm72_multi_q4<Tiles,Pair><<<m/(Pair ? 32 : 64),dim3(32,4)>>>(a.table,gate,a.act,a.y,nb,m);
+                sm72_multi_q4<Tiles,Pair><<<m/(Pair ? 32 : 64),dim3(32,4)>>>(a.table,gate,a.act,a.y,nb,m,n);
             } else if constexpr (Pair) {
                 sm72_pair_q4<2,6,0,false,true><<<dim3(m/32,Tiles),dim3(32,2)>>>(a.table,gate,a.act,a.y,nb,m,n);
             } else {
@@ -658,8 +658,13 @@ void wide_trial(shape & a, shape * b, bool reverse) {
         auto validate = [&] {
             CUDA_SAFE(cudaMemcpy(a.observed.data(),a.y,bytes_out,cudaMemcpyDeviceToHost));
             check(std::memcmp(a.expected.data(),a.observed.data(),bytes_out)==0,"wide arithmetic");
+            if (n < 16*Tiles) {
+                std::vector<unsigned> guard((16*Tiles-n)*m);
+                CUDA_SAFE(cudaMemcpy(guard.data(), a.y+n*m, guard.size()*sizeof(unsigned), cudaMemcpyDeviceToHost));
+                check(std::all_of(guard.begin(),guard.end(),[](unsigned v){ return v == ~0u; }),"wide tail store");
+            }
         };
-        CUDA_SAFE(cudaMemset(a.y,0xff,bytes_out));
+        CUDA_SAFE(cudaMemset(a.y,0xff,size_t(16*Tiles)*m*sizeof(float)));
         launch();
         validate();
         const double weights = double(m)*nb*136*(Pair ? 2 : 1);
@@ -670,6 +675,8 @@ void wide_trial(shape & a, shape * b, bool reverse) {
 
 template<bool Pair>
 void wide_trials(shape & a, shape * b, bool reverse) {
+    wide_trial<2,Pair>(a,b,reverse,20);
+    wide_trial<2,Pair>(a,b,reverse,24);
     wide_trial<2,Pair>(a,b,reverse);
     wide_trial<3,Pair>(a,b,reverse);
     wide_trial<4,Pair>(a,b,reverse);
@@ -688,7 +695,7 @@ void wide_sweep(measurement & runner, gguf_context * meta, std::ifstream & model
         matrix.prepare<15,1,0>(name,false);
         wide_trials<false>(matrix,nullptr,reverse);
     }
-    std::fprintf(stderr,"confirmed wide layer=%d checked=24\n",layer);
+    std::fprintf(stderr,"confirmed wide layer=%d checked=40\n",layer);
 }
 } // namespace
 

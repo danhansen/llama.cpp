@@ -97,10 +97,11 @@ struct server_dflash_tree {
         width = d.n_max + 1;
         const double budget = option("LLAMA_DFLASH_VERIFY_ROWS", width, width, dflash_tree::max_rows);
         verify_rows = int(budget);
-        if (budget != width && (budget != verify_rows || width != 16 || verify_rows % width ||
+        if (budget != width && (budget != verify_rows || width != 16 ||
+                (verify_rows != 20 && verify_rows != 24 && verify_rows % width) ||
                 verify_rows > p.n_ubatch || verify_rows > p.n_batch || !reuse || media)) {
             throw std::invalid_argument("wide DFlash2 verification needs a fixed text context, a 16-position "
-                                        "draft and space for 32, 48 or 64 target rows");
+                                        "draft and space for 20, 24, 32, 48 or 64 target rows");
         }
         // A shorter tree would always take the linear fallback.
         if (verify_rows > dflash_tree::row_bound(width, leaves)) {

@@ -14,7 +14,7 @@ static __global__ void __launch_bounds__(32*Warps,Residency) sm72_tile_q4(
     if constexpr (Wide) {
         x += blockIdx.y*blocks;
         y += blockIdx.y*16*m;
-        n = 16;
+        n -= int(blockIdx.y)*16;
     }
     if constexpr (Single) {
         n = 1;
@@ -99,7 +99,7 @@ static __global__ void __launch_bounds__(Warps*32, Residency) sm72_split_q4(
     if constexpr (Wide) {
         x += blockIdx.y*blocks;
         y += blockIdx.y*16*m;
-        n = 16;
+        n -= int(blockIdx.y)*16;
     }
     const int lane = threadIdx.x, warp = threadIdx.y, g = lane/4, p = lane%4;
     const int tile = blockIdx.x;
@@ -176,7 +176,7 @@ struct sm72_verify_read {
 template<int Tiles, bool Pair>
 static __global__ void __launch_bounds__(128, Tiles < 4 ? 3 : 2) sm72_multi_q4(
         const uint4 * __restrict__ a, const uint4 * __restrict__ b,
-        const sm72_dense_inputs * __restrict__ x, float * __restrict__ y, int blocks, int m) {
+        const sm72_dense_inputs * __restrict__ x, float * __restrict__ y, int blocks, int m, int n) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 720
     static_assert(Tiles >= 2 && Tiles <= 4);
     const int lane = threadIdx.x, g = lane/4, p = lane%4;
@@ -234,7 +234,10 @@ static __global__ void __launch_bounds__(128, Tiles < 4 ? 3 : 2) sm72_multi_q4(
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const int col = 16*t + 2*p + 8*(i/4) + i%2;
-            y[col*m + tile*16 + g + 8*((i/2)%2)] = result[t][i];
+            // Only a two-tile request may have a partial final tile.
+            if (Tiles != 2 || t == 0 || col < n) {
+                y[col*m + tile*16 + g + 8*((i/2)%2)] = result[t][i];
+            }
         }
     }
 #endif
@@ -290,7 +293,7 @@ static __global__ void __launch_bounds__(32*Warps, Residency) sm72_pair_q4(
     if constexpr (Wide) {
         x += blockIdx.y*blocks;
         y += blockIdx.y*16*m;
-        n = 16;
+        n -= int(blockIdx.y)*16;
     }
     const int lane = threadIdx.x, warp = threadIdx.y;
     const int g = lane/4, p = lane%4;

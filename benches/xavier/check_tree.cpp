@@ -109,7 +109,7 @@ void wide_budgets() {
     for (int d = 1; d < block; ++d) {
         for (int j = 0; j < k; ++j) lattice[d * stride + j] = float(d * k + j);
     }
-    for (int budget : {32, 48, 64}) {
+    for (int budget : {20, 24, 32, 48, 64}) {
         const int short_limit = budget / block;
         for (int leaves : {short_limit, short_limit + 1}) {
             const auto t = propose(lattice, stride, k, block, budget, 0, block * k, leaves, 1.0, 0.0);

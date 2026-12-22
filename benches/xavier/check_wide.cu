@@ -59,7 +59,7 @@ void proposals() {
         lattice.put(data.data(), data.size());
         proposal_prepare<K><<<(sets*K+127)/128,128>>>(lattice.ptr,stride,rows,vocab,temp,choices.ptr,norms.ptr);
         cuda_check(cudaGetLastError());
-        for (int budget : {32, 48, 64}) {
+        for (int budget : {20, 24, 32, 48, 64}) {
             proposal_wide<K><<<1,32>>>(choices.ptr,norms.ptr,rows,anchor,leaves,bias,budget,out.ptr);
             cuda_check(cudaGetLastError());
             out.get(found,budget);
@@ -103,7 +103,7 @@ void decisions() {
     std::vector<float> x(64*cols), y(64*width), actual(y.size());
     for (int j = 0; j < int(y.size()); ++j) y[j] = float(j);
     int checked = 0;
-    for (int n : {32, 48, 64}) for (int end = 0; end < n; ++end) for (int tie : {0,1}) {
+    for (int n : {20, 24, 32, 48, 64}) for (int end = 0; end < n; ++end) for (int tie : {0,1}) {
         tree plan{};
         plan.rows = n;
         std::fill(x.begin(), x.end(), -5);
