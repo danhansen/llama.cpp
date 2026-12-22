@@ -118,9 +118,17 @@ static bool sm72_dense32(const ggml_tensor *w,const ggml_tensor *x,const ggml_te
     if (cc!=720 || w->type!=GGML_TYPE_Q8_0 || x->type!=GGML_TYPE_F32 || y->type!=GGML_TYPE_F32 ||
             x->ne[1]<32 || x->ne[1]>2048 || !ggml_is_matrix(w) || !ggml_is_matrix(x) ||
             !ggml_is_matrix(y) || w->ne[0]!=x->ne[0] || w->ne[1]!=y->ne[0] || y->ne[1]!=x->ne[1] ||
-            w->ne[0]%128 || w->ne[1]%128 || w->ne[1]>12288 || w->ne[0]>8192 ||
+            w->ne[0]%128 || w->ne[1]%128 ||
             ggml_get_src_scale(y,0) || !ggml_is_contiguous(w)) return false;
     static const int mode = ggml_cuda_env_int("GGML_CUDA_SM72_DENSE", 7);
+    if (w->ne[1] > 12288 || w->ne[0] > 8192) {
+        // Opt in to the same direct FP32 result for larger aligned
+        // projections in either direction. Cap the converted FP16 matrix
+        // at 256 MiB. A larger vocabulary matrix keeps the usual path.
+        return (mode & 8) && w->ne[0] <= 20480 && w->ne[1] <= 20480 &&
+               w->ne[0]*w->ne[1] <= (int64_t(128) << 20) &&
+               !ggml_get_src_scale(y,1) && ggml_is_contiguous(x) && ggml_is_contiguous(y);
+    }
     const int bit=w->ne[0]==2048 && w->ne[1]==12288 ? 1 : w->ne[0]>=2048 && w->ne[1]>=2048 ? 2 : 4;
     return (mode&bit)!=0;
 #else

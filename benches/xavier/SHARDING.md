@@ -41,6 +41,22 @@ Q8 verification used generic `mul_mat_q`. Full-width Q4 used the packed SM72 ver
 
 Full Q8_0 prefill also changed kernel. At 1,024 rows the full FFN took 166.43 ms and the half-width FFN 64.35 ms. Nsight showed half accumulation and a separate FP32 conversion for the full size. The smaller up and gate used direct FP32 output with FP32 accumulation. Verify that precision choice before treating the ratio as evidence of parallel scaling.
 
+## Q8_0 prefill and accumulation
+
+Use `GGML_CUDA_SM72_DENSE=7` for the original policy or `15` for the opt-in extension. Bit 8 allows aligned Q8_0 matrices beyond the smaller dispatch limits to use the existing FP32 accumulation and direct FP32 result on SM72. Both weight dimensions must be multiples of 128 and at most 20,480. A single converted FP16 matrix is limited to 256 MiB. This is a bound on that conversion only. It does not cap the memory of the entire graph. Keep activations and outputs contiguous with no additional source scales. The extension has no effect on the one-row or 16-row graphs.
+
+These are isolated FFN medians in ms, averaged over a base / wide / wide / base run with all 48 graphs and an independent Nsight replay each time. Each rank runs on the same single GPU. The wide dispatch removed three of 13 launches at full width and one of 11 at half width. Only the six intended FFN graphs changed their output signatures. Within each mode, the timed graphs and replays matched.
+
+| Rows | Full base | Full wide | Time saved | Half base | Half wide | Time saved |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 512 | 86.159 | 65.358 | 24.1% | 34.743 | 31.177 | 10.3% |
+| 1,024 | 165.070 | 124.426 | 24.6% | 63.925 | 57.374 | 10.2% |
+| 2,048 | 304.764 | 232.122 | 23.8% | 122.474 | 113.073 | 7.7% |
+
+Check numerical error separately. Run `GGML_CUDA_SM72_DENSE=7 build/bin/shard_probe check` and repeat with `15`. For each matrix the test reads 32 evenly spaced Q8_0 weight rows and 32 input vectors from the device. It independently decodes signed bytes and FP16 scales, then accumulates 1,024 dots in FP64. The comparison includes converted input error and accumulated rounding. It excludes error from the original quantization of the weights.
+
+On the nine changed linear cases, relative RMS error against the reference fell from 0.505–1.046% to 0.020–0.022%. All three already eligible half-width expansions and both oversized boundary cases were unchanged. These synthetic data do not predict accuracy on coding tasks. The default policy stays at 7.
+
 ## What must cross a link
 
 With two equal ranks, partition 32 query heads and two KV heads into 16 and one. Partition the shared width of the up, gate and down matrices into 9,984 channels per rank. Sum partial results after attention output and after FFN down, before post-normalization. Each rank needs the complete 6,656-element residual. Replicating attention and splitting only the FFN halves this count, retaining both KV heads and the entire attention computation on each rank.

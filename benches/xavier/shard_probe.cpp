@@ -180,16 +180,109 @@ void measure(ggml_backend_t gpu, ggml_backend_t cpu, const shape & dim, enum ggm
     ggml_free(data);
     ggml_free(input);
 }
+// Sample independently reconstructed dot products. Use the GPU input
+// bytes and the received activation values. Only aggregates are emitted.
+void check_linear(ggml_backend_t gpu, ggml_backend_t cpu, int k, int m, int n) {
+    constexpr int samples = 32;
+    auto * data = ggml_init({1<<20,nullptr,true});
+    auto * ctx = ggml_init({4<<20,nullptr,true});
+    require(data && ctx,"reference context");
+    auto * w = ggml_new_tensor_2d(data,GGML_TYPE_Q8_0,k,m);
+    auto * x = ggml_new_tensor_2d(data,GGML_TYPE_F32,k,n);
+    auto * buf = ggml_backend_alloc_ctx_tensors(data,gpu);
+    require(buf,"reference buffer");
+    uint32_t seed = 1033;
+    fill_weight(w,seed);
+    fill_x(x,seed);
+    auto * y = ggml_mul_mat(ctx,w,x);
+    ggml_set_output(y);
+    auto * graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph,y);
+    ggml_backend_t backends[] = {gpu,cpu};
+    auto * sched = ggml_backend_sched_new(backends,nullptr,2,GGML_DEFAULT_GRAPH_SIZE,false,true);
+    require(sched && ggml_backend_sched_alloc_graph(sched,graph), "reference allocation");
+    require(ggml_backend_sched_get_n_splits(sched)==1 &&
+            ggml_backend_sched_get_tensor_backend(sched,y)==gpu, "reference split");
+    const std::string name = "dot/"+std::to_string(k)+"/"+std::to_string(m)+"/"+std::to_string(n);
+    nvtxRangePushA(name.c_str());
+    require(ggml_backend_sched_graph_compute(sched,graph)==GGML_STATUS_SUCCESS, "reference compute");
+    nvtxRangePop();
+    std::vector<uint8_t> row(size_t(k/32)*34);
+    std::vector<float> act(k), out(m);
+    std::vector<double> dequant(samples*size_t(k));
+    const size_t stride = row.size();
+    require(k%32==0 && ggml_nbytes(w)==size_t(m)*stride, "Q8_0 row storage");
+    for (int i=0;i<samples;++i) {
+        ggml_backend_tensor_get(w,row.data(),size_t(i*(m-1)/(samples-1))*stride,stride);
+        for (int b=0;b<k/32;++b) {
+            ggml_fp16_t h;
+            std::memcpy(&h,row.data()+34*b,2);
+            const double gain = ggml_fp16_to_fp32(h);
+            for (int j=0;j<32;++j) {
+                const int byte = row[34*b+2+j];
+                dequant[size_t(i)*k+32*b+j] = gain*(byte>=128 ? byte-256 : byte);
+            }
+        }
+    }
+    double err = 0, norm = 0, max_abs = 0;
+    uint64_t signature = 0;
+    for (int c=0;c<samples;++c) {
+        const size_t col = size_t(c)*(n-1)/(samples-1);
+        ggml_backend_tensor_get(x,act.data(),col*k*sizeof(float),k*sizeof(float));
+        ggml_backend_tensor_get(y,out.data(),col*m*sizeof(float),m*sizeof(float));
+        for (int i=0;i<samples;++i) {
+            const double * weights = dequant.data()+size_t(i)*k;
+            double dot = 0;
+            for (int j=0;j<k;++j) dot += weights[j]*act[j];
+            const float value = out[i*(m-1)/(samples-1)];
+            require(std::isfinite(value) && std::isfinite(dot), "non-finite dot");
+            const double diff = value-dot;
+            err += diff*diff;
+            norm += dot*dot;
+            max_abs = std::max(max_abs,std::abs(diff));
+            uint32_t bits;
+            std::memcpy(&bits,&value,sizeof(bits));
+            signature = signature*UINT64_C(1099511628211)+bits;
+        }
+    }
+    require(norm>0, "empty reference sample");
+    std::printf("%d,%d,%d,%d,%.10g,%.10g,%016llx\n",k,m,n,samples*samples,
+                100*std::sqrt(err/norm),max_abs,static_cast<unsigned long long>(signature));
+    std::fflush(stdout);
+    ggml_backend_sched_free(sched);
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+    ggml_free(data);
+}
+
+void check_q8(ggml_backend_t gpu, ggml_backend_t cpu, const shape & dim) {
+    std::puts("k,m,rows,dots,relative_rms_pct,max_abs,signature");
+    for (int n : {512,1024,2048}) {
+        for (int ranks : {1,2}) {
+            check_linear(gpu,cpu,dim.residual,dim.ffn/ranks,n);
+            check_linear(gpu,cpu,dim.ffn/ranks,dim.residual,n);
+        }
+    }
+    // Outside the opt-in dimensions and above the conversion footprint.
+    check_linear(gpu,cpu,20608,1024,512);
+    check_linear(gpu,cpu,8192,16512,512);
+}
 } // namespace
 
 int main(int argc, char ** argv) try {
-    require(argc==2 && (!std::strcmp(argv[1],"time") || !std::strcmp(argv[1],"profile")),
-            "usage: shard_probe time|profile");
+    require(argc==2 && (!std::strcmp(argv[1],"time") || !std::strcmp(argv[1],"profile") || !std::strcmp(argv[1],"check")),
+            "usage: shard_probe time|profile|check");
     const bool replay = !std::strcmp(argv[1],"profile");
     auto * gpu = ggml_backend_cuda_init(0);
     auto * cpu = ggml_backend_cpu_init();
     require(gpu && cpu,"backends");
     const shape dim;
+    if (!std::strcmp(argv[1],"check")) {
+        check_q8(gpu,cpu,dim);
+        ggml_backend_free(cpu);
+        ggml_backend_free(gpu);
+        return 0;
+    }
     std::puts("type,stage,ranks,rows,weight_B,scratch_B,iterations,us,p90_us,signature");
     for (auto type : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_K}) {
         for (int rows : {16,1,512,1024,2048}) {
