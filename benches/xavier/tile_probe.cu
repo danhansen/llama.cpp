@@ -876,6 +876,12 @@ void wide_split_check(shape & a) {
         CUDA_SAFE(cudaMemcpy(a.observed.data(),a.y,bytes,cudaMemcpyDeviceToHost));
         check(std::all_of(a.expected.begin(),a.expected.begin()+n*m,[](float v){return std::isfinite(v);}),
               "split reference");
+        // A shared store-guard bug could overwrite both tails identically.
+        // Require the reference padding to retain its original byte pattern
+        // before comparing the complete tile, including the candidate tail.
+        const auto * ref = reinterpret_cast<const unsigned char *>(a.expected.data());
+        check(std::all_of(ref+size_t(n)*m*sizeof(float),ref+bytes,[](unsigned char v){return v == 0xff;}),
+              "split reference tail store");
         check(std::memcmp(a.expected.data(),a.observed.data(),bytes)==0,"split arithmetic or tail");
     }
 }
