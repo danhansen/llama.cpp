@@ -22,6 +22,7 @@ static __global__ void pair_reference(float * up, const float * gate, int count)
 }
 
 #include "../../ggml/src/ggml-cuda/sm72-verify.cuh"
+#include "verify_24.cuh"
 
 namespace {
 static __global__ void init_vector(float * data,int count,int k) {
@@ -642,11 +643,18 @@ void wide_trial(shape & a, shape * b, bool reverse, int n = 16*Tiles) {
     a.observed.resize(n*m);
     CUDA_SAFE(cudaMemcpy(a.expected.data(),a.ref,bytes_out,cudaMemcpyDeviceToHost));
     check(std::all_of(a.expected.begin(),a.expected.end(),[](float x){return std::isfinite(x);}),"wide reference");
-    for (int pass = 0; pass < 2; ++pass) {
-        const bool reuse = (pass == 1) != reverse;
-        const std::string label = (reuse ? "reuse" : "tiles") + std::to_string(n) + a.suffix;
+    const int cases = n < 32 ? 4 : 2;
+    for (int pass = 0; pass < cases; ++pass) {
+        const int mode = reverse ? cases-1-pass : pass;
+        const char * kind[] = {"tiles", "reuse", "n8w2", "n8w4"};
+        const std::string label = kind[mode] + std::to_string(n) + a.suffix;
         auto launch = [&] {
-            if (reuse) {
+            if (mode == 3) {
+                const int stride = Pair ? 64 : 128;
+                sm72_verify_24<Pair,4><<<(m+stride-1)/stride,dim3(32,4)>>>(a.table,gate,a.act,a.y,nb,m,n);
+            } else if (mode == 2) {
+                sm72_verify_24<Pair,2><<<m/(Pair ? 32 : 64),dim3(32,2)>>>(a.table,gate,a.act,a.y,nb,m,n);
+            } else if (mode == 1) {
                 sm72_multi_q4<Tiles,Pair><<<m/(Pair ? 32 : 64),dim3(32,4)>>>(a.table,gate,a.act,a.y,nb,m,n);
             } else if constexpr (Pair) {
                 sm72_pair_q4<2,6,0,false,true><<<dim3(m/32,Tiles),dim3(32,2)>>>(a.table,gate,a.act,a.y,nb,m,n);
@@ -695,7 +703,7 @@ void wide_sweep(measurement & runner, gguf_context * meta, std::ifstream & model
         matrix.prepare<15,1,0>(name,false);
         wide_trials<false>(matrix,nullptr,reverse);
     }
-    std::fprintf(stderr,"confirmed wide layer=%d checked=40\n",layer);
+    std::fprintf(stderr,"confirmed wide layer=%d checked=56\n",layer);
 }
 } // namespace
 
