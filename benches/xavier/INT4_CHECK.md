@@ -106,6 +106,17 @@ The target clears KV between documents. FP16 K and V use 8,192 context slots. Sc
 
 The paired estimator uses 20,000 bootstrap draws of whole documents per domain. The reported intervals are the 2.5th and 97.5th percentiles. Perplexity is the exponential of the pooled mean negative log likelihood. A positive `ppl_delta_pct` means the alternative had higher loss. A positive `top1_pp` means more correct predictions in percentage points. Agreement counts identical top choices, including shared errors. High-confidence disagreements are counted in each direction with a 90% threshold. Treat these as descriptive comparisons of the chosen windows, with dependence possible between files in one repository.
 
+### Paired normalization result
+
+Keep the original Meta GGUF. Changing only the 208 shifted vectors slightly raised perplexity in both sets. Each excerpt used the same 1,024 tokens of history and 257 fixed labels. Both runs used Balanced prompt arithmetic, 16-row verification after the first prediction, FP16 KV and no draft model or DLA. The intervals resample whole excerpts in matched pairs.
+
+| Sample | Excerpts | Original perplexity | FP32 shift | Relative change and 95% interval | Original top-1 | FP32 shift top-1 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Source code | 48 | 1.838750 | 1.840846 | +0.114% [+0.012, +0.224] | 85.34% | 85.25% |
+| WikiText-2 English | 48 | 6.715066 | 6.722667 | +0.113% [+0.015, +0.208] | 56.49% | 56.57% |
+
+This covers 24,672 next-token predictions. It tests one rounding choice. It cannot estimate a coding-agent success rate or compare the two quantization families.
+
 ## Interpretation
 
 The full comparison rules out a changed code stream and scale mismatch in the official file. A runtime error or a genuine training difference remains possible. The two checkpoints can differ beyond the final GGUF conversion. [Meta's training recipe](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4/blob/a40eef960bfbb0afd41ced4ba1fc168f46d968bf/qat_quantization_spec.json) uses per-token INT8 activations and 4-bit global KV. The optimized verifier uses 32-value activation groups and the default KV cache is FP16. Compare token distributions on the same histories and test task success before changing a default.
