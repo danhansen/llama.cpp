@@ -4,8 +4,11 @@
 #include "../../ggml/src/ggml-cuda/sm72-proposal.cuh"
 #include "../../tools/server/dflash-tree.h"
 
+#include <algorithm>
 #include <cstdio>
+#include <numeric>
 #include <random>
+#include <vector>
 
 namespace {
 void check(bool ok, const char * label) {
@@ -96,46 +99,99 @@ void proposals() {
 void decisions() {
     using namespace sm72_choice;
     constexpr int cols = 1025, width = 259, groups = 3;
-    buffer<float> scores(64*cols), state(64*width);
-    buffer<pick> partial(64*groups);
-    buffer<int2> output(64);
-    int2 path[64];
-    std::vector<float> x(64*cols), y(64*width), actual(y.size());
-    for (int j = 0; j < int(y.size()); ++j) y[j] = float(j);
+    constexpr int capacity = max_rows + 1; // poison one row beyond even the largest plan
+    buffer<float> scores(max_rows*cols), state(capacity*width);
+    buffer<pick> partial(max_rows*groups);
+    buffer<int2> output(capacity);
+    int2 path[capacity];
+    std::vector<float> x(max_rows*cols), y(capacity*width), actual(y.size());
+    std::iota(y.begin(), y.end(), 0.0f);
     int checked = 0;
-    for (int n : {20, 24, 32, 48, 64}) for (int end = 0; end < n; ++end) for (int tie : {0,1}) {
-        tree plan{};
-        plan.rows = n;
+    auto run = [&](const tree & plan, const std::vector<int> & route, int tie) {
+        const int n = plan.rows;
+        int winner[max_rows];
+        std::fill_n(winner, n, cols-1);
+        for (size_t i = 1; i < route.size(); ++i) {
+            check(plan.parent[route[i]] == route[i-1], "invalid test path");
+            winner[route[i-1]] = plan.token[route[i]];
+        }
         std::fill(x.begin(), x.end(), -5);
-        for (int r = 0; r < n; ++r) {
-            plan.parent[r] = r ? 0 : -1;
-            plan.token[r] = r+1;
-            x[r*cols + cols-1] = 3;
-        }
-        if (end) {
-            x[cols-1] = -5;
-            x[end+1] = 3;
-        }
-        if (tie) x[end*cols+137] = 3;
+        for (int r = 0; r < n; ++r) x[r*cols + winner[r]] = 3;
+        if (tie >= 0) x[tie*cols+137] = 3;
+        const bool miss = std::find(route.begin(),route.end(),tie) != route.end();
         scores.put(x.data(),n*cols);
-        state.put(y.data(),n*width);
+        state.put(y.data(),y.size());
+        cuda_check(cudaMemset(output.ptr,0x5a,sizeof(path)));
         choice_scan<true,128><<<dim3(groups,n),128>>>(scores.ptr,cols,{1,0.05f,20},partial.ptr);
         cuda_check(cudaGetLastError());
         auto kernel = n > 32 ? choice_finish<128,mapping::rows,true> : choice_finish<128>;
         kernel<<<3,128>>>(partial.ptr,groups,plan,output.ptr,state.ptr,state.ptr,width);
         cuda_check(cudaGetLastError());
-        output.get(path,n);
-        state.get(actual.data(),n*width);
+        output.get(path,capacity);
+        state.get(actual.data(),actual.size());
         for (int r = 0; r < n; ++r) {
-            const bool live = !tie && (!r || (r == 1 && end));
-            check(path[r].x == (live ? (r ? end : 0) : -1), "path order");
-            check(path[r].y == (live ? (!r && end ? end+1 : cols-1) : -1), "path token");
-            const int source = tie ? r : (r == 1 ? end : 0);
+            const bool live = !miss && r < int(route.size());
+            const int source = miss ? r : (live ? route[r] : 0);
+            check(path[r].x == (live ? source : -1), "path order");
+            check(path[r].y == (live ? winner[source] : -1), "path token");
             for (int j = 0; j < width; ++j) check(actual[r*width+j] == y[source*width+j], "feature gather");
         }
+        for (int r = n; r < capacity; ++r) {
+            check(path[r].x == 0x5a5a5a5a && path[r].y == 0x5a5a5a5a, "path tail store");
+        }
+        check(std::equal(actual.begin()+n*width, actual.end(), y.begin()+n*width), "feature tail store");
         ++checked;
-    }
+    };
+    auto endpoints = [&](int n) {
+        tree plan{};
+        plan.rows = n;
+        for (int r = 0; r < n; ++r) {
+            plan.parent[r] = r ? 0 : -1;
+            plan.token[r] = r+1;
+        }
+        for (int end = 0; end < n; ++end) {
+            std::vector<int> route{0};
+            if (end) route.push_back(end);
+            run(plan, route, -1);
+            run(plan, route, end);
+        }
+    };
+    for (int n : {20, 24, 32, 48, 64}) endpoints(n);
     std::printf("decisions=%d including ties and in-place feature order\n",checked);
+    checked = 0;
+    for (int n : {8, 12, 28}) endpoints(n);
+    for (int n : {8, 12, 20, 24, 28, 32, 48, 64}) {
+        tree plan{};
+        plan.rows = n;
+        std::vector<int> chain(n);
+        std::iota(chain.begin(),chain.end(),0);
+        for (int r = 0; r < n; ++r) {
+            plan.parent[r] = r-1;
+            plan.token[r] = r+1;
+        }
+        // Write every output position, then force a miss at the very end.
+        run(plan,chain,-1);
+        run(plan,chain,n-1);
+
+        // Compact a strided path in place. Only ties on the path count.
+        std::vector<int> sparse{0};
+        for (int r = 2; r < n; r += 2) sparse.push_back(r);
+        sparse.push_back(n-1);
+        for (size_t i = 1; i < sparse.size(); ++i) plan.parent[sparse[i]] = sparse[i-1];
+        run(plan,sparse,1);
+        run(plan,sparse,n-1);
+        if (n > 32) {
+            // Rows 31 and 32 offer the same token. Lower row wins even
+            // though lane 0 owns row 32. Continue across both ballots.
+            plan.parent[31] = plan.parent[32] = 0;
+            plan.token[32] = plan.token[31];
+            plan.parent[33] = 31;
+            plan.parent[n-1] = 33;
+            run(plan,{0,31,33,n-1},32);
+            run(plan,{0,31,33,n-1},31);
+        }
+    }
+    std::printf("additional_decisions=%d including narrow, deep and duplicate paths\n",checked);
 }
 } // namespace
 
