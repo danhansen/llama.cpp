@@ -1,6 +1,6 @@
-// Standalone SM72 trial. Each warp reuses a pair of 16-channel Q4_K
-// tables for three 8-token IMMA operations. Verify register layout and
-// rounding against the existing 16-column kernels before timing.
+// SM72 INT8 verification for groups of eight input tokens. Each warp reads
+// the same two 16-channel Q4_K tables once for all of its token groups.
+// Include after the complete-table and activation fragment helpers.
 #pragma once
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 720
@@ -30,50 +30,47 @@ static __device__ __forceinline__ void sm72_eight_group(
 }
 #endif
 
-template<bool Pair, int Warps>
-static __global__ void __launch_bounds__(32*Warps, 12/Warps) sm72_verify_24(
+template<int Groups, bool Pair, int Warps, int MinWarps = Groups == 1 ? 20 : Groups == 2 ? 16 : Groups == 3 ? 12 : 8>
+static __global__ void __launch_bounds__(32*Warps, MinWarps/Warps) sm72_n8_q4(
         const uint4 * __restrict__ a, const uint4 * __restrict__ b,
         const sm72_dense_inputs * __restrict__ x, float * __restrict__ y, int blocks, int m, int n) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 720
-    static_assert(Warps == 2 || Warps == 4);
+    static_assert(Groups >= 1 && Groups <= 4);
+    static_assert((Warps == 2 || Warps == 4) && MinWarps % Warps == 0);
     const int lane = threadIdx.x, g = lane/4, p = lane%4, warp = threadIdx.y;
     const int tile = (blockIdx.x*Warps+warp)/(Pair ? 2 : 1);
     if (tile*32 >= m) return;
     const bool gate = Pair && (warp&1);
     const uint4 * table = gate ? b : a;
     constexpr int size = sm72_t_size<15>::words;
-    float result[3][8] = {};
+    float result[Groups][8] = {};
 #pragma unroll 1
     for (int j = 0; j < blocks; ++j) {
         const auto * first = table + (2*tile*blocks+j)*size;
         const auto * next = first + blocks*size;
-        float partial[3][8] = {};
+        float partial[Groups][8] = {};
 #pragma unroll 1
         for (int z = 0; z < 4; ++z) {
             const uint4 lo = first[z*32+lane], hi = next[z*32+lane];
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
                 const int d = 2*z+h;
-                const uint4 values = x[j].x[d][lane];
-                const float4 s = x[j].scale[d][p];
-                const auto & tail = x[j+blocks];
-                if (h) {
-                    sm72_eight_group<4>(lo,hi,make_uint2(values.x,values.y),make_float2(s.x,s.y),partial[0]);
-                    sm72_eight_group<4>(lo,hi,make_uint2(values.z,values.w),make_float2(s.z,s.w),partial[1]);
-                    sm72_eight_group<4>(lo,hi,*reinterpret_cast<const uint2 *>(&tail.x[d][lane]),
-                            *reinterpret_cast<const float2 *>(&tail.scale[d][p]),partial[2]);
-                } else {
-                    sm72_eight_group<0>(lo,hi,make_uint2(values.x,values.y),make_float2(s.x,s.y),partial[0]);
-                    sm72_eight_group<0>(lo,hi,make_uint2(values.z,values.w),make_float2(s.z,s.w),partial[1]);
-                    sm72_eight_group<0>(lo,hi,*reinterpret_cast<const uint2 *>(&tail.x[d][lane]),
-                            *reinterpret_cast<const float2 *>(&tail.scale[d][p]),partial[2]);
+#pragma unroll
+                for (int t = 0; t < Groups; ++t) {
+                    const auto & input = x[(t/2)*blocks+j];
+                    const uint4 v = input.x[d][lane];
+                    const float4 s = input.scale[d][p];
+                    const uint2 codes = t%2 ? make_uint2(v.z,v.w) : make_uint2(v.x,v.y);
+                    const float2 scale = t%2 ? make_float2(s.z,s.w) : make_float2(s.x,s.y);
+                    if (h) sm72_eight_group<4>(lo,hi,codes,scale,partial[t]);
+                    else   sm72_eight_group<0>(lo,hi,codes,scale,partial[t]);
                 }
             }
         }
         const float4 dm[2] = { reinterpret_cast<const float4 *>(first + 128)[g],
                                reinterpret_cast<const float4 *>(next + 128)[g] };
 #pragma unroll
-        for (int t = 0; t < 3; ++t) {
+        for (int t = 0; t < Groups; ++t) {
             const float4 sum = x[(t/2)*blocks+j].sum_block[p];
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
@@ -84,10 +81,10 @@ static __global__ void __launch_bounds__(32*Warps, 12/Warps) sm72_verify_24(
         }
     }
     if constexpr (Pair) {
-        __shared__ float up[Warps/2][3][8][32];
+        __shared__ float up[Warps/2][Groups][8][32];
         if (!gate) {
 #pragma unroll
-            for (int t = 0; t < 3; ++t) {
+            for (int t = 0; t < Groups; ++t) {
 #pragma unroll
                 for (int i = 0; i < 8; ++i) up[warp/2][t][i][lane] = result[t][i];
             }
@@ -95,17 +92,17 @@ static __global__ void __launch_bounds__(32*Warps, 12/Warps) sm72_verify_24(
         __syncthreads();
         if (!gate) return;
 #pragma unroll
-        for (int t = 0; t < 3; ++t) {
+        for (int t = 0; t < Groups; ++t) {
 #pragma unroll
             for (int i = 0; i < 8; ++i) result[t][i] = ggml_cuda_op_silu_single(result[t][i]) * up[warp/2][t][i][lane];
         }
     }
 #pragma unroll
-    for (int t = 0; t < 3; ++t) {
+    for (int t = 0; t < Groups; ++t) {
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const int col = 8*t + 2*p + i%2;
-            if (t != 2 || col < n) y[col*m + tile*32 + g + 8*(i/2)] = result[t][i];
+            if (t+1 < Groups || col < n) y[col*m + tile*32 + g + 8*(i/2)] = result[t][i];
         }
     }
 #endif

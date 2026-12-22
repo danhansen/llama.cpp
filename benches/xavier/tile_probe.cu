@@ -22,7 +22,7 @@ static __global__ void pair_reference(float * up, const float * gate, int count)
 }
 
 #include "../../ggml/src/ggml-cuda/sm72-verify.cuh"
-#include "verify_24.cuh"
+#include "../../ggml/src/ggml-cuda/sm72-verify-n8.cuh"
 
 namespace {
 static __global__ void init_vector(float * data,int count,int k) {
@@ -619,14 +619,43 @@ void pair_sweep(measurement & runner, gguf_context * meta, std::ifstream & model
     check(gate.checked == expected, "pair sweep");
     fprintf(stderr, "confirmed %s checked=%d\n",gate.suffix.c_str(),gate.checked);
 }
+// The occupancy API reports the resource ceiling for this compiled
+// kernel. It does not sample active warps or cache hits.
+template<typename Kernel>
+void resources(const std::string & label, Kernel fn, int warps) {
+    cudaFuncAttributes attr{};
+    int blocks = 0;
+    CUDA_SAFE(cudaFuncGetAttributes(&attr,fn));
+    CUDA_SAFE(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks,fn,warps*32,0));
+    std::fprintf(stderr,"resources,%s,%d,%d,%zu,%zu,%d\n",label.c_str(),warps,attr.numRegs,
+                 attr.sharedSizeBytes,attr.localSizeBytes,blocks);
+}
+
+void device_limits() {
+    cudaDeviceProp p{};
+    CUDA_SAFE(cudaGetDeviceProperties(&p,0));
+    std::fprintf(stderr,"limits,%d,%d,%d,%d,%d,%zu,%zu,%d,%d,%zu,%zu\n",p.multiProcessorCount,
+                 p.warpSize,p.maxThreadsPerMultiProcessor,p.regsPerMultiprocessor,p.regsPerBlock,
+                 p.sharedMemPerMultiprocessor,p.sharedMemPerBlockOptin,p.l2CacheSize,p.memoryBusWidth,
+                 sizeof(sm72_dense_inputs),sizeof(uint4)*sm72_t_size<15>::words);
+}
+
+template<int Groups, bool Pair, int Warps, int Minimum>
+void n8_trial(shape & a, const uint4 * gate, int n, const std::string & label, bool describe) {
+    const int stride = Warps*(Pair ? 16 : 32);
+    auto kernel = sm72_n8_q4<Groups,Pair,Warps,Minimum>;
+    if (describe) return resources(label,kernel,Warps);
+    kernel<<<(a.m+stride-1)/stride,dim3(32,Warps)>>>(a.table,gate,a.act,a.y,a.nb,a.m,n);
+}
+
 // Compare against independent launches of the shipping 16-column kernels.
 // The input allocation for this sweep holds 64 FP32 columns.
-template<int Tiles, bool Pair>
-void wide_trial(shape & a, shape * b, bool reverse, int n = 16*Tiles) {
-    check((n+15)/16 == Tiles, "wide tile count");
+template<int n, bool Pair>
+void wide_trial(shape & a, shape * b, bool reverse) {
+    constexpr int Tiles = (n+15)/16, Groups = (n+7)/8;
     const int k = a.k, m = a.m, nb = a.nb;
     check((!Pair || (b && b->m == m && b->k == k)) && m%64 == 0 && k <= M &&
-          sizeof(sm72_dense_inputs)*Tiles*nb < (32u<<20) && size_t(n)*m*sizeof(float) <= (16u<<20),
+          sizeof(sm72_dense_inputs)*Tiles*nb < (32u<<20) && size_t(16*Tiles)*m*sizeof(float) <= (16u<<20),
           "wide dimensions");
     const uint4 * gate = Pair ? b->table : nullptr;
     init_vector<<<(k*n+255)/256,256>>>(static_cast<float *>(a.r.b),k*n,k);
@@ -643,26 +672,48 @@ void wide_trial(shape & a, shape * b, bool reverse, int n = 16*Tiles) {
     a.observed.resize(n*m);
     CUDA_SAFE(cudaMemcpy(a.expected.data(),a.ref,bytes_out,cudaMemcpyDeviceToHost));
     check(std::all_of(a.expected.begin(),a.expected.end(),[](float x){return std::isfinite(x);}),"wide reference");
-    const int cases = n < 32 ? 4 : 2;
+    // Use the same row count, pack and reference for each compiled schedule.
+    // Vary the requested warp residency around each observed register limit.
+    using trial = void (*)(shape &, const uint4 *, int, const std::string &, bool);
+    constexpr int minimum = Groups == 1 ? 16 : Groups == 2 ? 12 : 8;
+    std::vector<trial> trials;
+    if constexpr (Groups <= 4) {
+        trials = {
+            n8_trial<Groups,Pair,2,minimum>, n8_trial<Groups,Pair,4,minimum>,
+            n8_trial<Groups,Pair,2,minimum+4>, n8_trial<Groups,Pair,4,minimum+4>,
+            n8_trial<Groups,Pair,2,minimum+8>, n8_trial<Groups,Pair,4,minimum+8>,
+        };
+    }
+    constexpr int controls = Tiles > 1 ? 2 : 1;
+    const int cases = controls + int(trials.size());
     for (int pass = 0; pass < cases; ++pass) {
         const int mode = reverse ? cases-1-pass : pass;
-        const char * kind[] = {"tiles", "reuse", "n8w2", "n8w4"};
-        const std::string label = kind[mode] + std::to_string(n) + a.suffix;
-        auto launch = [&] {
-            if (mode == 3) {
-                const int stride = Pair ? 64 : 128;
-                sm72_verify_24<Pair,4><<<(m+stride-1)/stride,dim3(32,4)>>>(a.table,gate,a.act,a.y,nb,m,n);
-            } else if (mode == 2) {
-                sm72_verify_24<Pair,2><<<m/(Pair ? 32 : 64),dim3(32,2)>>>(a.table,gate,a.act,a.y,nb,m,n);
-            } else if (mode == 1) {
-                sm72_multi_q4<Tiles,Pair><<<m/(Pair ? 32 : 64),dim3(32,4)>>>(a.table,gate,a.act,a.y,nb,m,n);
-            } else if constexpr (Pair) {
-                sm72_pair_q4<2,6,0,false,true><<<dim3(m/32,Tiles),dim3(32,2)>>>(a.table,gate,a.act,a.y,nb,m,n);
+        const int variant = mode-controls;
+        const std::string kind = mode == 0 ? "tiles" : variant < 0 ? "reuse" :
+            "n8w"+std::to_string(2+2*(variant%2))+"r"+std::to_string(minimum+4*(variant/2))+"x";
+        const std::string label = kind + std::to_string(n) + a.suffix;
+        auto run = [&](bool describe) {
+            if (variant >= 0) return trials[variant](a,gate,n,label,describe);
+            if constexpr (Tiles > 1) {
+                if (mode == 1) {
+                    auto kernel = sm72_multi_q4<Tiles,Pair>;
+                    if (describe) return resources(label,kernel,4);
+                    kernel<<<m/(Pair ? 32 : 64),dim3(32,4)>>>(a.table,gate,a.act,a.y,nb,m,n);
+                    return;
+                }
+            }
+            if constexpr (Pair) {
+                auto kernel = sm72_pair_q4<2,6,0,false,(Tiles>1)>;
+                if (describe) return resources(label,kernel,2);
+                kernel<<<dim3(m/32,Tiles),dim3(32,2)>>>(a.table,gate,a.act,a.y,nb,m,n);
             } else {
-                sm72_tile_q4<4,5,15,1,1,0,-1,false,false,true><<<dim3(m/64,Tiles),dim3(32,4)>>>(
-                    a.w,a.table,a.act,a.y,nb,m,n);
+                auto kernel = sm72_tile_q4<4,5,15,1,1,0,-1,false,false,(Tiles>1)>;
+                if (describe) return resources(label,kernel,4);
+                kernel<<<dim3(m/64,Tiles),dim3(32,4)>>>(a.w,a.table,a.act,a.y,nb,m,n);
             }
         };
+        run(true);
+        auto launch = [&] { run(false); };
         auto validate = [&] {
             CUDA_SAFE(cudaMemcpy(a.observed.data(),a.y,bytes_out,cudaMemcpyDeviceToHost));
             check(std::memcmp(a.expected.data(),a.observed.data(),bytes_out)==0,"wide arithmetic");
@@ -683,11 +734,15 @@ void wide_trial(shape & a, shape * b, bool reverse, int n = 16*Tiles) {
 
 template<bool Pair>
 void wide_trials(shape & a, shape * b, bool reverse) {
-    wide_trial<2,Pair>(a,b,reverse,20);
-    wide_trial<2,Pair>(a,b,reverse,24);
-    wide_trial<2,Pair>(a,b,reverse);
-    wide_trial<3,Pair>(a,b,reverse);
-    wide_trial<4,Pair>(a,b,reverse);
+    wide_trial<8,Pair>(a,b,reverse);
+    wide_trial<12,Pair>(a,b,reverse);
+    wide_trial<16,Pair>(a,b,reverse);
+    wide_trial<20,Pair>(a,b,reverse);
+    wide_trial<24,Pair>(a,b,reverse);
+    wide_trial<28,Pair>(a,b,reverse);
+    wide_trial<32,Pair>(a,b,reverse);
+    wide_trial<48,Pair>(a,b,reverse);
+    wide_trial<64,Pair>(a,b,reverse);
 }
 
 // The narrow K/V projections split K across warps. Check that the last
@@ -739,7 +794,7 @@ void wide_sweep(measurement & runner, gguf_context * meta, std::ifstream & model
         wide_trials<false>(matrix,nullptr,reverse);
     }
     std::fprintf(stderr,"confirmed split layer=%d checked=5\n",layer);
-    std::fprintf(stderr,"confirmed wide layer=%d checked=56\n",layer);
+    std::fprintf(stderr,"confirmed wide layer=%d checked=228\n",layer);
 }
 } // namespace
 
@@ -758,6 +813,7 @@ int main(int argc,char ** argv) try {
     std::ifstream model(argv[2],std::ios::binary);
     check(meta && model.good(),"GGUF");
     measurement runner(profile,wide ? 128 : 32,M);
+    if (wide) device_limits();
     if (profile) CUDA_SAFE(cudaProfilerStart());
     for (int r=0;r<2;++r) {
         const int layer=r?41:8;
