@@ -145,6 +145,13 @@ struct server_dflash_tree {
     void render(llama_context * target, llama_context * draft, common_batch & view) {
         const auto & root = view.tokens.front();
         start = root.pos[0];
+        // The slot checks logical positions, but every alternate prefix
+        // also needs its own KV cell in this fixed, single-client context.
+        if (verify_rows > width && (start < 0 || int64_t(start) + verify_rows > llama_n_ctx(target))) {
+            proposal.result.count = 0;
+            plan = {};
+            return;
+        }
         const bool device = proposal.result.count > 0;
         if (!device || proposal.result.check) {
             const auto * scores = llama_get_embeddings_nextn(draft);
@@ -217,6 +224,16 @@ struct server_dflash_tree {
             greedy_hits = greedy_misses = greedy_us = 0;
         }
         plan = {};
+    }
+
+    // Status 1 means KV preparation failed before any rows were committed.
+    // Keep the existing aliases and round counters. The server re-renders
+    // the original linear draft, which fits in one batch of exactly width.
+    bool retry_linear(llama_context * target, int status, int32_t & n_batch) {
+        if (status != 1 || verify_rows <= width || !active()) return false;
+        release(target, false);
+        n_batch = width;
+        return true;
     }
 
     llama_token select_target(llama_context * target, common_sampler * sampler, int idx) {

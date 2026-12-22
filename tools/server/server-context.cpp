@@ -5155,6 +5155,11 @@ private:
         }
 
         if (ret != 0) {
+            if (verifier.retry_linear(ctx_tgt, ret, n_batch)) {
+                SRV_WRN("no KV space for %d verification rows, retrying the %d-row linear draft\n",
+                        verifier.verify_rows, n_batch);
+                return false;
+            }
             if (verifier.active()) verifier.release(ctx_tgt);
             {
                 std::string err;
