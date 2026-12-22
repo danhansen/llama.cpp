@@ -1178,7 +1178,14 @@ static bool sm72_verify_mat(const ggml_tensor * w, const sm72_dense_inputs * x, 
             return true;
         }
         if (sm72_verify_n8<false>(data, nullptr, x, y, blocks, m, n, stream)) return true;
-        if (sm72_wide_verify(n) == 2) {
+        // Isolate the cache hint on large complete tables. Keep activation
+        // loads, coefficients and all other matrix shapes unchanged.
+        static const bool stream_tables = ggml_cuda_env_flag("GGML_CUDA_SM72_VERIFY_STREAM");
+        constexpr int table_bytes = sizeof(uint4)*sm72_t_size<15>::words;
+        if (stream_tables && n == 16 && int64_t(m/16)*blocks*table_bytes >= (512 << 20)) {
+            sm72_tile_q4<4,5,15,1,1,0,-1,false,false,false,true><<<m/64,dim3(32,4),0,stream>>>(
+                src,data,x,y,blocks,m,n);
+        } else if (sm72_wide_verify(n) == 2) {
             sm72_verify_multi<false>(data, nullptr, x, y, blocks, m, n, stream);
         } else if (n > 16) {
             sm72_tile_q4<4,5,15,1,1,0,-1,false,false,true><<<dim3(m/64,(n+15)/16),dim3(32,4),0,stream>>>(

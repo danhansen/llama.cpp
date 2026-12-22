@@ -5,7 +5,7 @@
 // Keep the same template signature in server profiles and standalone trials.
 // Wide grids add independent 16-row query tiles along the second dimension.
 template<int Warps,int Residency,int Bits,int Convert,int Stripe,int Order,int Preload, bool ApplyGate = false,
-         bool Single = false, bool Wide = false>
+         bool Single = false, bool Wide = false, bool Streaming = false>
 static __global__ void __launch_bounds__(32*Warps,Residency) sm72_tile_q4(
         const block_q4_K * __restrict__ w, const uint4 * __restrict__ table,
         const sm72_dense_inputs * __restrict__ x, float * __restrict__ y, int blocks,int m,int n) {
@@ -43,8 +43,13 @@ static __global__ void __launch_bounds__(32*Warps,Residency) sm72_tile_q4(
             uint4 raw[step];
 #pragma unroll
             for (int t=0;t<step;++t) {
-                if (Bits&(1<<(z+t))) raw[t]=codes[(offset++)*32+lane];
-                else raw[t]=sm72_dense_words(a,b,z+t);
+                if (Bits&(1<<(z+t))) {
+                    const auto * pcode = codes+(offset++)*32+lane;
+                    if constexpr (Streaming) raw[t] = __ldcs(pcode);
+                    else raw[t] = *pcode;
+                } else {
+                    raw[t]=sm72_dense_words(a,b,z+t);
+                }
             }
 #pragma unroll
             for (int t=0;t<step;++t) {
