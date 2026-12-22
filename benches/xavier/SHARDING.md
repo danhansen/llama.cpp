@@ -57,6 +57,12 @@ Check numerical error separately. Run `GGML_CUDA_SM72_DENSE=7 build/bin/shard_pr
 
 On the nine changed linear cases, relative RMS error against the reference fell from 0.505–1.046% to 0.020–0.022%. All three already eligible half-width expansions and both oversized boundary cases were unchanged. These synthetic data do not predict accuracy on coding tasks. The default policy stays at 7.
 
+## Limit peak memory at load time
+
+For Glimmer text, set `LLAMA_LAZY_TOKEN_EMBD=1` together with `-lm dio -lzm on --no-host --no-repack`. Glimmer has a separate vocabulary output head, so it can read just the selected input rows through the existing lazy-file loader. The output weights stay on the GPU. An explicit tensor buffer override, an external data callback or disabling lazy reads takes precedence. Without the switch the reader uses the original placement.
+
+Check the server log for `tensor token_embd.weight` with `lazy read enabled` and confirm the full target was offloaded. The CPU mapping is 721.42 MiB for the Q4_K table and about 1,363 MiB for Q8_0. The mapping can still incur file faults. Track those and the kernel swap counters separately. On this unified-memory board mapping the entire Q4 model produced compressed swap traffic during startup. The selective mapping passed the no-swap check on the first 4,096-input, 64-output direct control. First access to new rows can still affect TTFT.
+
 ## What must cross a link
 
 With two equal ranks, partition 32 query heads and two KV heads into 16 and one. Partition the shared width of the up, gate and down matrices into 9,984 channels per rank. Sum partial results after attention output and after FFN down, before post-normalization. Each rank needs the complete 6,656-element residual. Replicating attention and splitting only the FFN halves this count, retaining both KV heads and the entire attention computation on each rank.

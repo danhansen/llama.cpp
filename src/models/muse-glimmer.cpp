@@ -1,5 +1,7 @@
 #include "models.h"
 
+#include <cstdlib>
+
 void llama_model_muse_glimmer::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
     ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW,    hparams.n_swa);
@@ -19,10 +21,15 @@ void llama_model_muse_glimmer::load_arch_hparams(llama_model_loader & ml) {
     }
 }
 
-void llama_model_muse_glimmer::load_arch_tensors(llama_model_loader &) {
+void llama_model_muse_glimmer::load_arch_tensors(llama_model_loader & ml) {
     LLAMA_LOAD_LOCALS;
 
-    tok_embd    = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD,  "weight"), {n_embd, n_vocab}, 0);
+    // The input table is untied. Map it separately so the remaining
+    // weights can still use direct I/O. Respect explicit tensor placement.
+    const char * lazy = std::getenv("LLAMA_LAZY_TOKEN_EMBD");
+    const bool lazy_input = lazy && std::string(lazy) == "1" && ml.lazy.mode == LLAMA_LAZY_MODE_ON &&
+                            !ml.set_tensor_data && (!ml.tensor_buft_overrides || !ml.tensor_buft_overrides->pattern);
+    tok_embd    = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD,  "weight"), {n_embd, n_vocab}, lazy_input ? TENSOR_READ_LAZY : 0);
     output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
     output      = create_tensor(tn(LLM_TENSOR_OUTPUT,      "weight"), {n_embd, n_vocab}, 0);
 
