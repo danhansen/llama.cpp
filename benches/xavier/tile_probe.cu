@@ -690,7 +690,42 @@ void wide_trials(shape & a, shape * b, bool reverse) {
     wide_trial<4,Pair>(a,b,reverse);
 }
 
+// The narrow K/V projections split K across warps. Check that the last
+// few columns are retired exactly once with no writes past the logical end.
+void wide_split_check(shape & a) {
+    const int m = a.m, nb = a.nb;
+    const size_t scratch = nb*256*sizeof(float);
+    check(m <= 256 && nb >= 13 && nb <= 32, "split dimensions");
+    for (int n : {20, 24, 32, 48, 64}) {
+        const int tiles = (n+15)/16;
+        const size_t bytes = size_t(m)*tiles*16*sizeof(float);
+        init_vector<<<(a.k*n+255)/256,256>>>(static_cast<float *>(a.r.b),a.k*n,a.k);
+        sm72_dense_pack<32><<<dim3(nb,tiles*4),dim3(32,4)>>>(static_cast<const float4 *>(a.r.b),a.act,nb,n);
+        CUDA_SAFE(cudaMemset(a.ref,0xff,bytes));
+        CUDA_SAFE(cudaMemset(a.y,0xff,bytes));
+        for (int t = 0; t < tiles; ++t) {
+            sm72_split_q4<13,2,1><<<m/16,dim3(32,13),scratch>>>(
+                a.table,a.act+t*nb,a.ref+t*16*m,nb,m,std::min(n-t*16,16));
+        }
+        sm72_split_q4<13,2,1,false,true><<<dim3(m/16,tiles),dim3(32,13),scratch>>>(
+            a.table,a.act,a.y,nb,m,n);
+        CUDA_SAFE(cudaGetLastError());
+        a.expected.resize(bytes/sizeof(float));
+        a.observed.resize(a.expected.size());
+        CUDA_SAFE(cudaMemcpy(a.expected.data(),a.ref,bytes,cudaMemcpyDeviceToHost));
+        CUDA_SAFE(cudaMemcpy(a.observed.data(),a.y,bytes,cudaMemcpyDeviceToHost));
+        check(std::all_of(a.expected.begin(),a.expected.begin()+n*m,[](float v){return std::isfinite(v);}),
+              "split reference");
+        check(std::memcmp(a.expected.data(),a.observed.data(),bytes)==0,"split arithmetic or tail");
+    }
+}
+
 void wide_sweep(measurement & runner, gguf_context * meta, std::ifstream & model, int layer, bool reverse) {
+    {
+        shape kv(runner,meta,model,layer,reverse ? "attn_v" : "attn_k",reverse);
+        kv.prepare<15,1,0>("kv",false);
+        wide_split_check(kv);
+    }
     {
         shape up(runner,meta,model,layer,"ffn_up",reverse);
         up.prepare<15,1,0>("up",false);
@@ -703,6 +738,7 @@ void wide_sweep(measurement & runner, gguf_context * meta, std::ifstream & model
         matrix.prepare<15,1,0>(name,false);
         wide_trials<false>(matrix,nullptr,reverse);
     }
+    std::fprintf(stderr,"confirmed split layer=%d checked=5\n",layer);
     std::fprintf(stderr,"confirmed wide layer=%d checked=56\n",layer);
 }
 } // namespace
