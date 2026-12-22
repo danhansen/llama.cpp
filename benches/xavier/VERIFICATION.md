@@ -183,7 +183,11 @@ export GGML_CUDA_SM72_VERIFY_SPLIT_K=1 GGML_CUDA_SM72_VERIFY_PAIR=1 GGML_CUDA_SM
 
 This adds 12 cases with a separate immutable weights buffer and 4,964,352 saved FP32 samples per mode. Each pass records a 256-output direct projection, a 512-output projection through a reshape, a 512-output SwiGLU result, the residual and the final activation. Check for `sm72_split_q4`, `sm72_tile_q4` and `sm72_pair_q4` in the 16-row trace. Keep the resident settings fixed when comparing modes so a fallback or different projection schedule cannot obscure a packing error.
 
+On Xavier the resident fixture produced the same SHA-256 digest in every mode, `f5547b7c14d7a94fc5aa782027caca4491333a1f04b9b202210813ed4ff15707`. Each trace contained 24 launches each of `sm72_split_q4`, `sm72_tile_q4` and `sm72_pair_q4`, plus 48 of `sm72_dense_imma`. In mode order 0 through 3 the paired normalization counts were 0, 9, 9 and 9. Standalone pack counts were 120, 120, 102 and 93. These counts establish dispatch for this fixture. Measure elapsed time independently.
+
 ## Reading a verification trace
+
+The projection report below infers the input dimension from a standalone pack immediately before the projection or the up and gate pair. For `GGML_CUDA_SM72_VERIFY_RMS=2` or `3`, count symbols directly in the Nsight trace. Reuse or fusion removes the separate producer, so the report can reject those traces with `missing producer in range`.
 
 Capture an NVTX range around generation with CUDA graph node tracing. Export it as a SQLite file with Nsight Systems. Keep the range and database from the same replay.
 
