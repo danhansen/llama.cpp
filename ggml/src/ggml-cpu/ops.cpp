@@ -12480,26 +12480,34 @@ static void ggml_compute_grouped_conv_2(const ggml_compute_params * params, ggml
 
 typedef void (*ggml_internal_op_fun)(const ggml_compute_params * params, ggml_tensor * dst);
 
-static const struct {
-    const char         * id;
+struct ggml_cpu_internal_op {
+    const char *         id;
     ggml_internal_op_fun fun;
-} ggml_internal_ops[] = {
-    { "ggml_internal_saxpy",      ggml_compute_forward_internal_saxpy },
-    { "ggml_internal_grouped_conv_2", ggml_compute_grouped_conv_2 },
-    { "ggml_internal_top_k_rows", ggml_compute_forward_top_k_rows     },
+    bool (*supported)(const ggml_tensor * op) = nullptr;
 };
 
-static ggml_internal_op_fun ggml_internal_op_find(const char * id) {
+static const ggml_cpu_internal_op ggml_internal_ops[] = {
+    { "ggml_internal_saxpy",          ggml_compute_forward_internal_saxpy },
+    { "ggml_internal_grouped_conv_2", ggml_compute_grouped_conv_2, ggml_grouped_conv_2_supported },
+    { "ggml_internal_top_k_rows",     ggml_compute_forward_top_k_rows },
+};
+
+static const ggml_cpu_internal_op * ggml_internal_op_find(const char * id) {
     for (const auto & op : ggml_internal_ops) {
         if (strcmp(op.id, id) == 0) {
-            return op.fun;
+            return &op;
         }
     }
     return nullptr;
 }
 
-bool ggml_cpu_internal_op_supported(const char * id) {
-    return ggml_internal_op_find(id) != nullptr;
+bool ggml_cpu_custom_op_supported(const ggml_tensor * op) {
+    const char * id = ggml_internal_op_id(op);
+    if (!id) {
+        return true; // user-supplied CPU callback
+    }
+    const auto * impl = ggml_internal_op_find(id);
+    return impl && (!impl->supported || impl->supported(op));
 }
 
 // ggml_compute_forward_custom
@@ -12513,11 +12521,11 @@ void ggml_compute_forward_custom(
 
     if (p.fun == NULL) {
         const char * id = (const char *) p.userdata;
-        const ggml_internal_op_fun fun = ggml_internal_op_find(id);
-        if (fun == nullptr) {
+        const auto * impl = ggml_internal_op_find(id);
+        if (!impl) {
             GGML_ABORT("%s: unknown internal op '%s'", __func__, id);
         }
-        fun(params, dst);
+        impl->fun(params, dst);
         return;
     }
 

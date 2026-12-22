@@ -12,7 +12,9 @@ static inline bool ggml_grouped_conv_2_supported(const ggml_tensor * op) {
     const auto * delta = op->src[1];
     const auto * base = op->src[2];
     const int block = op->op_params[GGML_INTERNAL_OP_PARAMS];
-    if (!x || !delta || !base || op->src[3] || block <= 0 ||
+    // A custom_inplace output would overwrite x while other workers
+    // still need the preceding token in the same convolution block.
+    if (!x || !delta || !base || op->src[3] || op->view_src || block <= 0 ||
             x->type != GGML_TYPE_F32 || delta->type != GGML_TYPE_F32 ||
             base->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32 ||
             !ggml_is_contiguous(x) || !ggml_is_contiguous(base) || !ggml_is_contiguous(op) ||

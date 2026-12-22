@@ -23,15 +23,24 @@ static int check(ggml_backend_t backend, int channels, int groups, int block, in
     auto * b = ggml_view_2d(ctx, base, channels, 2, base->nb[1], side*base->nb[2]);
     auto * d = ggml_view_3d(ctx, delta, groups, 2, tokens, delta->nb[1], delta->nb[3], side*delta->nb[2]);
     ggml_tensor * args[] = { x, d, b };
+    auto * id = const_cast<char *>("ggml_internal_grouped_conv_2");
     auto * out = ggml_custom_4d(ctx, GGML_TYPE_F32, channels, tokens, 1, 1, args, 3, nullptr,
-            GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_grouped_conv_2"));
-    GGML_ASSERT(!ggml_grouped_conv_2_supported(out));
+            GGML_N_TASKS_MAX, id);
+    auto rejected = [&](const ggml_tensor * op) {
+        GGML_ASSERT(!ggml_grouped_conv_2_supported(op));
+        GGML_ASSERT(!ggml_backend_supports_op(backend, op));
+    };
+    rejected(out);
     out->op_params[GGML_INTERNAL_OP_PARAMS] = tokens+1;
-    GGML_ASSERT(!ggml_grouped_conv_2_supported(out));
+    rejected(out);
     out->op_params[GGML_INTERNAL_OP_PARAMS] = block;
     d->nb[2] = d->nb[1];
-    GGML_ASSERT(!ggml_grouped_conv_2_supported(out));
+    rejected(out);
     d->nb[2] = delta->nb[3];
+    // A preceding input row remains live while the next token is evaluated.
+    auto * alias = ggml_custom_inplace(ctx, x, args+1, 2, nullptr, GGML_N_TASKS_MAX, id);
+    alias->op_params[GGML_INTERNAL_OP_PARAMS] = block;
+    rejected(alias);
     GGML_ASSERT(ggml_grouped_conv_2_supported(out));
     GGML_ASSERT(ggml_backend_supports_op(backend, out));
     auto * graph = ggml_new_graph(ctx);
