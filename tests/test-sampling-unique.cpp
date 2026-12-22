@@ -76,6 +76,7 @@ static void test_compact_retry(llama_context * ctx) {
     GGML_ASSERT(!llama_get_embeddings_nextn(ctx));
     server_dflash_tree verifier{};
     verifier.width = 3;
+    verifier.verify_rows = verifier.width;
     verifier.top_k = 8;
     verifier.stride = 72;
     verifier.vocab = 64;
@@ -370,6 +371,23 @@ static void test_draft_table() {
     reject([](auto & v) { v.tree[3].candidate = v.k; });
     reject([](auto & v) { v.leaves = 1; });
     reject([](auto & v) { v.anchor = 4; });
+    reject([](auto & v) { v.budget = 3; });
+    reject([](auto & v) { v.budget = 65; });
+
+    // The fifth query belongs to position three. There is no fifth
+    // position to read from the original batch or the linear proposal.
+    auto e = d;
+    e.budget = e.count = 5;
+    e.tree[4] = {7, 3, 3, 0, 0, 1, -1};
+    GGML_ASSERT(e.valid());
+    e.check = false;
+    pending.budget = 5;
+    pending.result = e;
+    const auto wide = pending.take(view, nullptr);
+    GGML_ASSERT(wide.rows.size() == 5 && wide.child(3,7) == 4);
+    e.budget = 6;
+    e.tree[5] = {8, 4, 4, 0, 0, 1, -1};
+    GGML_ASSERT(!e.valid());
 }
 
 static void test_path() {

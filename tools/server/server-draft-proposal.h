@@ -11,6 +11,7 @@
 struct server_draft_proposal {
     llama_draft_proposal result{};
     int mode = 0;
+    int budget = 0;
     int attempted = 0;
     int submitted = 0;
     int completed = 0;
@@ -29,6 +30,7 @@ struct server_draft_proposal {
             return nullptr;
         }
         result.rows = width;
+        result.budget = budget;
         result.k = k;
         result.leaves = leaves;
         result.vocab = vocab;
@@ -50,16 +52,19 @@ struct server_draft_proposal {
         }
         const int count = result.count;
         result.count = 0;
-        if (count < 2 || count > result.limit || count != result.rows || count != batch.size() || !result.submitted ||
+        if (result.rows < 2 || result.rows > result.limit || count < result.rows || count > result.max_nodes ||
+                count != result.nodes() || result.rows != batch.size() || !result.submitted ||
                 result.check != bool(reference) || (reference && int(reference->rows.size()) != count)) {
             throw std::runtime_error("inconsistent DFlash2 device proposal");
         }
         plan.rows.reserve(count);
         for (int i = 0; i < count; ++i) {
             const auto & src = result.tree[i];
-            const auto & token = batch.tokens[i];
-            if (token.id != src.linear || token.pos[0] != int64_t(result.start)+i) {
-                throw std::runtime_error("stale DFlash2 device proposal");
+            if (i < result.rows) {
+                const auto & token = batch.tokens[i];
+                if (token.id != src.linear || token.pos[0] != int64_t(result.start)+i) {
+                    throw std::runtime_error("stale DFlash2 device proposal");
+                }
             }
             if (reference) {
                 const auto & ref = reference->rows[i];

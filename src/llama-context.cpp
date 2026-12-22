@@ -2574,6 +2574,12 @@ static bool llama_queue_draft(const llama_draft_proposal & draft, ggml_backend_t
     }
     auto dev = ggml_backend_get_device(backend);
     auto reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    if (draft.nodes() > draft.rows) {
+        auto wide = reg ? reinterpret_cast<ggml_backend_draft_tree_v2_t>(
+                ggml_backend_reg_get_proc_address(reg, "ggml_backend_draft_tree_v2")) : nullptr;
+        return wide && wide(backend, lattice, draft.k, draft.anchor, draft.vocab,
+                            draft.leaves, draft.temperature, draft.bias, draft.nodes(), host_rows);
+    }
     auto submit = reg ? reinterpret_cast<ggml_backend_draft_tree_t>(
             ggml_backend_reg_get_proc_address(reg, "ggml_backend_draft_tree_v1")) : nullptr;
     return submit && submit(backend, lattice, draft.k, draft.anchor, draft.vocab,
@@ -3008,6 +3014,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp, llama_greedy_path *
 
                 GGML_ASSERT((offset + n_rows)*n_embd <= (int64_t) embd_nextn.size);
                 if (draft && !masked && !has_samplers && !cparams.cb_eval && offset == 0 &&
+                        size_t(draft->nodes()) <= embd_nextn.size/7 &&
                         n_rows == n_tokens_all && llama_queue_draft(*draft, backend_h, t_h_nextn, model,
                                                                    ubatch, embd_nextn_out)) {
                     draft_backend = backend_h;
@@ -3119,9 +3126,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp, llama_greedy_path *
         synchronize();
         static_assert(sizeof(llama_draft_proposal::node) == 7*sizeof(int32_t));
         draft->submitted = true;
-        std::memcpy(draft->tree, embd_nextn.data, draft->rows*sizeof(llama_draft_proposal::node));
+        std::memcpy(draft->tree, embd_nextn.data, draft->nodes()*sizeof(llama_draft_proposal::node));
         if (draft->valid()) {
-            draft->count = draft->rows;
+            draft->count = draft->nodes();
         }
         if (!draft->count || draft->check) {
             ggml_backend_tensor_get_async(draft_backend, draft_lattice, embd_nextn.data, 0, ggml_nbytes(draft_lattice));
@@ -3170,7 +3177,7 @@ int32_t llama_decode_greedy_path_v2(llama_context * ctx, const llama_batch_ext *
     return ctx->decode(*batch, path);
 }
 
-int32_t llama_decode_draft_proposal(llama_context * ctx, const llama_batch_ext * batch, llama_draft_proposal * draft) {
+int32_t llama_decode_draft_proposal_v2(llama_context * ctx, const llama_batch_ext * batch, llama_draft_proposal * draft) {
     if (!ctx || !batch || !draft) {
         return -1;
     }

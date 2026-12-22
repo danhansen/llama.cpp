@@ -5034,7 +5034,7 @@ static bool ggml_cuda_f32_rows(const ggml_tensor * t, int device, int64_t rows) 
 // traversal. Both temporary buffers are reused in stream order.
 template<int K>
 static void ggml_cuda_draft_choices(ggml_backend_cuda_context & ctx, const float * scores, int stride, int rows,
-        int anchor, int vocab, int leaves, double temperature, double bias, sm72_proposal::row * tree) {
+        int anchor, int vocab, int leaves, double temperature, double bias, int budget, sm72_proposal::row * tree) {
     using namespace sm72_proposal;
     const int count = (rows - 1)*K;
     const auto stream = ctx.stream();
@@ -5043,15 +5043,19 @@ static void ggml_cuda_draft_choices(ggml_backend_cuda_context & ctx, const float
     proposal_prepare<K><<<(count*K + 127)/128, 128, 0, stream>>>(
             scores, stride, rows, vocab, temperature, choices.ptr, norms.ptr);
     CUDA_CHECK(cudaGetLastError());
-    proposal_walk<K><<<1, 32, 0, stream>>>(choices.ptr, norms.ptr, rows, anchor, leaves, bias, tree);
+    if (budget == rows) {
+        proposal_walk<K><<<1, 32, 0, stream>>>(choices.ptr, norms.ptr, rows, anchor, leaves, bias, tree);
+    } else {
+        proposal_wide<K><<<1, 32, 0, stream>>>(choices.ptr, norms.ptr, rows, anchor, leaves, bias, budget, tree);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
-static bool ggml_cuda_draft_tree(ggml_backend_t backend, const ggml_tensor * lattice, int32_t k,
-        int32_t anchor, int32_t vocab, int32_t leaves, double temperature, double bias, void * host_rows) {
+static bool ggml_cuda_draft_tree_v2(ggml_backend_t backend, const ggml_tensor * lattice, int32_t k,
+        int32_t anchor, int32_t vocab, int32_t leaves, double temperature, double bias, int32_t budget, void * host_rows) {
     if (!backend || !ggml_backend_is_cuda(backend) || !lattice || !host_rows ||
             (k != 8 && k != 16) || lattice->ne[0] < k*(k+1) ||
-            lattice->ne[1] < 2 || lattice->ne[1] > 16 ||
+            lattice->ne[1] < 2 || lattice->ne[1] > 16 || budget < lattice->ne[1] || budget > 64 ||
             vocab < k || vocab > (1 << 24) || anchor < 0 || anchor >= vocab ||
             leaves < 1 || leaves > 16 || !(temperature >= 0.05 && temperature <= 10) ||
             !(bias >= -2 && bias <= 2)) {
@@ -5074,12 +5078,19 @@ static bool ggml_cuda_draft_tree(ggml_backend_t backend, const ggml_tensor * lat
     const int stride = int(lattice->ne[0]);
     const int rows = int(lattice->ne[1]);
     const float * scores = static_cast<const float *>(lattice->data);
-    ggml_cuda_pool_alloc<row> tree(ctx.pool(), rows);
+    ggml_cuda_pool_alloc<row> tree(ctx.pool(), budget);
     const auto launch = k == 16 ? ggml_cuda_draft_choices<16> : ggml_cuda_draft_choices<8>;
-    launch(ctx, scores, stride, rows, anchor, vocab, leaves, temperature, bias, tree.ptr);
+    launch(ctx, scores, stride, rows, anchor, vocab, leaves, temperature, bias, budget, tree.ptr);
     static_assert(sizeof(row) == 7*sizeof(int32_t));
-    CUDA_CHECK(cudaMemcpyAsync(host_rows, tree.ptr, rows*sizeof(row), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaMemcpyAsync(host_rows, tree.ptr, budget*sizeof(row), cudaMemcpyDeviceToHost, stream));
     return true;
+}
+static_assert(std::is_same_v<decltype(&ggml_cuda_draft_tree_v2), ggml_backend_draft_tree_v2_t>);
+
+static bool ggml_cuda_draft_tree(ggml_backend_t backend, const ggml_tensor * lattice, int32_t k,
+        int32_t anchor, int32_t vocab, int32_t leaves, double temperature, double bias, void * host_rows) {
+    return lattice && ggml_cuda_draft_tree_v2(backend, lattice, k, anchor, vocab, leaves, temperature, bias,
+                                              int32_t(lattice->ne[1]), host_rows);
 }
 static_assert(std::is_same_v<decltype(&ggml_cuda_draft_tree), ggml_backend_draft_tree_t>);
 
@@ -5227,6 +5238,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
 #if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     if (strcmp(name, "ggml_backend_draft_tree_v1") == 0) {
         return (void *) ggml_cuda_draft_tree;
+    }
+    if (strcmp(name, "ggml_backend_draft_tree_v2") == 0) {
+        return (void *) ggml_cuda_draft_tree_v2;
     }
     if (strcmp(name, "ggml_backend_greedy_cap_v1") == 0) {
         // Advertising this procedure changes the shape of the output

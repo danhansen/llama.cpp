@@ -265,6 +265,81 @@ static __global__ void proposal_walk(const transition * choices, const normalize
     walk<K,false>(choices, norms, nullptr, nullptr, rows, anchor, limit, 1.0, bias, output);
 }
 
+// Two banks of 32 parents. Each half-warp refreshes one distribution,
+// the new node or the previous winner. Depth is bounded by the lattice,
+// independently of the number of prefixes in the queue.
+template<int K>
+static __global__ void proposal_wide(const transition * choices, const normalizer * norms, int rows, int anchor,
+                                    int limit, double bias, int budget, row * output) {
+    constexpr int capacity = 64;
+    __shared__ row nodes[capacity];
+    __shared__ double prefix[capacity];
+    __shared__ unsigned used[capacity];
+    const int lane = threadIdx.x, slot = lane & 15;
+    winner pending[2] = {{empty,0}, {empty,0}};
+    used[lane] = used[lane+32] = 0;
+    if (!lane) {
+        nodes[0] = {anchor,-1,0,0,0,0,anchor};
+        prefix[0] = 0;
+    }
+    __syncwarp();
+    int leaves = 1, last = -1, linear = 0;
+    bool valid = true;
+    for (int i = 0; i < budget-1; ++i) {
+        const int parent = lane < 16 ? i : max(last,0);
+        const int depth = nodes[parent].depth;
+        const bool live = depth+1 < rows && (lane < 16 || last >= 0);
+        const int set = live ? depth*K + nodes[parent].candidate : 0;
+        const auto norm = norms[set];
+        const auto t = choices[set*K + slot%K];
+        const auto chain = norms[i+1 < rows ? i*K + linear : 0];
+        if (__any_sync(full, (live && norm.token < 0) || (i+1 < rows && chain.token < 0))) {
+            valid = false;
+            break;
+        }
+        linear = chain.greedy;
+        const bool available = live && slot < K && !(used[parent] & (1u << slot)) && (limit > 1 || !t.rank);
+        const auto offer = best<16>({available ? prefix[parent] + t.delta - norm.log_sum + bias : empty, slot});
+        const winner fresh{__shfl_sync(full, offer.score, 0), i*K + __shfl_sync(full, offer.index, 0)};
+        const winner prior{__shfl_sync(full, offer.score,16), last*K + __shfl_sync(full, offer.index,16)};
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int r = lane + h*32;
+            if (r == i)    pending[h] = fresh;
+            if (r == last) pending[h] = prior;
+            if (used[r] && leaves >= limit) pending[h].score = empty;
+        }
+        const auto next = best(pending[1].score > pending[0].score ? pending[1] : pending[0]);
+        if (next.score == empty) {
+            // A finite lattice with a leaf cap can run out of children.
+            // Request the ordinary lattice fallback, never use stale rows.
+            valid = false;
+            break;
+        }
+        last = next.index / K;
+        const int index = next.index % K;
+        leaves += used[last] != 0;
+        __syncwarp();
+        if (!lane) {
+            const int which = nodes[last].depth*K + nodes[last].candidate;
+            const auto pick = choices[which*K+index];
+            used[last] |= 1u << index;
+            nodes[i+1] = {pick.id, last, nodes[last].depth+1, index, pick.rank, 0, i+1 < rows ? chain.token : anchor};
+            prefix[i+1] = next.score;
+        }
+        __syncwarp();
+    }
+    if (!lane && valid) {
+        int bit = 0;
+        for (int i = budget-1; i > 0; --i) {
+            if (!nodes[i].mask) nodes[i].mask = 1 << bit++;
+            nodes[nodes[i].parent].mask |= nodes[i].mask;
+        }
+    }
+    __syncwarp();
+    for (int i = lane; i < budget; i += 32) output[i] = valid ? nodes[i] : row{};
+}
+
 template<int K>
 static __global__ void proposal_shared(const float * lattice, int stride, const summary * sums, int rows,
                                         int anchor, int limit, double temperature, double bias, row * output) {

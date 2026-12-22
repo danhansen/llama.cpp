@@ -106,8 +106,7 @@ struct server_dflash_tree {
         if (verify_rows > dflash_tree::row_bound(width, leaves)) {
             throw std::invalid_argument("LLAMA_DFLASH_TREE is too small for LLAMA_DFLASH_VERIFY_ROWS");
         }
-        // The original device proposal produces one row per draft position.
-        if (verify_rows != width) proposal.mode = 0;
+        proposal.budget = verify_rows;
         temperature = option("LLAMA_DFLASH_TREE_TEMP", 1.0, 0.05, 10.0);
         bias = option("LLAMA_DFLASH_TREE_BIAS", 0.0, -2.0, 2.0);
     }

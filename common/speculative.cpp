@@ -1773,7 +1773,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 proposal->rows != batch.size() || proposal->k != selector_top_k)) {
             proposal = nullptr;
         }
-        const int ret = proposal ? llama_decode_draft_proposal(ctx_dft, batch.get(), proposal) :
+        const int ret = proposal ? llama_decode_draft_proposal_v2(ctx_dft, batch.get(), proposal) :
                                    llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
         if (ret != 0) {
             LOG_WRN("%s: llama_process returned %d\n", __func__, ret);

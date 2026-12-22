@@ -292,6 +292,12 @@ extern "C" {
     // backend completion. The device lattice is never overwritten.
     typedef bool (*ggml_backend_draft_tree_t)(ggml_backend_t backend, const struct ggml_tensor * lattice,
             int32_t k, int32_t anchor, int32_t vocab, int32_t leaves, double temperature, double bias, void * host_rows);
+    // Optional "ggml_backend_draft_tree_v2". Same lattice, independent
+    // output budget. Supply 7*budget int32s. Only the first lattice->ne[1]
+    // rows describe the ordinary linear draft in the final column.
+    typedef bool (*ggml_backend_draft_tree_v2_t)(ggml_backend_t backend, const struct ggml_tensor * lattice,
+            int32_t k, int32_t anchor, int32_t vocab, int32_t leaves, double temperature, double bias,
+            int32_t budget, void * host_rows);
     // Set the abort callback for the backend
     typedef void                         (*ggml_backend_set_abort_callback_t)(ggml_backend_t backend, ggml_abort_callback abort_callback, void * abort_callback_data);
     // Get a list of feature flags supported by the backend (returns a NULL-terminated array)
