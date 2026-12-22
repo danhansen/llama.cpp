@@ -1089,6 +1089,7 @@ static __global__ void __launch_bounds__(128, Residency) sm72_resident_batch(
 }
 
 #include "sm72-verify.cuh"
+#include "sm72-verify-n8.cuh"
 
 void sm72_verify_prepare(const ggml_tensor * w, uint4 * dst, int * status, bool packed, cudaStream_t stream) {
     const int blocks=int(w->ne[0]/256), m=int(w->ne[1]);
@@ -1104,6 +1105,36 @@ void sm72_verify_prepare(const ggml_tensor * w, uint4 * dst, int * status, bool 
 bool sm72_direct_imma(int64_t rows) {
     static const bool enabled = ggml_cuda_env_flag("GGML_CUDA_SM72_DIRECT_IMMA");
     return enabled && rows == 1;
+}
+
+// Issue exactly the number of 8-column WMMA fragments needed by n. Keep
+// small split-K projections and tables without resident coefficient data
+// on their original paths. The packer zeroes any remaining half-fragment.
+template<bool Pair>
+static bool sm72_verify_n8(const uint4 * a, const uint4 * b, const sm72_dense_inputs * x, float * y,
+                           int blocks, int m, int n, cudaStream_t stream) {
+    static const bool enabled = ggml_cuda_env_flag("GGML_CUDA_SM72_VERIFY_N8");
+    if (!enabled || m%64) return false;
+    // The full 16x16 fragment won at 12 and 16 columns. At 8 and 32
+    // columns only the larger single projections benefited. At 20 and
+    // 24 the three-fragment schedule avoids computing a fourth fragment.
+    constexpr int bytes_per_channel = sizeof(uint4)*sm72_t_size<15>::words/16;
+    const bool large = int64_t(m)*blocks*bytes_per_channel >= (32 << 20);
+    constexpr int channels = Pair ? 32 : 64;
+    if (n == 8 && !Pair && large) {
+        sm72_n8_q4<1,false,2,16><<<m/64,dim3(32,2),0,stream>>>(a,b,x,y,blocks,m,n);
+    } else if (n == 20 || n == 24) {
+        if (!Pair && large && m%128 == 0) {
+            sm72_n8_q4<3,false,4,12><<<m/128,dim3(32,4),0,stream>>>(a,b,x,y,blocks,m,n);
+        } else {
+            sm72_n8_q4<3,Pair,2,12><<<m/channels,dim3(32,2),0,stream>>>(a,b,x,y,blocks,m,n);
+        }
+    } else if ((n == 28 || n == 32) && (Pair || large)) {
+        sm72_n8_q4<4,Pair,2,8><<<m/channels,dim3(32,2),0,stream>>>(a,b,x,y,blocks,m,n);
+    } else {
+        return false;
+    }
+    return true;
 }
 
 template<bool Pair>
@@ -1136,6 +1167,7 @@ static bool sm72_verify_mat(const ggml_tensor * w, const sm72_dense_inputs * x, 
                 data, x, y, blocks, m, n);
             return true;
         }
+        if (sm72_verify_n8<false>(data, nullptr, x, y, blocks, m, n, stream)) return true;
         if (sm72_wide_verify(n) == 2) {
             sm72_verify_multi<false>(data, nullptr, x, y, blocks, m, n, stream);
         } else if (n > 16) {
@@ -2421,6 +2453,11 @@ bool sm72_verify_pair(ggml_backend_cuda_context & ctx, const ggml_tensor * up,
     ggml_cuda_pool_alloc<sm72_dense_inputs> packed(ctx.pool(), blocks*tiles);
     sm72_dense_pack<32><<<dim3(blocks, 4*tiles), dim3(32, 4), 0, stream>>>(
         static_cast<const float4 *>(x->data), packed.get(), blocks, n);
+    if (paired && sm72_verify_n8<true>(static_cast<const uint4 *>(a->data), static_cast<const uint4 *>(b->data),
+                                      packed.get(), dst, blocks, m, n, stream)) {
+        CUDA_CHECK(cudaGetLastError());
+        return true;
+    }
     if (sm72_wide_verify(n) == 2) {
         sm72_verify_multi<true>(static_cast<const uint4 *>(a->data), static_cast<const uint4 *>(b->data),
                                 packed.get(), dst, blocks, m, n, stream);

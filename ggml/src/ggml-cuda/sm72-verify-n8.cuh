@@ -30,7 +30,7 @@ static __device__ __forceinline__ void sm72_eight_group(
 }
 #endif
 
-template<int Groups, bool Pair, int Warps, int MinWarps = Groups == 1 ? 20 : Groups == 2 ? 16 : Groups == 3 ? 12 : 8>
+template<int Groups, bool Pair, int Warps, int MinWarps>
 static __global__ void __launch_bounds__(32*Warps, MinWarps/Warps) sm72_n8_q4(
         const uint4 * __restrict__ a, const uint4 * __restrict__ b,
         const sm72_dense_inputs * __restrict__ x, float * __restrict__ y, int blocks, int m, int n) {
