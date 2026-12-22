@@ -2,6 +2,8 @@
 
 Use **16 target rows** for the standard Glimmer 1.5 text configuration. The extra shapes in this branch are experiments. They are disabled in the ordinary [Balanced launcher](MUSE.md#local-inference). The [interactive comparison](https://danhansen.github.io/agent-dashboard-pages/projects/xavier-sm72/glimmer_verification.html) reports warmed requests at fixed lengths with no prompt reuse.
 
+See [the Glimmer engine survey](GLIMMER_ENGINES.md) for implementation comparisons, [the INT4 conversion check](INT4_CHECK.md) for trained weight samples, and [the sharding study](SHARDING.md) for the Q8_0 control.
+
 ## What a row buys
 
 The draft runs once for a block of 16 positions. One input is the anchor. Up to 15 new draft positions can follow. Each predecessor has its own distribution over the next token. A queue grows probable prefixes, subject to a leaf limit. Each retained prefix costs a row in the target. Target attention can see the common history and the ancestors of the row, so all of those prefixes can be checked together.
