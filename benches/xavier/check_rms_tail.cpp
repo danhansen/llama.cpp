@@ -54,26 +54,36 @@ int column(int row, int pass, int index, int k) {
     return (row+pass+51*index)%k;
 }
 
-enum class fixture { rms, gate, compact_gate, verify };
+enum class fixture { rms, gate, compact_gate, verify, verify_resident };
 
 size_t exercise(ggml_backend_t gpu, ggml_backend_t cpu, FILE * out, int k, int n, bool pair, bool mixed,
                 fixture mode = fixture::rms) {
     const bool sigmoid = mode == fixture::gate || mode == fixture::compact_gate;
-    constexpr int width = 256;
+    const bool resident = mode == fixture::verify_resident;
     check(n >= 6 && k > 65*6*6, "correction fixture extent");
     auto * data = ggml_init({1<<20, nullptr, true});
     auto * ctx  = ggml_init({4<<20, nullptr, true});
-    check(data && ctx, "context");
+    auto * constants = resident ? ggml_init({1<<20, nullptr, true}) : data;
+    check(data && ctx && constants, "context");
     auto * x = ggml_new_tensor_2d(data, GGML_TYPE_F32, k, n);
     auto * gain = ggml_new_tensor_1d(data, GGML_TYPE_F32, k);
     auto * post = ggml_new_tensor_1d(data, GGML_TYPE_F32, k);
     auto * skip = ggml_new_tensor_2d(data, GGML_TYPE_F32, k, n);
     ggml_tensor * w[4];
-    for (auto & matrix : w) {
-        matrix = ggml_new_tensor_2d(data, GGML_TYPE_Q4_K, k, width);
+    for (int i = 0; i < 4; ++i) {
+        // A narrow split-K projection, a full tile through the view,
+        // and two full tables consumed by the paired SwiGLU kernel.
+        const int width = resident && i != 0 ? 512 : 256;
+        w[i] = ggml_new_tensor_2d(constants, GGML_TYPE_Q4_K, k, width);
     }
     auto * buf = ggml_backend_alloc_ctx_tensors(data, gpu);
     check(buf, "CUDA input buffer");
+    // Only the immutable matrices may be repacked in place.
+    auto * wb = resident ? ggml_backend_alloc_ctx_tensors(constants, gpu) : nullptr;
+    if (resident) {
+        check(wb, "CUDA weight buffer");
+        ggml_backend_buffer_set_usage(wb, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    }
     uint32_t seed = 31971;
     for (auto * matrix : w) {
         weights(matrix, seed);
@@ -117,6 +127,7 @@ size_t exercise(ggml_backend_t gpu, ggml_backend_t cpu, FILE * out, int k, int n
         ggml_set_output(act);
     } else {
         act = ggml_mul(ctx, ggml_rms_norm(ctx, src, 1e-6f), gain);
+        if (resident) ggml_set_output(act);
     }
     auto * retained = sigmoid ? act : pair ? src : nullptr;
     // Exercise both a full, zero-offset view and the original tensor.
@@ -159,6 +170,16 @@ size_t exercise(ggml_backend_t gpu, ggml_backend_t cpu, FILE * out, int k, int n
               "expected one corrected gate view");
     }
 
+    // Read retained intermediates after every projection, keeping the
+    // original output order for the fixed-width fixtures.
+    if (retained) outputs.push_back(retained);
+    if (resident) outputs.push_back(act);
+    std::vector<size_t> offsets{0};
+    for (auto * y : outputs) {
+        check(y->type == GGML_TYPE_F32 && ggml_is_contiguous(y), "expected contiguous FP32 output");
+        offsets.push_back(offsets.back()+ggml_nelements(y));
+    }
+
     size_t count = 0;
     std::vector<float> previous;
     for (int pass = 0; pass < 3; ++pass) {
@@ -180,27 +201,18 @@ size_t exercise(ggml_backend_t gpu, ggml_backend_t cpu, FILE * out, int k, int n
             ggml_backend_tensor_set(x, inputs.data(), 0, ggml_nbytes(x));
         }
         check(ggml_backend_sched_graph_compute(sched,graph)==GGML_STATUS_SUCCESS, "graph compute");
-        const size_t count_out = outputs.size()*n*width;
-        std::vector<float> current(count_out + (retained ? size_t(n)*k : 0));
-        if (retained) {
-            ggml_backend_tensor_get(retained, current.data()+count_out, 0, ggml_nbytes(retained));
-        }
+        std::vector<float> current(offsets.back());
         for (size_t j = 0; j < outputs.size(); ++j) {
             auto * y = outputs[j];
-            ggml_backend_tensor_get(y, current.data()+j*n*width, 0, ggml_nbytes(y));
+            ggml_backend_tensor_get(y, current.data()+offsets[j], 0, ggml_nbytes(y));
         }
         check(std::all_of(current.begin(), current.end(), [](float v) { return std::isfinite(v); }), "nonfinite output");
         if (pass == 1) {
             // A fresh residual or a single working projection must not
             // hide stale results from a differently encoded reader.
             for (size_t j = 0; j < outputs.size(); ++j) {
-                const size_t offset = j*n*width;
-                check(!std::equal(current.begin()+offset, current.begin()+offset+n*width,
-                                  previous.begin()+offset), "stale projection");
-            }
-            if (retained) {
-                check(!std::equal(current.begin()+count_out, current.end(), previous.begin()+count_out),
-                      "stale retained output");
+                check(!std::equal(current.begin()+offsets[j], current.begin()+offsets[j+1],
+                                  previous.begin()+offsets[j]), "stale output");
             }
         }
         if (pass == 2) {
@@ -212,6 +224,10 @@ size_t exercise(ggml_backend_t gpu, ggml_backend_t cpu, FILE * out, int k, int n
         previous.swap(current);
     }
     ggml_backend_sched_free(sched);
+    if (resident) {
+        ggml_backend_buffer_free(wb);
+        ggml_free(constants);
+    }
     ggml_backend_buffer_free(buf);
     ggml_free(ctx);
     ggml_free(data);
@@ -224,14 +240,16 @@ int main(int argc, char ** argv) try {
     if (argc == 3 && std::strcmp(argv[2], "--gate")==0) mode = fixture::gate;
     if (argc == 3 && std::strcmp(argv[2], "--gate-compact")==0) mode = fixture::compact_gate;
     if (argc == 3 && std::strcmp(argv[2], "--verify")==0) mode = fixture::verify;
-    check(argc==2 || mode != fixture::rms, "usage: check_rms_tail OUTPUT.f32 [--gate|--gate-compact|--verify]");
+    if (argc == 3 && std::strcmp(argv[2], "--verify-resident")==0) mode = fixture::verify_resident;
+    check(argc==2 || mode != fixture::rms,
+          "usage: check_rms_tail OUTPUT.f32 [--gate|--gate-compact|--verify|--verify-resident]");
     FILE * out = std::fopen(argv[1], "wbx");
     check(out, "create a fresh output file");
     auto * gpu = ggml_backend_cuda_init(0);
     auto * cpu = ggml_backend_cpu_init();
     check(gpu && cpu, "backends");
     size_t total = 0;
-    if (mode == fixture::verify) {
+    if (mode == fixture::verify || mode == fixture::verify_resident) {
         // Complete panels only. Neighboring row counts and the first
         // reduction extent exercise the ordinary fallback. Every graph
         // has both a direct reader and a zero-offset view, with changed
@@ -239,6 +257,7 @@ int main(int argc, char ** argv) try {
         for (int k : {4096,4352,6656,8192}) {
             for (bool pair : {false,true}) {
                 for (bool mixed : {false,true}) {
+                    if (mode == fixture::verify_resident && !(pair && mixed)) continue;
                     for (int n : {15,16,17}) {
                         total += exercise(gpu,cpu,out,k,n,pair,mixed,mode);
                     }

@@ -174,6 +174,15 @@ done
 
 Compare all 5,849,088 saved floats per mode, then verify the dispatch under Nsight Systems including graph nodes. The 48 fixtures include a changed input and an identical replay. On Xavier the four processes issued 0, 18, 18 and 18 paired normalization kernels and 576, 576, 522 and 504 standalone packs. These checks cover both sides of the width and reduction bounds. An unchanged tensor alone cannot tell you whether a kernel ran.
 
+The 48 cases keep weights in a general input buffer. To check the packed resident consumers, repeat the loop above in a fresh results directory with `--verify-resident` in place of `--verify` and these additional settings.
+
+```bash
+export GGML_CUDA_SM72_RESIDENT_MIB=8 GGML_CUDA_SM72_VERIFY_MIB=1 GGML_CUDA_SM72_VERIFY_KIND=2
+export GGML_CUDA_SM72_VERIFY_SPLIT_K=1 GGML_CUDA_SM72_VERIFY_PAIR=1 GGML_CUDA_SM72_VERIFY_SWIGLU=1
+```
+
+This adds 12 cases with a separate immutable weights buffer and 4,964,352 saved FP32 samples per mode. Each pass records a 256-output direct projection, a 512-output projection through a reshape, a 512-output SwiGLU result, the residual and the final activation. Check for `sm72_split_q4`, `sm72_tile_q4` and `sm72_pair_q4` in the 16-row trace. Keep the resident settings fixed when comparing modes so a fallback or different projection schedule cannot obscure a packing error.
+
 ## Reading a verification trace
 
 Capture an NVTX range around generation with CUDA graph node tracing. Export it as a SQLite file with Nsight Systems. Keep the range and database from the same replay.
