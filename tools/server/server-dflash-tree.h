@@ -321,14 +321,15 @@ struct server_dflash_tree {
         // preserves the fixed graph shape. The caller trims both caches to
         // the committed prefix immediately after processing the draft.
         common_batch inj(draft);
+        // The device already compacted the path and padded every output
+        // row with the root. Keep those indices consecutive so the draft
+        // can use a view. A short tree has no storage past its actual rows.
+        const int ordered_rows = device.ready() && device.result.gather ? device.result.rows : 0;
         for (int i = 0; i < width; ++i) {
             const llama_pos pos = start + i;
             const llama_pos p[4] = { pos, pos, pos, 0 };
-            // A completed device gather has already ordered and padded
-            // the rows. Keep the original indices for KV and host metrics.
-            const bool ordered = device.ready() && device.result.gather;
-            // A short target batch has no device rows beyond verify_rows.
-            inj.add_embd_row(i < int(path.size()) ? (ordered ? i : path[i]) : 0, p, 0, false);
+            const int row = i < ordered_rows ? i : (i < int(path.size()) ? path[i] : 0);
+            inj.add_embd_row(row, p, 0, false);
         }
         if (llama_process(draft, LLAMA_PROCESS_TYPE_DECODE, inj.get()) != 0) {
             throw std::runtime_error("DFlash2 accepted path injection failed");
