@@ -10,6 +10,18 @@ This implements the core [DDTree method](https://arxiv.org/abs/2604.12989) with 
 
 Measure elapsed time and output per pass together. In a 1,024-token completion the first token comes from prefill. The remaining 1,023 equal the number of accepted drafts plus the number of target passes. The speculative rate is this sum divided by the time after the first token. For a proposed change to break even its fractional increase in time per pass must fit within its fractional increase in output per pass.
 
+## Compare the compiled control
+
+A launch bound can pin both builds to the same register count while one incurs spills. Use the same CUDA compiler, SM target, flags and provider configuration in both builds. Pass one `mm.cu.o` from each build. The check uses CUDA 12.x `cuobjdump` and `nvdisasm` on the host and does not run the GPU.
+
+```bash
+python3 benches/xavier/check_verify_code.py "$reference_object" "$candidate_object"
+```
+
+It compares the encoded SM72 instructions of every original function, allowing extra entry points and additional default-false template arguments in the three verification families. A nonzero exit flags missing or changed controls for inspection. Static instruction counts include alignment padding. Local-memory instructions can also address intentional per-thread storage. Confirm spills with `-Xptxas=-v` and check dispatch in the actual profile. Matching bodies alone cannot establish that a different graph uses them.
+
+In the 16-row single projection, taking a pointer outside the streaming branch left the count at 96 registers per thread but added two 64-bit local stores and two loads. Restoring the original indexing in the ordinary path removed all four. See [the change](https://github.com/danhansen/llama.cpp/commit/0db3eb6).
+
 ## Reproduce the kernel checks
 
 Build [llama.cpp for SM72](README.md#build) with shared libraries. Build the `test-sampling-unique` and `test-graph-reuse-unified` targets with tests enabled. Keep the server and libraries together. The private proposal and path procedures have versioned names and the payloads in this branch support larger trees. Use the matching CUDA toolkit and C++ host compiler. Check cooling under load on the board.
