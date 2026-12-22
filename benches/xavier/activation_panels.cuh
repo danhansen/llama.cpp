@@ -14,6 +14,9 @@ static_assert(sizeof(compact_inputs<16>) == 4672);
 static_assert(sizeof(compact_inputs<128>) == 4736);
 
 #include "verification_routes.cuh"
+#include "ordered_pair.cuh"
+
+enum class panel_mode { original, routes, ordered };
 
 template<typename Panel> static __global__ void panel_pack(const float4 * x, Panel * dst, int nb) {
     sm72_pack_warp<32,false>(x,dst,nb,16,blockIdx.x,4*blockIdx.y+threadIdx.y);
@@ -88,7 +91,7 @@ static void panel_trial(shape & a, shape * b, const std::string & label) {
 }
 
 template<bool Pair>
-static int panel_trials(shape & a, shape * b, bool reverse, bool routes) {
+static int panel_trials(shape & a, shape * b, bool reverse, panel_mode mode) {
     constexpr int w = Pair ? 2 : 4;
     constexpr int active = Pair ? 12 : 20;
     auto baseline = [&] {
@@ -120,7 +123,14 @@ static int panel_trials(shape & a, shape * b, bool reverse, bool routes) {
         a.validate(name);
     };
     reference("before");
-    if (routes) {
+    if constexpr (Pair) {
+        if (mode == panel_mode::ordered) {
+            const int n = ordered_pair::sweep(a,*b,reverse);
+            reference("after");
+            return 2 + n;
+        }
+    }
+    if (mode == panel_mode::routes) {
         const int n = verification_routes::sweep<Pair>(a,b,reverse);
         reference("after");
         return 2 + n;
@@ -152,7 +162,7 @@ static int panel_trials(shape & a, shape * b, bool reverse, bool routes) {
     return 2 + count;
 }
 
-static void panel_sweep(measurement & r, gguf_context * meta, std::ifstream & model, int layer, bool reverse, bool routes = false) {
+static void panel_sweep(measurement & r, gguf_context * meta, std::ifstream & model, int layer, bool reverse, panel_mode mode) {
     int checked = 0;
     {
         // Both shapes share the raw weight buffer. Finish packing each
@@ -161,12 +171,16 @@ static void panel_sweep(measurement & r, gguf_context * meta, std::ifstream & mo
         up.prepare<15,1,0>("up",false);
         shape gate(r,meta,model,layer,"ffn_gate",reverse);
         gate.prepare<15,1,0>("gate",false);
-        checked += panel_trials<true>(up,&gate,reverse,routes);
+        checked += panel_trials<true>(up,&gate,reverse,mode);
+    }
+    if (mode == panel_mode::ordered) {
+        std::fprintf(stderr,"confirmed ordered layer=%d checked=%d\n",layer,checked);
+        return;
     }
     for (const char * key:{"ffn_down","attn_q","output"}) {
         shape a(r,meta,model,layer,key,reverse);
         a.prepare<15,1,0>(key,false);
-        checked += panel_trials<false>(a,nullptr,reverse,routes);
+        checked += panel_trials<false>(a,nullptr,reverse,mode);
     }
-    std::fprintf(stderr,"confirmed %s layer=%d checked=%d\n",routes ? "routes" : "panels",layer,checked);
+    std::fprintf(stderr,"confirmed %s layer=%d checked=%d\n",mode == panel_mode::routes ? "routes" : "panels",layer,checked);
 }
