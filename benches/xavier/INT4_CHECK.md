@@ -38,6 +38,52 @@ A successful scan emits one row per tensor. Verify that all 731 rows are present
 
 For the 313 unquantized vectors, compare the four centered layer norms per layer with the original BF16 values plus one. Use the original unshifted final norm. Check the synthesized query multiplier and identity key vector separately. A discrepancy in a vector can have a different cause from a discrepancy in Q4_K coefficients. This audit checks the weights and selected metadata. It does not exercise the sampler, GPU arithmetic or chat template.
 
+## Isolate the runtime with identical histories
+
+Use [the fixed windows](MUSE.md#full-2048-token-prompt-batches) for a quality test on one Xavier. The [generator](make_windows.py) alternates files from a pinned upstream llama.cpp tree and articles from WikiText-2 train. These are ordinary source and prose, potentially present in pretraining. This tests conditional prediction. Agent task success also depends on sampling, planning, tools, templates and recovery from earlier mistakes.
+
+```bash
+python3 -B benches/xavier/make_windows.py . "$WIKI" "$out/windows.bin"
+sha256sum "$out/windows.bin"
+c++ -O3 -fopenmp -std=c++17 -Iinclude -Iggml/include benches/xavier/q8_quality.cpp \
+    -L"$BIN" -Wl,-rpath,"$BIN" -lllama -lggml -lggml-base -o "$out/quality"
+```
+
+Use the same build, binary input and GPU clocks for every case. The expected window digest is `7041cd770eaac4a1b0686e64d6d37c370d264892f00ba3777c3520df63c264e2`. Verify model hashes before loading. Use an idle board with active cooling and a memory guard. Stop on paging pressure. See [input table placement](SHARDING.md#limit-peak-memory-at-load-time) for the Q8 footprint. Set up the board's library path and run with a clean tuning environment. This example inherits the CUDA driver and library settings, then supplies the same Balanced environment as the isolated text runs.
+
+```python
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+sys.path.insert(0, "benches/xavier")
+from glimmer_profile import BALANCED
+
+def score(probe, model, windows, log_dir, dense):
+    clean = {k: v for k, v in os.environ.items()
+             if not k.startswith(("GGML_", "LLAMA_", "XAVIER_KV_", "DLA_", "MUSE_"))}
+    clean.update(BALANCED, GGML_CUDA_SM72_DENSE=str(dense), LLAMA_LAZY_TOKEN_EMBD="1")
+    for i in (0, 48):
+        root = Path(log_dir) / f"part{i}"
+        root.mkdir(parents=True)
+        with (root / "scores.csv").open("xb") as out, (root / "model.log").open("xb") as err:
+            subprocess.run([probe, model, windows, "1024", str(i), str(i + 48)],
+                           env=clean, stdout=out, stderr=err, check=True)
+```
+
+Use dense mask 7 for both Q4_K files and the reference Q8_0 path. Use 15 for the wider Q8 accumulation test. Inspect each log for 53/53 offload, the lazy token table, the expected context and passing causality checks for documents 0 and 1. Compare identical prefixes and batch sizes. Keep file paths, raw scores and texts private.
+
+```bash
+python3 -B benches/xavier/verification_scores.py \
+    --ref "$ref"/part*/scores.csv --alt "$alt"/part*/scores.csv
+(cd benches/xavier && python3 -B -m unittest test_verification_scores)
+```
+
+The target clears KV between documents. FP16 K and V use 8,192 context slots. Score the first label directly from 1,024 prompt tokens, followed by 16 blocks of 16 positions. The target sees real preceding tokens at every step, even after a disagreement. This exercises narrow causal batches without a drafter or a tree mask. Each domain contributes 48 × 257 labels. The perturbation check changes the future tail and compares nine full distributions per tested document byte for byte.
+
+The paired estimator uses 20,000 bootstrap draws of whole documents per domain. The reported intervals are the 2.5th and 97.5th percentiles. Perplexity is the exponential of the pooled mean negative log likelihood. A positive `ppl_delta_pct` means the alternative had higher loss. A positive `top1_pp` means more correct predictions in percentage points. Agreement counts identical top choices, including shared errors. High-confidence disagreements are counted in each direction with a 90% threshold. Treat these as descriptive comparisons of the chosen windows, with dependence possible between files in one repository.
+
 ## Interpretation
 
 A corrupted code stream or a simple scale mix-up is unlikely in these samples. This does not cover all layers or exclude a runtime error. The two checkpoints can differ beyond the final GGUF conversion. [Meta's training recipe](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4/blob/a40eef960bfbb0afd41ced4ba1fc168f46d968bf/qat_quantization_spec.json) uses per-token INT8 activations and 4-bit global KV. The optimized verifier uses 32-value activation groups and the default KV cache is FP16. Compare token distributions on the same histories and test task success before changing a default.
