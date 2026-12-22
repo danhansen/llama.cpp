@@ -12,7 +12,7 @@ except ImportError:
     np = None
 else:
     from check_glimmer_int4 import bf16, compare, measure, summarize, tensor_index, trained_blocks
-    from audit_glimmer_text import reference_norm, schema
+    from audit_glimmer_text import reference_norm, schema, validate_metadata
     from check_glimmer_int4 import logical_shape
     from compare_glimmer_metadata import compare as compare_metadata
 
@@ -33,6 +33,35 @@ class GlimmerINT4(unittest.TestCase):
         for bad in (({}, ref[1]), ({"template": b"b"}, ref[1]), (ref[0], {"token_embd.weight": (9, 6)})):
             with self.assertRaises(ValueError):
                 compare_metadata(ref, bad)
+
+    def test_effective_sliding_widths(self):
+        cfg = dict(layer_types=["sliding_attention", "full_attention"], layer_rope_theta=[10000, 0],
+                   num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=2, head_dim=16,
+                   hidden_size=64, intermediate_size=128, sliding_window=32, output_multiplier=1,
+                   final_logit_softcapping=30, rms_norm_eps=1e-6, post_norm_eps=1e-8, vocab_size=8)
+        fields = {
+            "attention.sliding_window_pattern": [True, False], "attention.sliding_window": 32,
+            "rope.freq_base": 10000, "block_count": 2, "embedding_length": 64,
+            "attention.head_count": 4, "attention.head_count_kv": 2, "attention.key_length": 16,
+            "attention.value_length": 16, "feed_forward_length": 128, "logit_scale": 1,
+            "final_logit_softcapping": 30, "attention.layer_norm_rms_epsilon": float(np.float32(1e-6)),
+        }
+
+        def get_field(name):
+            if name == "tokenizer.ggml.tokens":
+                return SimpleNamespace(data=range(8))
+            key = name.removeprefix("muse-glimmer.")
+            if key in fields:
+                return SimpleNamespace(contents=lambda: fields[key])
+
+        reader = SimpleNamespace(get_field=get_field)
+        validate_metadata(reader, cfg)
+        for key in ("rope.dimension_count_swa", "attention.key_length_swa", "attention.value_length_swa"):
+            fields[key] = 8
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
+                validate_metadata(reader, cfg)
+            fields[key] = 16
+            validate_metadata(reader, cfg)
 
     def test_rotary_rows_across_shards(self):
         # Two four-row heads, two quantization blocks per row.

@@ -54,9 +54,17 @@ def validate_metadata(reader, cfg):
             get("attention.sliding_window") != cfg["sliding_window"]):
         raise ValueError("attention pattern mismatch")
     base = get("rope.freq_base_swa", get("rope.freq_base"))
-    if ([base if flag else 0 for flag in swa] != cfg["layer_rope_theta"] or
-            get("rope.dimension_count", get("attention.key_length")) != cfg["head_dim"]):
+    rotary = get("rope.dimension_count", get("attention.key_length"))
+    if [base if flag else 0 for flag in swa] != cfg["layer_rope_theta"] or rotary != cfg["head_dim"]:
         raise ValueError("rotary geometry mismatch")
+    # The loader inherits the global widths before applying any SWA
+    # overrides. Glimmer uses RoPE on precisely those sliding layers.
+    if any(swa):
+        for key, default in (("rope.dimension_count_swa", rotary),
+                             ("attention.key_length_swa", get("attention.key_length")),
+                             ("attention.value_length_swa", get("attention.value_length"))):
+            if get(key, default) != cfg["head_dim"]:
+                raise ValueError("metadata mismatch "+key)
     for field, source in (("block_count", "num_hidden_layers"), ("embedding_length", "hidden_size"),
                           ("attention.head_count", "num_attention_heads"), ("attention.head_count_kv", "num_key_value_heads"),
                           ("attention.key_length", "head_dim"), ("attention.value_length", "head_dim"),
