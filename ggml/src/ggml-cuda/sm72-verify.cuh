@@ -3,14 +3,19 @@
 #pragma once
 
 // Keep the same template signature in server profiles and standalone trials.
-// The two trailing flags independently select the epilogue and column count.
+// Wide grids add independent 16-row query tiles along the second dimension.
 template<int Warps,int Residency,int Bits,int Convert,int Stripe,int Order,int Preload, bool ApplyGate = false,
-         bool Single = false>
+         bool Single = false, bool Wide = false>
 static __global__ void __launch_bounds__(32*Warps,Residency) sm72_tile_q4(
         const block_q4_K * __restrict__ w, const uint4 * __restrict__ table,
         const sm72_dense_inputs * __restrict__ x, float * __restrict__ y, int blocks,int m,int n) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 720
     const int lane=threadIdx.x,g=lane/4,p=lane%4;
+    if constexpr (Wide) {
+        x += blockIdx.y*blocks;
+        y += blockIdx.y*16*m;
+        n = 16;
+    }
     if constexpr (Single) {
         n = 1;
     }
@@ -85,12 +90,17 @@ static __global__ void __launch_bounds__(32*Warps,Residency) sm72_tile_q4(
 // K and V can have only a few 16-row output tiles. Distribute the
 // quantization blocks of each tile across a CTA. Retire the contributions
 // in their original order, including when the last round is incomplete.
-template<int Warps, int Residency, int Preload, bool Single = false>
+template<int Warps, int Residency, int Preload, bool Single = false, bool Wide = false>
 static __global__ void __launch_bounds__(Warps*32, Residency) sm72_split_q4(
         const uint4 * __restrict__ table, const sm72_dense_inputs * __restrict__ x,
         float * __restrict__ y, int blocks, int m, int n) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 720
     static_assert(Warps >= 1 && Warps <= 16 && (Preload == 1 || Preload == 2 || Preload == 4));
+    if constexpr (Wide) {
+        x += blockIdx.y*blocks;
+        y += blockIdx.y*16*m;
+        n = 16;
+    }
     const int lane = threadIdx.x, warp = threadIdx.y, g = lane/4, p = lane%4;
     const int tile = blockIdx.x;
     extern __shared__ float sums[];
@@ -200,13 +210,18 @@ static __device__ __forceinline__ void sm72_q4_accumulate(
 
 // Mode 0 accumulates one table at a time within a block of 256 weights.
 // Mode 1 alternates operands. Mode 2 uses two sibling warps per tile.
-template<int Warps, int Residency, int Mode, bool Single = false>
+template<int Warps, int Residency, int Mode, bool Single = false, bool Wide = false>
 static __global__ void __launch_bounds__(32*Warps, Residency) sm72_pair_q4(
         const uint4 * __restrict__ up, const uint4 * __restrict__ gate,
         const sm72_dense_inputs * __restrict__ x, float * __restrict__ y,
         int blocks, int m, int n) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 720
     static_assert(Warps % 2 == 0 && Mode >= 0 && Mode <= 2);
+    if constexpr (Wide) {
+        x += blockIdx.y*blocks;
+        y += blockIdx.y*16*m;
+        n = 16;
+    }
     const int lane = threadIdx.x, warp = threadIdx.y;
     const int g = lane/4, p = lane%4;
     if constexpr (Single) {

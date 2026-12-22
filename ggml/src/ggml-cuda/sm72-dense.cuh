@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common-context.cuh"
+#include "sm72-verify-policy.cuh"
 
 #if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 

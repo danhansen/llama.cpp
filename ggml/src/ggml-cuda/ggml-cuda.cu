@@ -1448,7 +1448,7 @@ static void sm72_resident_plan(ggml_backend_cuda_context * ctx, ggml_cgraph * gr
                 // Wide prefill reuses a packed table but never forces its
                 // construction for a prefill-only session.
                 static const int vector = ggml_cuda_env_int("GGML_CUDA_SM72_RESIDENT_VECTOR", 0);
-                if (node->ne[1] <= 16 && (node->ne[1]>1 || vector==2) &&
+                if ((node->ne[1] <= 16 || sm72_wide_verify(node->ne[1])) && (node->ne[1]>1 || vector==2) &&
                     !b->sm72_resident.rejected.count(w->data)) request.weights.push_back(w);
             } else if (it->second.blocks != w->ne[0]/256 || it->second.m != w->ne[1]) {
                 request.raw = true;

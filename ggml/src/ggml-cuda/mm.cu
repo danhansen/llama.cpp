@@ -1108,7 +1108,7 @@ bool sm72_direct_imma(int64_t rows) {
 
 static bool sm72_verify_mat(const ggml_tensor * w, const sm72_dense_inputs * x, float * y,
                             int blocks, int m, int n, cudaStream_t stream) {
-    if (n>16 || m%64!=0) return false;
+    if ((n>16 && !sm72_wide_verify(n)) || m%64!=0) return false;
     bool packed=false;
     const auto * data=sm72_verify_lookup(w,stream,packed);
     if (!data) return false;
@@ -1119,17 +1119,30 @@ static bool sm72_verify_mat(const ggml_tensor * w, const sm72_dense_inputs * x, 
         static const bool split_k = ggml_cuda_env_flag("GGML_CUDA_SM72_VERIFY_SPLIT_K");
         const bool single = sm72_direct_imma(n) && sm72_resident_packed(w);
         if (((split_k && n >= 4) || single) && m <= 256 && blocks >= 13 && blocks <= 32) {
+            if (n > 16) {
+                sm72_split_q4<13, 2, 1, false, true><<<dim3(m/16,n/16), dim3(32,13), blocks*256*sizeof(float), stream>>>(
+                    data, x, y, blocks, m, n);
+                return true;
+            }
             sm72_split_q4<13, 2, 1><<<m/16, dim3(32, 13), blocks*256*sizeof(float), stream>>>(
                 data, x, y, blocks, m, n);
             return true;
         }
-        if (single) {
+        if (n > 16) {
+            sm72_tile_q4<4,5,15,1,1,0,-1,false,false,true><<<dim3(m/64,n/16),dim3(32,4),0,stream>>>(
+                src,data,x,y,blocks,m,n);
+        } else if (single) {
             sm72_tile_q4<4,5,15,1,1,0,-1,false,true><<<m/64,dim3(32,4),0,stream>>>(src,data,x,y,blocks,m,n);
         } else {
             sm72_tile_q4<4,5,15,1,1,0,-1><<<m/64,dim3(32,4),0,stream>>>(src,data,x,y,blocks,m,n);
         }
     } else {
-        sm72_tile_q4<4,4,0,1,1,0,1><<<m/64,dim3(32,4),0,stream>>>(src,data,x,y,blocks,m,n);
+        if (n > 16) {
+            sm72_tile_q4<4,4,0,1,1,0,1,false,false,true><<<dim3(m/64,n/16),dim3(32,4),0,stream>>>(
+                src,data,x,y,blocks,m,n);
+        } else {
+            sm72_tile_q4<4,4,0,1,1,0,1><<<m/64,dim3(32,4),0,stream>>>(src,data,x,y,blocks,m,n);
+        }
     }
     return true;
 }
@@ -1191,7 +1204,8 @@ bool sm72_resident_supported(const ggml_tensor * y, int cc) {
     }
     if (sm72_dense_supported(w, x, y, cc)) {
         static const int wide = ggml_cuda_env_int("GGML_CUDA_SM72_DA8_WIDE", 0);
-        return x->ne[1] >= 4 && x->ne[1] < cut && (x->ne[1] <= 16 || (wide==256 && x->ne[1] <= 128));
+        return x->ne[1] >= 4 && x->ne[1] < cut &&
+            (x->ne[1] <= 16 || sm72_wide_verify(x->ne[1]) || (wide==256 && x->ne[1] <= 128));
     }
     // Only the two-word COL32 path consumes the reversible layout directly.
     return policy == 2 && x->ne[1] >= 129 && sm72_lt_supports(w, x, y, cc, policy);
@@ -1210,6 +1224,7 @@ static bool sm72_try_dense_imma(ggml_backend_cuda_context & ctx, const ggml_tens
     if (!sm72_dense_supported(w, x, y, cc, single)) return false;
 
     const int nb = int(w->ne[0]/256), m = int(w->ne[1]), n = int(x->ne[1]), tiles = (n+15)/16;
+    const bool verify = group == 32 && sm72_wide_verify(n);
     auto stream = ctx.stream();
     // Allow prefill to use a coarser activation scale independently of
     // the 1-16 row path used for decode and speculative verification.
@@ -1242,6 +1257,7 @@ static bool sm72_try_dense_imma(ggml_backend_cuda_context & ctx, const ggml_tens
         using two   = std::integral_constant<int,2>;
         using three = std::integral_constant<int,3>;
         using four  = std::integral_constant<int,4>;
+        if (verify) return launch(std::integral_constant<int,1>{}, std::integral_constant<int,5>{});
         // Preserve enough independent blocks for narrow K/V matrices.
         if (m >= 1024 && tiles >= 2 && tiles <= 8) {
             if (tiles == 2)               return launch(two{}, four{});
@@ -1250,7 +1266,7 @@ static bool sm72_try_dense_imma(ggml_backend_cuda_context & ctx, const ggml_tens
         }
         launch(std::integral_constant<int,1>{}, std::integral_constant<int,5>{});
     };
-    const int scale = n > 16 && (wide == 32 || wide == 256) ? wide : group;
+    const int scale = !verify && n > 16 && (wide == 32 || wide == 256) ? wide : group;
     if (scale == 32) run(std::integral_constant<int,32>{});
     else             run(std::integral_constant<int,256>{});
     CUDA_CHECK(cudaGetLastError());
@@ -2377,7 +2393,9 @@ bool sm72_verify_pair(ggml_backend_cuda_context & ctx, const ggml_tensor * up,
     const auto * a = up->src[0];
     const auto * b = gate->src[0];
     const bool single = sm72_direct_imma(x->ne[1]);
-    if ((!single && x->ne[1] < 4) || x->ne[1] > 16 || sm72_dense_group() != 32 ||
+    static const bool paired = ggml_cuda_env_flag("GGML_CUDA_SM72_VERIFY_PAIR");
+    if ((!single && x->ne[1] < 4) || (x->ne[1] > 16 && (!paired || !sm72_wide_verify(x->ne[1]))) ||
+        sm72_dense_group() != 32 ||
         !sm72_dense_supported(a, x, up, cc, single) || !sm72_dense_supported(b, x, gate, cc, single) ||
         !sm72_resident_supported(up, cc) || !sm72_resident_supported(gate, cc) ||
         !sm72_resident_packed(a) || !sm72_resident_packed(b)) {
@@ -2389,10 +2407,16 @@ bool sm72_verify_pair(ggml_backend_cuda_context & ctx, const ggml_tensor * up,
     const int n = int(x->ne[1]);
     auto * dst = static_cast<float *>(glu->data);
     const auto stream = ctx.stream();
-    ggml_cuda_pool_alloc<sm72_dense_inputs> packed(ctx.pool(), blocks);
-    sm72_dense_pack<32><<<dim3(blocks, 4), dim3(32, 4), 0, stream>>>(
+    const int tiles = (n+15)/16;
+    ggml_cuda_pool_alloc<sm72_dense_inputs> packed(ctx.pool(), blocks*tiles);
+    sm72_dense_pack<32><<<dim3(blocks, 4*tiles), dim3(32, 4), 0, stream>>>(
         static_cast<const float4 *>(x->data), packed.get(), blocks, n);
-    static const bool paired = ggml_cuda_env_flag("GGML_CUDA_SM72_VERIFY_PAIR");
+    if (n > 16) {
+        sm72_pair_q4<2, 6, 0, false, true><<<dim3(m/32,tiles), dim3(32,2), 0, stream>>>(
+            static_cast<const uint4 *>(a->data), static_cast<const uint4 *>(b->data), packed.get(), dst, blocks, m, n);
+        CUDA_CHECK(cudaGetLastError());
+        return true;
+    }
     if (single) {
         sm72_pair_q4<2, 6, 0, true><<<m/32, dim3(32, 2), 0, stream>>>(
             static_cast<const uint4 *>(a->data), static_cast<const uint4 *>(b->data), packed.get(), dst, blocks, m, n);

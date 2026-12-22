@@ -5,6 +5,7 @@
 #include "common-reduce.cuh"
 #include "common-fastdiv.cuh"
 #include "sm72-arch.cuh"
+#include "sm72-verify-policy.cuh"
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 720 && defined(__CUDACC__)
 #define VOLTA_MMA_AVAILABLE
 #define SM72_LOCAL_VOLTA_MMA
@@ -1346,7 +1347,7 @@ static __global__ void __launch_bounds__(32*Rows, 8/Rows) flash_attn_ext_f16_ver
     static_assert(Rows == 4 || (Bounded && Rows == 8));
     const int splits = Bounded ? parts : 2;
     const int heads = Bounded ? groups*16 : 32;
-    const int tiles = Bounded ? (int(nq.z) + Rows-1)/Rows : 4;
+    const int tiles = (int(nq.z) + Rows-1)/Rows;
     // Put neighbouring queries on the same range of keys to share K/V
     // cache lines. The metadata slot stays tile-major in either order.
     const bool transpose = Bounded && split_major;
@@ -1813,11 +1814,11 @@ static bool sm72_gqa128_compute(ggml_backend_cuda_context & ctx, ggml_tensor * d
     static const bool extended = ggml_cuda_env_flag("GGML_CUDA_SM72_LONG_WINDOW");
     static const int partial_kv = ggml_cuda_env_int("GGML_CUDA_SM72_PARTIAL_KV", 0);
     static const bool stage_verify = ggml_cuda_env_flag("GGML_CUDA_SM72_VERIFY_STAGE_KV");
+    const bool verifying = q->ne[1] == 16 || sm72_wide_verify(q->ne[1]);
     static const bool stage_kv = ggml_cuda_env_flag("GGML_CUDA_SM72_STAGE_KV");
     if (tile == 4 && partial_kv > 0) {
         static const bool wide_batch = ggml_cuda_env_flag("GGML_CUDA_SM72_WIDE_BATCH_KV");
         static const bool wide_verify = ggml_cuda_env_flag("GGML_CUDA_SM72_WIDE_VERIFY_KV");
-        const bool verifying = q->ne[1] == 16;
         const bool wide = verifying ? wide_verify : wide_batch && q->ne[1] >= 8;
         const bool stage = verifying ? stage_verify : stage_kv;
         if (wide && sm72_fattn_partials<8, T>(ctx, dst, partial_kv, stage)) {
@@ -1827,12 +1828,13 @@ static bool sm72_gqa128_compute(ggml_backend_cuda_context & ctx, ggml_tensor * d
             return true;
         }
     }
-    if (tile == 4 && verify_window && q->ne[1] == 16 && k->ne[2] == 2 &&
+    if (tile == 4 && verify_window && verifying && k->ne[2] == 2 &&
         ggml_cuda_info().devices[ctx.device].nsm == 8 &&
         k->ne[1] > 0 && k->ne[1] <= (extended ? sm72_window_long_kv : sm72_window_verify_kv) && k->ne[1] % 256 == 0 &&
         ggml_nbytes(q) <= INT_MAX && ggml_nbytes(k) <= INT_MAX && ggml_nbytes(v) <= INT_MAX &&
         ggml_nbytes(mask) / sizeof(half) <= INT_MAX) {
-        ggml_cuda_pool_alloc<float2> meta(ctx.pool(), 16*64*(2+128/2));
+        const int rows = int(q->ne[1]), tiles = rows/4, outputs = tiles*2, blocks = outputs*2;
+        ggml_cuda_pool_alloc<float2> meta(ctx.pool(), blocks*64*(2+128/2));
         float scale;
         memcpy(&scale, dst->op_params, sizeof(scale));
         auto kernel = k->ne[1] <= sm72_window_verify_kv ?
@@ -1841,16 +1843,16 @@ static bool sm72_gqa128_compute(ggml_backend_cuda_context & ctx, ggml_tensor * d
             kernel = flash_attn_ext_f16_verify<sm72_window_long_kv, true, false, 4, T>;
         }
         const size_t scratch = stage_verify ? sm72_window_pair_scratch : sm72_window_scratch;
-        kernel<<<16, dim3(32, 4), scratch, ctx.stream()>>>(
+        kernel<<<blocks, dim3(32, 4), scratch, ctx.stream()>>>(
             static_cast<const float2 *>(q->data), static_cast<const T *>(k->data),
             static_cast<const T *>(v->data), static_cast<const half *>(mask->data),
-            static_cast<float2 *>(dst->data), meta.ptr, init_fastdiv_values(16), k->ne[1],
+            static_cast<float2 *>(dst->data), meta.ptr, init_fastdiv_values(rows), k->ne[1],
             q->nb[1]/sizeof(float2), q->nb[2]/sizeof(float2), k->nb[1]/sizeof(T), k->nb[2]/sizeof(T),
             v->nb[1]/sizeof(T), v->nb[2]/sizeof(T), mask->nb[1]/sizeof(half), scale, 2, 2, false, false);
         CUDA_CHECK(cudaGetLastError());
-        flash_attn_stream_k_fixup_uniform<128, 4, 16><<<dim3(8, 4, 16), 128, 0, ctx.stream()>>>(
-            static_cast<float *>(dst->data), meta.ptr, 16, 32, 2, 16, 16, 2,
-            init_fastdiv_values(8), init_fastdiv_values(4), init_fastdiv_values(4));
+        flash_attn_stream_k_fixup_uniform<128, 4, 16><<<dim3(outputs, 4, 16), 128, 0, ctx.stream()>>>(
+            static_cast<float *>(dst->data), meta.ptr, rows, 32, 2, blocks, 16, 2,
+            init_fastdiv_values(outputs), init_fastdiv_values(tiles), init_fastdiv_values(tiles));
         CUDA_CHECK(cudaGetLastError());
         return true;
     }
