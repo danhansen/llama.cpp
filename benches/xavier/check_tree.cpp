@@ -97,6 +97,20 @@ void random_lattices() {
             check(int(tree.rows.size()) <= budget, "too many nodes");
             for (const auto & v : tree.rows) check(v.depth < block, "draft position out of bounds");
             check_masks(tree, limit);
+            for (int n : {8, 12}) {
+                if (int(tree.rows.size()) < n) continue;
+                auto small = tree;
+                small.rows.resize(n);
+                small.assign();
+                const auto exact = propose(lattice.data(), stride, k, block, n, 5, 2048, limit, 1.5, 0.05);
+                check(small.leaves == exact.leaves && int(exact.rows.size()) == n, "pruned tree size");
+                for (int i = 0; i < n; ++i) {
+                    const auto & x = small.rows[i];
+                    const auto & y = exact.rows[i];
+                    check(x.id == y.id && x.parent == y.parent && x.mask == y.mask, "pruned tree path");
+                }
+                check_masks(small, limit);
+            }
         }
     }
 }
@@ -109,7 +123,7 @@ void wide_budgets() {
     for (int d = 1; d < block; ++d) {
         for (int j = 0; j < k; ++j) lattice[d * stride + j] = float(d * k + j);
     }
-    for (int budget : {20, 24, 32, 48, 64}) {
+    for (int budget : {20, 24, 28, 32, 48, 64}) {
         const int short_limit = budget / block;
         for (int leaves : {short_limit, short_limit + 1}) {
             const auto t = propose(lattice, stride, k, block, budget, 0, block * k, leaves, 1.0, 0.0);

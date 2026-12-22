@@ -1466,7 +1466,7 @@ private:
             // All target rows request logits. Each individual path still
             // contains at most one output per original draft position.
             params_base.n_outputs_max = std::max<int32_t>({params_base.n_outputs_max,
-                                                          verifier.verify_rows, verifier.leaves});
+                                                          verifier.width, verifier.verify_rows, verifier.leaves});
         }
         llama_init = common_init_from_params(params_base);
         if (verifier.leaves) params_base.n_parallel = 1;

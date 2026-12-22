@@ -95,19 +95,21 @@ struct server_dflash_tree {
         leaves = count;
         reuse = !p.ctx_shift;
         width = d.n_max + 1;
-        const double budget = option("LLAMA_DFLASH_VERIFY_ROWS", width, width, dflash_tree::max_rows);
+        const double budget = option("LLAMA_DFLASH_VERIFY_ROWS", width, std::min(width, 8), dflash_tree::max_rows);
         verify_rows = int(budget);
         if (budget != width && (budget != verify_rows || width != 16 ||
-                (verify_rows != 20 && verify_rows != 24 && verify_rows % width) ||
+                verify_rows % 4 || (verify_rows > 32 && verify_rows % width) ||
                 verify_rows > p.n_ubatch || verify_rows > p.n_batch || !reuse || media)) {
-            throw std::invalid_argument("wide DFlash2 verification needs a fixed text context, a 16-position "
-                                        "draft and space for 20, 24, 32, 48 or 64 target rows");
+            throw std::invalid_argument("resized DFlash2 verification needs a fixed text context, a 16-position "
+                                        "draft and 8 to 32 target rows in steps of four, or 48 or 64 rows");
         }
         // A shorter tree would always take the linear fallback.
         if (verify_rows > dflash_tree::row_bound(width, leaves)) {
             throw std::invalid_argument("LLAMA_DFLASH_TREE is too small for LLAMA_DFLASH_VERIFY_ROWS");
         }
-        proposal.budget = verify_rows;
+        // The device returns the linear fallback in the first width nodes.
+        // Keep that contract, then take the prefix of the best-first tree.
+        proposal.budget = std::max(width, verify_rows);
         temperature = option("LLAMA_DFLASH_TREE_TEMP", 1.0, 0.05, 10.0);
         bias = option("LLAMA_DFLASH_TREE_BIAS", 0.0, -2.0, 2.0);
     }
@@ -132,7 +134,7 @@ struct server_dflash_tree {
             std::atoi(buf) != width || top_k <= 0 || top_k > 128 || top_k * (top_k + 1) > stride ||
             (verify_rows > width && top_k == 1) ||
             llama_n_seq_max(target) < uint32_t(leaves) ||
-            llama_n_batch(target) < uint32_t(verify_rows) || llama_n_ubatch(target) < uint32_t(verify_rows) ||
+            llama_n_batch(target) < uint32_t(proposal.budget) || llama_n_ubatch(target) < uint32_t(proposal.budget) ||
             llama_n_ubatch(draft) < uint32_t(width) ||
             !llama_supports_embd_row(draft) || !ids || !count ||
             std::adjacent_find(ids, ids + count, [](int a, int b) { return a >= b; }) != ids + count) {
@@ -162,13 +164,17 @@ struct server_dflash_tree {
                 plan = {};
                 return;
             }
-            plan = dflash_tree::propose(scores, stride, top_k, width, verify_rows, root.id, vocab,
+            plan = dflash_tree::propose(scores, stride, top_k, width, proposal.budget, root.id, vocab,
                                        leaves, temperature, bias);
         }
         if (device) {
             plan = proposal.take(view, proposal.result.check ? &plan : nullptr);
         }
-        if (int(plan.rows.size()) != verify_rows || plan.leaves == 1) {
+        if (verify_rows < width && int(plan.rows.size()) >= verify_rows) {
+            plan.rows.resize(verify_rows);
+            plan.assign();
+        }
+        if (int(plan.rows.size()) != verify_rows || (plan.leaves == 1 && verify_rows >= width)) {
             plan = {};
             return;
         }
@@ -321,7 +327,8 @@ struct server_dflash_tree {
             // A completed device gather has already ordered and padded
             // the rows. Keep the original indices for KV and host metrics.
             const bool ordered = device.ready() && device.result.gather;
-            inj.add_embd_row(ordered ? i : (i < int(path.size()) ? path[i] : 0), p, 0, false);
+            // A short target batch has no device rows beyond verify_rows.
+            inj.add_embd_row(i < int(path.size()) ? (ordered ? i : path[i]) : 0, p, 0, false);
         }
         if (llama_process(draft, LLAMA_PROCESS_TYPE_DECODE, inj.get()) != 0) {
             throw std::runtime_error("DFlash2 accepted path injection failed");

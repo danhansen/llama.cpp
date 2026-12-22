@@ -1814,7 +1814,9 @@ static bool sm72_gqa128_compute(ggml_backend_cuda_context & ctx, ggml_tensor * d
     static const bool extended = ggml_cuda_env_flag("GGML_CUDA_SM72_LONG_WINDOW");
     static const int partial_kv = ggml_cuda_env_int("GGML_CUDA_SM72_PARTIAL_KV", 0);
     static const bool stage_verify = ggml_cuda_env_flag("GGML_CUDA_SM72_VERIFY_STAGE_KV");
-    const bool verifying = q->ne[1] == 16 || sm72_wide_verify(q->ne[1]);
+    static const bool short_verify = ggml_cuda_env_flag("GGML_CUDA_SM72_VERIFY_SMALL");
+    const bool verifying = q->ne[1] == 16 || sm72_wide_verify(q->ne[1]) ||
+                           (short_verify && (q->ne[1] == 8 || q->ne[1] == 12));
     static const bool stage_kv = ggml_cuda_env_flag("GGML_CUDA_SM72_STAGE_KV");
     if (tile == 4 && partial_kv > 0) {
         static const bool wide_batch = ggml_cuda_env_flag("GGML_CUDA_SM72_WIDE_BATCH_KV");
