@@ -28,8 +28,9 @@ struct server_greedy_path {
             const llama_tokens & draft, const std::vector<int> & indices, const dflash_tree::plan & tree) {
         const int n = batch.size();
         const bool branching = !tree.rows.empty();
+        const int positions = int(draft.size()) + 1;
         if (!mode || !sampler || !batch.has_token() || batch.has_embd() || n < 1 || n > result.limit ||
-                n != int(draft.size()) + 1 || (n > 1 && n != int(indices.size())) ||
+                (branching ? n < positions : n != positions) || (n > 1 && positions != int(indices.size())) ||
                 (branching && n != int(tree.rows.size())) ||
                 !common_sampler_can_unique_greedy(sampler, target)) {
             return nullptr;
@@ -44,7 +45,7 @@ struct server_greedy_path {
         result.cooperative = mode >= 5;
         for (int i = 0; i < n; ++i) {
             const auto & row = batch.tokens[i];
-            if (!row.output || (n > 1 && indices[i] != i) ||
+            if (!row.output || (n > 1 && i < positions && indices[i] != i) ||
                     (branching ? row.id != tree.rows[i].id : (i && row.id != draft[i-1]))) {
                 return nullptr;
             }

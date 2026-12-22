@@ -92,9 +92,10 @@ void random_lattices() {
             check(line.rows[d].id == int(row[prev]), "greedy disagreement");
         }
         for (int limit : {1, 2, 4, 8, 16, 32}) {
-            const int budget = limit == 32 ? 32 : block;
+            const int budget = run % 4 == 0 ? block : 16 * (1 + run % 4);
             const auto tree = propose(lattice.data(), stride, k, block, budget, 5, 2048, limit, 1.5, 0.05);
             check(int(tree.rows.size()) <= budget, "too many nodes");
+            for (const auto & v : tree.rows) check(v.depth < block, "draft position out of bounds");
             check_masks(tree, limit);
         }
     }
@@ -126,7 +127,14 @@ void weighted_paths() {
     check(a >= 0 && b >= 0 && t.child(a, 3) >= 0 && t.child(b, 4) >= 0, "conditional selector");
     check(t.child(a, 4) == -1 && t.child(b, 3) == -1, "wrong branch");
     invalid([&] { propose(l, 5, 2, 4, 5, 0, 10, 2, 1, 0); });
-    invalid([&] { propose(l, 6, 2, 4, 33, 0, 10, 2, 1, 0); });
+    invalid([&] { propose(l, 6, 2, 4, 65, 0, 10, 2, 1, 0); });
+    plan star;
+    star.rows.push_back({0, -1, 0, 0, 0, 0});
+    for (int i = 1; i <= 32; ++i) star.rows.push_back({i, 0, 1, i-1, i-1, 0});
+    star.assign();
+    check_masks(star, 32);
+    star.rows.push_back({33, 0, 1, 32, 32, 0});
+    invalid([&] { star.assign(); });
     invalid([&] { propose(l, 6, 2, 4, 5, 0, 10, 2, 0, 0); });
     invalid([&] { propose(l, 6, 2, 4, 5, 0, 1, 2, 1, 0); });
     invalid([&] { propose(nullptr, 6, 2, 4, 5, 0, 10, 2, 1, 0); });

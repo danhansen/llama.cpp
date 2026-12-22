@@ -1688,7 +1688,7 @@ private:
                 return false;
             }
             SRV_INF("DFlash2 tree: up to %d paths in %d target rows, score temperature %.3f, depth bias %.3f\n",
-                    verifier.leaves, verifier.width, verifier.temperature, verifier.bias);
+                    verifier.leaves, verifier.verify_rows, verifier.temperature, verifier.bias);
         }
 
         if (spec) {
@@ -5068,7 +5068,7 @@ private:
 
         // Keep the normal draft for partial batches (including the last
         // tokens of a request) and for non-greedy sampling.
-        if (verifier.leaves && off == 0 && batch.view.size() == verifier.width &&
+        if (verifier.leaves && off == 0 && n_batch >= verifier.verify_rows && batch.view.size() == verifier.width &&
             batch.size() == verifier.width && !batch.has_embd()) {
             auto & slot = slots.front();
             if (slot.state == SLOT_STATE_GENERATING && !slot.spec_is_replay &&
@@ -5084,7 +5084,8 @@ private:
 
         device_path.result.count = 0;
         llama_greedy_path * path = nullptr;
-        if (device_path.mode && has_output && slots.size() == 1 && off == 0 && batch.size() == batch.view.size() &&
+        if (device_path.mode && has_output && slots.size() == 1 && off == 0 &&
+                (batch.size() == batch.view.size() || verifier.active()) &&
                 (!spec || verifier.leaves)) {
             const auto & slot = slots.front();
             if (slot.state == SLOT_STATE_GENERATING && slot.task && slot.task->need_sampling() &&
@@ -5200,7 +5201,8 @@ private:
             return false; // retry with the updated n_batch
         } else {
             // success, apply batch metrics
-            metrics_post_decode(off, batch.view.size(), has_output);
+            // Prompt accounting indexes the original server batch, not its expanded query tree.
+            metrics_post_decode(off, verifier.active() ? verifier.width : batch.view.size(), has_output);
         }
 
         // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]

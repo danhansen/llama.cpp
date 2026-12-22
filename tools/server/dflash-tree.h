@@ -11,6 +11,10 @@
 
 namespace dflash_tree {
 
+// One bit per sequence (leaf), irrespective of the number of query rows.
+constexpr int max_rows = 64;
+constexpr int max_leaves = 32;
+
 struct node {
     int id;
     int parent;
@@ -37,7 +41,7 @@ struct plan {
     // The sequence IDs for a prefix are the union of the IDs of its
     // descendants. Each query sees exactly its own path in a unified KV cache.
     void assign() {
-        if (rows.empty() || rows.size() > 32 || rows.front().parent != -1 || rows.front().depth != 0) {
+        if (rows.empty() || rows.size() > max_rows || rows.front().parent != -1 || rows.front().depth != 0) {
             throw std::invalid_argument("invalid verification tree");
         }
         // Reassigning after a budget change must not retain obsolete leaf bits.
@@ -47,7 +51,10 @@ struct plan {
         leaves = 0;
         for (int i = int(rows.size()) - 1; i >= 0; --i) {
             node & v = rows[i];
-            if (!v.mask) v.mask = 1u << leaves++;
+            if (!v.mask) {
+                if (leaves >= max_leaves) throw std::invalid_argument("too many verification leaves");
+                v.mask = 1u << leaves++;
+            }
             if (i > 0) {
                 if (v.parent < 0 || v.parent >= i || v.depth < 1 || v.depth > i || rows[v.parent].depth != v.depth - 1) {
                     throw std::invalid_argument("invalid verification parent");
@@ -69,7 +76,7 @@ inline plan propose(const float * lattice, int stride, int k, int block, int bud
                     int anchor, int n_vocab, int max_leaves, double temperature, double bias) {
     if (!lattice || k < 1 || k > 128 || stride < k * (k + 1) || block < 1 ||
         n_vocab < k || anchor < 0 || anchor >= n_vocab ||
-        budget < 1 || budget > 32 || max_leaves < 1 || max_leaves > 32 ||
+        budget < 1 || budget > max_rows || max_leaves < 1 || max_leaves > dflash_tree::max_leaves ||
         !std::isfinite(temperature) || temperature <= 0 || !std::isfinite(bias)) {
         throw std::invalid_argument("invalid draft configuration");
     }
