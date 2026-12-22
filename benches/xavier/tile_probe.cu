@@ -707,6 +707,12 @@ void wide_trial(shape & a, shape * b, bool reverse) {
         } else {
             add_caps<Tiles,Pair>(trials,std::integer_sequence<int,112,120,128,136,144,152,160,168>{});
         }
+        if constexpr (Tiles > 1) {
+            trials.push_back({"bound4x",bounded_trial<Tiles,Pair,4>});
+            if constexpr (Tiles == 2) trials.push_back({"bound5x",bounded_trial<Tiles,Pair,5>});
+            if constexpr (Tiles == 3) trials.push_back({"bound2x",bounded_trial<Tiles,Pair,2>});
+            if constexpr (Tiles == 4) trials.push_back({"bound3x",bounded_trial<Tiles,Pair,3>});
+        }
         // Repeat a rectangular alternative in the same run as the square
         // controls. The labels retain both warp count and residency target.
         if constexpr (n == 32) trials.push_back({"n8w2r8x",n8_trial<4,Pair,2,8>});
@@ -896,7 +902,7 @@ void wide_sweep(measurement & runner, gguf_context * meta, std::ifstream & model
         return;
     }
     std::fprintf(stderr,"confirmed split layer=%d checked=6\n",layer);
-    if (sweep == sweep_kind::caps) std::fprintf(stderr,"confirmed caps layer=%d checked=168\n",layer);
+    if (sweep == sweep_kind::caps) std::fprintf(stderr,"confirmed caps layer=%d checked=192\n",layer);
     else if (sweep == sweep_kind::mixed) std::fprintf(stderr,"confirmed mixed layer=%d checked=122\n",layer);
     else std::fprintf(stderr,"confirmed wide layer=%d checked=228\n",layer);
 }
