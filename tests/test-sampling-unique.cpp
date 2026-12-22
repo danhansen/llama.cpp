@@ -70,6 +70,33 @@ static void test_unique_choice() {
     GGML_ASSERT(unique_max(zeros, 3) == LLAMA_TOKEN_NULL);
 }
 
+// A compact hit may use the whole initialized prefix as a direct view.
+// A miss must follow the accepted branch even when gather was requested.
+static void test_feature_indices() {
+    server_dflash_tree verifier{};
+    verifier.start = 119;
+    verifier.width = 16;
+    for (int rows : {8, 12, 16, 20, 24, 28, 32, 48, 64}) {
+        verifier.verify_rows = rows;
+        const std::vector<int> path = {0, 2, rows-1};
+        server_greedy_path device{};
+        device.result.rows = rows;
+        device.result.gather = true;
+        for (bool hit : {false, true}) {
+            device.result.count = hit ? int(path.size()) : 0;
+            common_batch inj;
+            verifier.add_path_features(inj, path, device);
+            GGML_ASSERT(inj.size() == verifier.width);
+            for (int i = 0; i < inj.size(); ++i) {
+                const auto & t = inj.tokens[i];
+                const int original = i < int(path.size()) ? path[i] : 0;
+                GGML_ASSERT(t.embd_row == (hit ? (i < rows ? i : 0) : original));
+                GGML_ASSERT(t.pos[0] == verifier.start+i && t.seq_id == 0 && !t.output);
+            }
+        }
+    }
+}
+
 // A smaller target retry may still fit the entire original linear batch.
 // The compact table is single-use and there is no host lattice to rebuild it.
 static void test_compact_retry(llama_context * ctx) {
@@ -171,6 +198,10 @@ static void test_sampler_state() {
         tree.rows = { {3,-1,0,0,0,0}, {4,0,1,0,0,0}, {3,0,1,1,1,0} };
         path = server.prepare(ctx.get(), greedy.get(), view, {4,5}, {0,1,2}, tree);
         GGML_ASSERT(path && path->gather && path->parent[2] == 0 && path->token[2] == 3);
+        // Only a tree can verify fewer rows than the original draft.
+        GGML_ASSERT(!server.prepare(ctx.get(), greedy.get(), view, {4,5,6}, {0,1,2,3}, {}));
+        path = server.prepare(ctx.get(), greedy.get(), view, {4,5,6}, {0,1,2,3}, tree);
+        GGML_ASSERT(path && path->gather && path->rows == 3);
         view.set_output(1, false);
         GGML_ASSERT(!server.prepare(ctx.get(), greedy.get(), view, {4,3}, {0,1,2}, tree));
         common_batch single(ctx.get());
@@ -470,6 +501,7 @@ static void test_path() {
 }
 
 int main(void) {
+    test_feature_indices();
     test_draft_table();
     test_path();
     test_unique_choice();

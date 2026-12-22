@@ -265,6 +265,19 @@ struct server_dflash_tree {
         return id;
     }
 
+    // A device hit has already compacted the path and filled the remaining
+    // target rows with the root. Consecutive indices let the draft use a view.
+    // Short trees must repeat the root beyond the last initialized row.
+    void add_path_features(common_batch & inj, const std::vector<int> & path, const server_greedy_path & device) const {
+        const int ordered_rows = device.ready() && device.result.gather ? device.result.rows : 0;
+        for (int i = 0; i < width; ++i) {
+            const llama_pos pos = start + i;
+            const llama_pos p[4] = { pos, pos, pos, 0 };
+            const int row = i < ordered_rows ? i : (i < int(path.size()) ? path[i] : 0);
+            inj.add_embd_row(row, p, 0, false);
+        }
+    }
+
     llama_tokens accept(llama_context * target, llama_context * draft, common_sampler * sampler,
                         std::vector<int> & indices, const server_greedy_path & device) {
         // A tree replaces one complete, ordered, all-output target batch.
@@ -321,16 +334,7 @@ struct server_dflash_tree {
         // preserves the fixed graph shape. The caller trims both caches to
         // the committed prefix immediately after processing the draft.
         common_batch inj(draft);
-        // The device already compacted the path and padded every output
-        // row with the root. Keep those indices consecutive so the draft
-        // can use a view. A short tree has no storage past its actual rows.
-        const int ordered_rows = device.ready() && device.result.gather ? device.result.rows : 0;
-        for (int i = 0; i < width; ++i) {
-            const llama_pos pos = start + i;
-            const llama_pos p[4] = { pos, pos, pos, 0 };
-            const int row = i < ordered_rows ? i : (i < int(path.size()) ? path[i] : 0);
-            inj.add_embd_row(row, p, 0, false);
-        }
+        add_path_features(inj, path, device);
         if (llama_process(draft, LLAMA_PROCESS_TYPE_DECODE, inj.get()) != 0) {
             throw std::runtime_error("DFlash2 accepted path injection failed");
         }
