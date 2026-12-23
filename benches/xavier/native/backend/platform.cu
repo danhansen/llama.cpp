@@ -6,6 +6,10 @@
 #include <array>
 #include <atomic>
 #include <memory>
+#include <cstdlib>
+#include <map>
+#include <mutex>
+#include <tuple>
 #ifdef DLA_NVTX
 #include <nvtx3/nvToolsExt.h>
 #endif
@@ -68,7 +72,21 @@ struct Tile {
     std::vector<nvdla_mem_handle> addresses;
 };
 
+// Different input extents can use the same immutable convolution data.
+// Keep the pin alive exactly as long as its users, independently of which
+// execution was installed first. The queue owns the NvMap client.
+struct Constant : Unique {
+    Buffer buffer;
+    std::unique_ptr<Pin> pin;
+    Constant(int client, Queue &queue, const dlaSegmentInfo &s)
+        : buffer(client, s.bytes) {
+        buffer.store(s.image, s.bytes);
+        pin = std::make_unique<Pin>(queue, buffer, true);
+    }
+};
+
 struct Variant : Unique {
+    std::vector<std::shared_ptr<Constant>> constants;
     std::vector<std::unique_ptr<Buffer>> memory;
     std::vector<std::unique_ptr<Pin>> pins;
     std::vector<std::vector<nvdla_mem_handle>> table;
@@ -79,6 +97,41 @@ struct EngineQueue : Unique {
     Queue device;
     std::atomic<Run *> active{nullptr};
     explicit EngineQueue(unsigned core) : device(core) {}
+    std::unique_ptr<Fd> client;
+    std::mutex lock;
+    std::map<std::tuple<unsigned,unsigned,size_t>,std::weak_ptr<Constant>> images;
+    size_t reused = 0;
+    ~EngineQueue() {
+        if (reused && std::getenv("LLAMA_XAVIER_DLA_TRACE")) {
+            std::fprintf(stderr, "DLA queue %u shared %zu immutable bytes\n", device.engine, reused);
+        }
+    }
+
+    uint32_t share(unsigned program, unsigned slot, const dlaSegmentInfo &s,
+                   std::vector<std::shared_ptr<Constant>> &owners) {
+        static const bool enabled = [] {
+            const char *v = std::getenv("XAVIER_DLA_SHARE_CONSTANTS");
+            return v && std::strcmp(v,"1") == 0;
+        }();
+        if (!enabled || s.flags != 3 || s.domain || s.dependency || !s.image || s.bytes < (1u<<20)) {
+            return 0;
+        }
+        std::lock_guard<std::mutex> guard(lock);
+        if (!client) client = std::make_unique<Fd>("/dev/nvmap");
+        // Program order is a lookup hint only. Never alias unequal bytes.
+        auto &entry = images[std::make_tuple(program,slot,s.bytes)];
+        auto image = entry.lock();
+        if (!image) {
+            image = std::make_shared<Constant>(client->n,device,s);
+            entry = image;
+        } else if (!image->buffer.equals(s.image,s.bytes)) {
+            return 0;
+        } else {
+            reused += s.bytes;
+        }
+        owners.push_back(image);
+        return image->pin->id();
+    }
 };
 
 struct Run : Unique {
@@ -100,6 +153,7 @@ struct Run : Unique {
     Event joined;
     unsigned tiles;
     dlaResetView view{};
+    std::vector<std::shared_ptr<Constant>> constants;
     std::vector<std::unique_ptr<Buffer>> memory;
     std::vector<std::unique_ptr<Pin>> pins;
     std::vector<std::unique_ptr<Variant>> variants;
@@ -138,6 +192,8 @@ struct Run : Unique {
                 step = stride;
                 view = {control.io.gpu(base),control.io.gpu(pristine),s.bytes,stride,tiles};
                 check_cuda(cudaMemcpy(control.io.gpu(pristine),s.image,s.bytes,cudaMemcpyHostToDevice),"stage dependency");
+            } else if (const auto shared = engine->share(0,i,s,constants)) {
+                address.handle = shared;
             } else {
                 // One image of constants and one scratch region per queue.
                 // The previous tile's semaphore protects reuse of its scratch.
@@ -198,6 +254,7 @@ struct Run : Unique {
             if (s.flags != 3 || s.dependency) continue;
             require(!s.domain && s.image, "expected DRAM constant");
             auto handle = descriptors.find(i,s);
+            if (!handle) handle = engine->share(unsigned(variants.size()+1),i,s,v->constants);
             if (!handle) {
                 v->memory.emplace_back(std::make_unique<Buffer>(control.client.n,s.bytes));
                 auto &b = *v->memory.back();

@@ -120,6 +120,13 @@ public:
         while (ret < 0 && (errno == EINTR || errno == EAGAIN));
         checked(ret, "DMA-BUF CPU access");
     }
+    bool equals(const void *src, size_t n) const {
+        require(n <= bytes, "read extent");
+        access(DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
+        const bool same = std::memcmp(mapping, src, n) == 0;
+        access(DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
+        return same;
+    }
     void store(const void *src, size_t n, size_t offset = 0) {
         require(offset <= bytes && n <= bytes-offset, "write extent");
         access(DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE);
