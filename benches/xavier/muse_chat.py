@@ -215,6 +215,7 @@ def main():
                    help="Balanced uses F16 at every context. Q4_1 packs only the target global cache.")
     p.add_argument("--dla-dir", type=Path, help="Use a trusted local directory of verified Glimmer DLA programs.")
     p.add_argument("--dla-layers", type=int, choices=(28, 39), help="Number of warm expansion layers.")
+    p.add_argument("--dla-short", action="store_true", help="Also use verified 1024-token expansions with the 28-layer bank.")
     p.add_argument("--draft", type=Path, help="DFlash2 GGUF. Omit for direct generation.")
     p.add_argument("--draft-tokens", type=int, choices=range(1, 16), default=15)
     p.add_argument("--batch", type=int, choices=(256, 512, 1024, 2048))
@@ -259,7 +260,7 @@ def main():
         if args.dla_dir:
             layers = int(args.profile.env["LLAMA_XAVIER_GLIMMER_BANK"])
             glimmer_profile.verify_provider(args.server)
-            glimmer_profile.verify_assets(args.model, args.dla_dir, layers)
+            glimmer_profile.verify_assets(args.model, args.dla_dir, layers, short=args.dla_short)
     except (OSError, ValueError) as exc:
         p.error(str(exc))
     if args.timings:

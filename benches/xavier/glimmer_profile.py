@@ -124,6 +124,9 @@ def check_bank_environment(environ, model):
 def select(args, environ=None, board=None):
     """Resolve defaults once, before server argument construction or spawn."""
     environ = os.environ if environ is None else environ
+    short = getattr(args, "dla_short", False)
+    if short and (not args.dla_dir or args.dla_layers not in (None, 28)):
+        raise ValueError("--dla-short requires --dla-dir and the 28-layer bank")
     if environ.get("LLAMA_XAVIER_GLIMMER_DLA"):
         raise ValueError("Unset raw Glimmer DLA settings and use --dla-dir for a verified bank")
     preset = args.preset
@@ -164,6 +167,8 @@ def select(args, environ=None, board=None):
         if batch != 2048:
             raise ValueError("The DLA programs require a 2048-token microbatch")
         layers = args.dla_layers or 28
+        if short:
+            env.update(LLAMA_XAVIER_GLIMMER_SHORT=str(layers), XAVIER_DLA_SHARE_CONSTANTS="1")
         env.update(LLAMA_XAVIER_GLIMMER_DLA=str(args.dla_dir.resolve()),
                    LLAMA_XAVIER_GLIMMER_MODEL=str(args.model.resolve()),
                    LLAMA_XAVIER_GLIMMER_BANK=str(layers))
@@ -177,19 +182,24 @@ BANK_SHA = {
     28: "5a819f5215a934d4442c6a918fdf90d8439c20d174d7433e27214c53e2d7b0c8",
     39: "81e80b53457c2d960ace32e4c0db49beb247f17e80570c84aaf4b2d01b6c66b0",
 }
+SHORT_SHA = "215e1b9bf3cc5dd58b2a714870f38cbc7acf72b252773e8ec6e23b6452cf6250"
+
+
+def expansion_assets(layers, tokens):
+    start = 8 + (39 - layers) // 2
+    for layer in range(start, start + layers):
+        for part in range(4):
+            for side in ("up", "gate"):
+                name = f"tiles/L{layer}-M8192-N{tokens}-W64-P4-U1.25-G1.25-{part}-{side}.dla"
+                yield "layout/tight/" + name
+                yield name + ".gain"
 
 
 def assets(layers):
     """Enumerate every file consumed by the native Glimmer adapter."""
     if layers not in (28, 39):
         raise ValueError("Expected 28 or 39 expansion layers")
-    start = 8 + (39 - layers) // 2
-    for layer in range(start, start + layers):
-        for part in range(4):
-            for side in ("up", "gate"):
-                name = f"tiles/L{layer}-M8192-N2048-W64-P4-U1.25-G1.25-{part}-{side}.dla"
-                yield "layout/tight/" + name
-                yield name + ".gain"
+    yield from expansion_assets(layers, 2048)
     for layer in (0, 1, 12, 24, 31, 37, 50):
         for part in range(12):
             for core in range(2):
@@ -204,9 +214,9 @@ def assets(layers):
             yield name + ".gain"
 
 
-def bank_id(layers, digest):
+def bank_id(layers, digest, *, short=False):
     result = hashlib.sha256()
-    for name in assets(layers):
+    for name in (expansion_assets(layers, 1024) if short else assets(layers)):
         result.update(f"{digest(name)}  {name}\n".encode("ascii"))
     return result.hexdigest()
 
@@ -230,10 +240,12 @@ def verify_provider(server):
         raise ValueError("DLA requires one SM72 GPU and a server built with -DLLAMA_XAVIER_DLA=ON")
 
 
-def verify_assets(model, path, layers):
+def verify_assets(model, path, layers, *, short=False):
     if not path.is_dir() or not model.is_file():
         raise ValueError("Missing target GGUF or DLA directory")
     if sha256(model) != TARGET_SHA:
         raise ValueError("DLA weights do not match the reference target")
     if bank_id(layers, lambda name: sha256(path / name)) != BANK_SHA[layers]:
         raise ValueError("DLA program or scale mismatch for this bank")
+    if short and (layers != 28 or bank_id(layers, lambda name: sha256(path / name), short=True) != SHORT_SHA):
+        raise ValueError("DLA program or scale mismatch for the 1024-token expansion bank")

@@ -25,6 +25,25 @@ def launch(**kwargs):
 
 
 class Preset(unittest.TestCase):
+    def test_short_expansion(self):
+        for opts in ({}, {"dla_dir": Path("bank"), "dla_layers": 39}):
+            with self.assertRaisesRegex(ValueError, "28-layer"):
+                launch(dla_short=True, **opts)
+        env, argv = launch(dla_short=True, dla_dir=Path("bank"))
+        self.assertEqual(env["LLAMA_XAVIER_GLIMMER_SHORT"], "28")
+        self.assertEqual(env["XAVIER_DLA_SHARE_CONSTANTS"], "1")
+        self.assertEqual(argv[argv.index("-ub")+1], "2048")
+        self.assertNotIn("LLAMA_XAVIER_GLIMMER_SHORT", launch(dla_dir=Path("bank"))[0])
+        names = list(settings.expansion_assets(28, 1024))
+        self.assertEqual(len(set(names)), 448)
+        self.assertTrue(all("-N1024-" in name for name in names))
+        self.assertFalse(set(names).intersection(settings.assets(28)))
+        with patch.object(settings, "sha256", return_value=settings.TARGET_SHA), \
+             patch.object(settings, "bank_id", side_effect=[settings.BANK_SHA[28], "wrong"]), \
+             patch.object(Path, "is_file", return_value=True), patch.object(Path, "is_dir", return_value=True):
+            with self.assertRaisesRegex(ValueError, "1024-token"):
+                settings.verify_assets(Path("model"), Path("bank"), 28, short=True)
+
     def test_draft(self):
         env, argv = launch(global_kv="f16")
         self.assertNotIn("--backend-sampling", argv)

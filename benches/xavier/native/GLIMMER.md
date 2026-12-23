@@ -4,7 +4,7 @@ The optional provider runs selected linear projections during text prefill. It n
 
 ## What runs where
 
-Only complete 2,048-token microbatches with the expected graph can use the provider. The two engines share input packing work with CUDA. Each uses its own queue. The GPU continues computing the other output rows or an independent attention branch. CUDA joins the results on the consumer stream.
+By default only complete 2,048-token microbatches with the expected graph can use the provider. An optional 1,024-token plan covers expansion only. The two engines share input packing work with CUDA. Each uses its own queue. The GPU continues computing the other output rows or an independent attention branch. CUDA joins the results on the consumer stream.
 
 | Projection | Work on the two DLAs | GPU work |
 |---|---|---|
@@ -12,7 +12,7 @@ Only complete 2,048-token microbatches with the expected graph can use the provi
 | Feed-forward expansion | Last 8,192 output rows of up and gate in blocks 13–40 or 8–46 | Remaining rows, activation and combination |
 | Feed-forward contraction | Last 2,304 output rows in blocks 0, 1, 12, 24, 31, 37 and 50 | Remaining rows and correction for eight selected contraction output channels |
 
-The bank keeps programs and filter weights ready between full microbatches. The smaller bank uses 28 expansion layers and the larger one uses 39. They have the same gates and contraction layers. The last transformer block can have fewer output rows and stays on the GPU. Short tails, direct decode, draft generation and verification use the ordinary GPU path. The two DLA queues do not participate in the decode loop.
+The bank keeps programs and filter weights ready between full microbatches. The smaller bank uses 28 expansion layers and the larger one uses 39. They have the same gates and contraction layers. The last transformer block can have fewer output rows and stays on the GPU. Unmatched tails, direct decode, draft generation and verification use the ordinary GPU path.
 
 Before loading the bank, the backend checks fusion and input scales and selects zero-workspace INT8 tensor-core algorithms for the three GPU matrix shapes. Those algorithms live for one graph evaluation. If CUDA cannot run any required split, the complete graph stays on the GPU. Disabling CUDA fusion or scheduling the graph across concurrent CUDA streams also prevents DLA participation.
 
@@ -62,6 +62,16 @@ python3 benches/xavier/muse_chat.py \
 ```
 
 Use one client, one model and a dedicated process. Allow access to the devices described in [streaming on Xavier](README.md#streaming-on-xavier). The tested board used 64 KiB system pages. Confirm that the fan is turning at its intended speed and that thermal and memory telemetry are working before sustained inference. Monitor system memory, including the rest of the operating system. The 39-layer bank uses about 1,148 MiB more memory. Warmup and the first weight installation are separate from steady-state prompt timing.
+
+## Short expansion on cached turns
+
+With the 28-layer bank, add `--dla-short` to the command above. Keep the 2,048-token microbatch. A request with 3,072 cached tokens and 1,024 fresh tokens can now split the last 8,192 rows of the two FFN projections in layers 13–40. The GPU still handles attention and contraction. Other chunk sizes retain their usual dispatch.
+
+The option requires 224 additional locally compiled programs and their 224 gain files. They follow the expansion paths above with `N1024` in place of `N2048`. Compile the actual shorter geometry and use its own task descriptors. Renaming a larger program is invalid. The launcher checks the target, full bank and short bank identities before starting. The programs are specific to the model and are not distributed here.
+
+For an independently verified raw server launch, the additional settings are `LLAMA_XAVIER_GLIMMER_SHORT=28` and `XAVIER_DLA_SHARE_CONSTANTS=1`. Use the matching backend build. Set `LLAMA_XAVIER_DLA_TRACE=1` during validation and check for `Glimmer DLA batch 1024: 28 expansion, 0 contraction, 0 gates fused`. Each queue reported 1,528,561,664 shared bytes at shutdown in the reference run. The queue compares immutable DRAM segments byte for byte before sharing pins. Scratch buffers, dependency images, input and output buffers remain separate. Plan installation increases startup time and requires extra workspace.
+
+On one sampled 4,096-token Rust turn with 512 generated tokens and a warm 32K slot, prefill rose from 242.95 to 259.06 tokens/s. Time to first token went from 4.22 to 3.96 seconds. The DLA computation changes rounding and can change sampled continuations. Compare first-token time separately from acceptance and generation speed.
 
 ## Reuse and validation
 
