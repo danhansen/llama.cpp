@@ -1,5 +1,6 @@
 #include "common-arch.cuh"
 #include "common-context.cuh"
+#include "common-env.cuh"
 #include "common-launch.cuh"
 #include "common-reduce.cuh"
 #include "common-fastdiv.cuh"
@@ -770,7 +771,7 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
     }
 }
 
-template<int DKQ, int DV, int ncols1, int ncols2, bool use_logit_softcap, bool bias_indexed, ggml_type type_K, ggml_type type_V, bool use_kv_rows, bool use_sparse = false> // D == head size
+template<int DKQ, int DV, int ncols1, int ncols2, bool use_logit_softcap, bool bias_indexed, ggml_type type_K, ggml_type type_V, bool use_kv_rows, bool use_sparse = false, bool skip_masked = false>
 __launch_bounds__(ggml_cuda_fattn_tile_get_nthreads(type_K, type_V, DKQ, DV, ncols1*ncols2), ggml_cuda_fattn_tile_get_occupancy(type_K, type_V, DKQ, DV, ncols1*ncols2))
 static __global__ void flash_attn_tile(
         const float2 * Q_ptr,
@@ -1003,6 +1004,21 @@ static __global__ void flash_attn_tile(
     } else {
         // Branch without out-of-bounds checks.
         for (int k_VKQ_0 = blockIdx.y*nbatch_fa; k_VKQ_0 < k_VKQ_max; k_VKQ_0 += gridDim.y*nbatch_fa) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 720
+            if constexpr (skip_masked) {
+                // The launcher requires complete query and key tiles. Check every
+                // row, since a wrapped window can leave holes anywhere in the mask.
+                bool visible = false;
+                for (int i = threadIdx.y*warp_size + threadIdx.x; i < ncols1*nbatch_fa; i += nwarps*warp_size) {
+                    const int row = col_Q_0 + i/nbatch_fa;
+                    const int key = k_VKQ_0 + i%nbatch_fa;
+                    visible |= __half_as_ushort(maskh[int64_t(row)*stride_mask + key]) != 0xfc00;
+                }
+                if (!__syncthreads_or(visible)) {
+                    continue;
+                }
+            }
+#endif
             constexpr bool oob_check = false;
             flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, bias_indexed, use_sparse, use_kv_rows>
                 (Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp,
@@ -1231,6 +1247,19 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
             const int nwarps    = ggml_cuda_fattn_tile_get_nthreads (type_K, type_V, DKQ, DV, cols_per_block, cc) / warp_size;
             const int nbatch_fa = ggml_cuda_fattn_tile_get_nbatch_fa(type_K, type_V, DKQ, DV, cols_per_block, cc);
             fattn_kernel_t fattn_kernel = flash_attn_tile<DKQ, DV, cols_per_block/ncols2, ncols2, use_logit_softcap, bias_indexed, type_K, type_V, use_kv_rows>;
+            if constexpr (DKQ == 128 && DV == 128 && ncols2 == 4 && need_f16_K && need_f16_V &&
+                          !bias_indexed && !use_kv_rows && !use_logit_softcap) {
+                static const bool skip = ggml_cuda_env_flag("GGML_CUDA_SM72_TILE_WINDOW");
+                const ggml_tensor * K = dst->src[1];
+                const ggml_tensor * mask = dst->src[3];
+                float max_bias;
+                memcpy(&max_bias, (const float *) dst->op_params + 1, sizeof(float));
+                if (skip && cc == 720 && Q->ne[1] == 16 && K->ne[1] >= 2048 && K->ne[1] % nbatch_fa == 0 &&
+                        mask && mask->ne[0] >= K->ne[1] && mask->ne[1] >= Q->ne[1] && max_bias == 0.0f) {
+                    fattn_kernel = flash_attn_tile<DKQ, DV, cols_per_block/ncols2, ncols2, false, false,
+                                                   type_K, type_V, false, false, true>;
+                }
+            }
             launch_fattn<DV, cols_per_block/ncols2, ncols2, T_K, T_V>
                 (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, need_f16_K, need_f16_V, false, false, warp_size);
             return;
