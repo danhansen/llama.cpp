@@ -90,7 +90,7 @@ template <typename S> int check_shape() {
         nodes[N].y.op = op;
         test(true, N + 1);
     }
-    for (int n : { 1, 3, 8, 16, 31, 32, 64, 127, 128, 256, 512, 1024, 1536, 2047, 2049, 4096 }) {
+    for (int n : { 1, 3, 8, 16, 31, 32, 64, 127, 128, 256, 512, 1023, 1024, 1025, 1536, 2047, 2048, 2049, 4096 }) {
         if (n == S::batch) {
             continue;
         }
@@ -158,6 +158,16 @@ struct Plans {
     }
 };
 
+struct ExpansionPlan {
+    bool accept;
+    int calls = 0;
+    bool prepare(int m, int n, int k) {
+        assert(m == 11776 && n == 1024 && k == 6656);
+        ++calls;
+        return accept;
+    }
+};
+
 int main() {
     assert(block_id("blk.0.head", ".head", 1) == 0);
     assert(block_id("blk.50.head", ".head", 51) == 50);
@@ -166,6 +176,11 @@ int main() {
         assert(block_id(name, ".head", 51) == -1);
     }
     using glimmer::Layout;
+    for (bool accept : { false, true }) {
+        ExpansionPlan plan{ accept };
+        assert(glimmer::ShortExpansion::prepare_gpu(plan) == accept);
+        assert(plan.calls == 1);
+    }
     for (int reject = 0; reject <= 3; ++reject) {
         Plans plans{ reject };
         assert(Layout::prepare_gpu(plans) == (reject == 3));
@@ -177,6 +192,6 @@ int main() {
         assert(Layout::has_contraction(i) ==
                (i == 0 || i == 1 || i == 12 || i == 24 || i == 31 || i == 37 || i == 50));
     }
-    int n = check_shape<glimmer::Layout>() + check_shape<Tiny>();
+    int n = check_shape<glimmer::Layout>() + check_shape<glimmer::ShortExpansion>() + check_shape<Tiny>();
     std::printf("%d graph cases passed\n", n);
 }

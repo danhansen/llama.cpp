@@ -46,8 +46,8 @@ struct Assets {
         }
     }
 
-    static std::string expansion(int layer) {
-        return "tiles/L" + std::to_string(layer) + "-M8192-N2048-W64-P4-U1.25-G1.25";
+    static std::string expansion(int layer, int tokens) {
+        return "tiles/L" + std::to_string(layer) + "-M8192-N" + std::to_string(tokens) + "-W64-P4-U1.25-G1.25";
     }
 
     static std::string down(int layer) { return "down/L" + std::to_string(layer) + "-M1152-N2048-W64-P12-X0.625"; }

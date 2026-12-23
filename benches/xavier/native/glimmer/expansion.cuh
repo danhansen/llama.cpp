@@ -6,7 +6,7 @@ using namespace xavier_dla;
 using std::string;
 using std::to_string;
 constexpr int H = Layout::hidden, FF = Layout::intermediate, P = Layout::slices, K = Layout::input_channels;
-constexpr int n = Layout::batch, m = Layout::expansion_rows;
+constexpr int m = Layout::expansion_rows;
 
 static __device__ __forceinline__ float glu(float u, float g) {
     return u * (g / (1.f + expf(-g)));
@@ -24,12 +24,20 @@ static __global__ void reduce_glu(Codes a, Codes b, const float4 * gain, float4 
 }
 
 struct Work {
+    const int     n;
     Storage       input{ size_t(n) * K * P };
     Bank          up{ n, m, P }, gate{ n, m, P };
     Device<float> peak{ n * P };
     Stream        pack, join;
     Event         done;
     QueuePair     queues;
+
+    Work(int tokens, Work * parent) : n(tokens) {
+        if (parent) {
+            up.peer   = parent->up.exec;
+            gate.peer = parent->gate.exec;
+        }
+    }
 };
 
 struct Item {
@@ -62,8 +70,8 @@ struct Item {
                 install(0);
                 install(1);
             }
-            a.x[j] = reinterpret_cast<const char4 *>(w.up.result.p + size_t(j) * n * m);
-            b.x[j] = reinterpret_cast<const char4 *>(w.gate.result.p + size_t(j) * n * m);
+            a.x[j] = reinterpret_cast<const char4 *>(w.up.result.p + size_t(j) * w.n * m);
+            b.x[j] = reinterpret_cast<const char4 *>(w.gate.result.p + size_t(j) * w.n * m);
             a.s[j] = reinterpret_cast<const float4 *>(su[j].p);
             b.s[j] = reinterpret_cast<const float4 *>(sg[j].p);
         }
@@ -73,7 +81,7 @@ struct Item {
         t0.wait(w.pack.s);
         native(dlaStreamAcquireExecTiles(w.pack.s, w.up.exec, ids[0], P));
         native(dlaStreamAcquireExecTiles(w.pack.s, w.gate.exec, ids[1], P));
-        pack_slices<K, P, false, false><<<dim3(n, P), 32 * ((K + 255) / 256), 0, w.pack.s>>>(
+        pack_slices<K, P, false, false><<<dim3(w.n, P), 32 * ((K + 255) / 256), 0, w.pack.s>>>(
             reinterpret_cast<const float4 *>(input), nullptr, reinterpret_cast<int2 *>(w.input.p), nullptr, w.peak.p,
             w.up.dep, w.gate.dep);
         XAV_CUDA(cudaGetLastError());
@@ -81,8 +89,8 @@ struct Item {
 
     void finish(Work & w, cudaStream_t main, float * out) {
         w.queues.submit("expansion_limit", t0, w.pack, w.join, w.up.exec, w.gate.exec);
-        reduce_glu<<<dim3(n / 16, m / 64), 256, 0, w.join.s>>>(a, b, reinterpret_cast<const float4 *>(w.peak.p),
-                                                               reinterpret_cast<float4 *>(out + FF - m), n, FF);
+        reduce_glu<<<dim3(w.n / 16, m / 64), 256, 0, w.join.s>>>(a, b, reinterpret_cast<const float4 *>(w.peak.p),
+                                                                 reinterpret_cast<float4 *>(out + FF - m), w.n, FF);
         XAV_CUDA(cudaGetLastError());
         w.done.record(w.join.s);
         w.done.wait(main);
@@ -92,11 +100,16 @@ struct Item {
 struct Session : Projection<Item> {
     Work w;
 
-    explicit Session(const Assets & assets) {
-        order      = assets.expansion_layers;
-        auto files = Programs(assets, order, Assets::expansion, P, true).load();
+    explicit Session(const Assets & assets, Work * parent = nullptr, size_t limit = 0) :
+        w(parent ? ShortExpansion::batch : Layout::batch, parent) {
+        order = assets.expansion_layers;
+        if (limit && limit < order.size()) {
+            order.resize(limit);
+        }
+        auto stem = [&](int layer) { return Assets::expansion(layer, w.n); };
+        auto files = Programs(assets, order, stem, P, true).load();
         for (int layer : order) {
-            programs[layer] = std::make_unique<Item>(w, files, assets.file(Assets::expansion(layer)));
+            programs[layer] = std::make_unique<Item>(w, files, assets.file(stem(layer)));
         }
         XAV_CUDA(cudaDeviceSynchronize());
     }
@@ -110,7 +123,7 @@ struct Session : Projection<Item> {
         if (!gate) {
             return 0;
         }
-        return run(w, s, phase, up, gate, x, y, ".ffn_up.weight", H, FF, m);
+        return run(w, s, phase, up, gate, x, y, ".ffn_up.weight", H, FF, m, w.n);
     }
 
     void finish() { finish_graph(w.up.exec, w.gate.exec); }

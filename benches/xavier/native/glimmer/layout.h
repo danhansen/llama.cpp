@@ -45,4 +45,14 @@ struct Layout {
         return std::find(down_layers.begin(), down_layers.end(), layer) != down_layers.end();
     }
 };
+
+// Only the expansion has a compiled program at this extent. Attention
+// and contraction stay on the GPU and need no split plans.
+struct ShortExpansion : Layout {
+    static constexpr int batch = 1024;
+
+    template <class Plans> static bool prepare_gpu(Plans & plans) {
+        return plans.prepare(intermediate - expansion_rows, batch, hidden);
+    }
+};
 }  // namespace glimmer

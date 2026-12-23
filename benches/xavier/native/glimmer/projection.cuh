@@ -38,9 +38,10 @@ template <class Item, int Layers = Layout::blocks> struct Projection {
             std::string_view    suffix,
             int                 channels,
             int                 rows,
-            int                 side) {
+            int                 side,
+            int                 tokens = Layout::batch) {
         using xavier_dla::check;
-        if (!w || !x || !y || x->ne[1] != Layout::batch) {
+        if (!w || !x || !y || x->ne[1] != tokens) {
             return 0;
         }
         const int layer = xavier_dla::block_id(w->name, suffix, Layers);
@@ -49,8 +50,8 @@ template <class Item, int Layers = Layout::blocks> struct Projection {
         }
         check(completed < order.size() && order[completed] == layer, "DLA projection order");
         check(xavier_dla::matrix(w, GGML_TYPE_Q4_K, channels, rows) &&
-                  xavier_dla::matrix(x, GGML_TYPE_F32, channels, Layout::batch) &&
-                  xavier_dla::matrix(y, GGML_TYPE_F32, rows, Layout::batch),
+                  xavier_dla::matrix(x, GGML_TYPE_F32, channels, tokens) &&
+                  xavier_dla::matrix(y, GGML_TYPE_F32, rows, tokens),
               "DLA projection layout");
         if (g) {
             check(xavier_dla::block_id(g->name, ".ffn_gate.weight", Layers) == layer &&

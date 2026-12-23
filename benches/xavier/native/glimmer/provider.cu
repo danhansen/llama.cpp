@@ -3,6 +3,7 @@
 #include "attention.cuh"
 
 #include <atomic>
+#include <charconv>
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
@@ -27,13 +28,22 @@ struct State {
     expand::Session    expansion;
     contract::Network  contraction;
     attention::Network gates;
-    bool               entered = false;
+    std::unique_ptr<expand::Session> short_expansion;
+    int entered = 0;
 
-    State(const Assets & assets, cudaStream_t s) :
+    State(const Assets & assets, cudaStream_t s, int count) :
         owner(s),
         expansion(assets),
         contraction(expansion.w, assets),
-        gates(expansion.w, assets) {}
+        gates(expansion.w, assets) {
+        if (count) {
+            short_expansion = std::make_unique<expand::Session>(assets, &expansion.w, count);
+        }
+    }
+
+    expand::Session & current() {
+        return entered == ShortExpansion::batch ? *short_expansion : expansion;
+    }
 };
 
 thread_local std::unique_ptr<State> live;
@@ -62,7 +72,7 @@ static int expansion(cudaStream_t        s,
                      const ggml_tensor * g,
                      const ggml_tensor * x,
                      ggml_tensor *       y) {
-    return dispatch([&](State & state) { return state.expansion.on_node(s, phase, w, g, x, y); });
+    return dispatch([&](State & state) { return state.current().on_node(s, phase, w, g, x, y); });
 }
 
 static int projection(cudaStream_t        s,
@@ -94,25 +104,44 @@ static bool ready(const ggml_cgraph * g, const xavier_dla::Candidate & op) {
 
 static int begin(ggml_cgraph * g, cudaStream_t stream, sm72_provider_plans & plans) {
     static const char * root = std::getenv("LLAMA_XAVIER_GLIMMER_DLA");
-    if (!root || !*root || !g ||
-        !xavier_dla::matches_graph<Layout>(ggml_graph_n_nodes(g), [g](int i) { return ggml_graph_node(g, i); },
-                                           [g](const auto & op) { return ready(g, op); })) {
+    if (!root || !*root || !g) {
         return 0;
     }
-    if (!Layout::prepare_gpu(plans)) {
+    static const int count = [] {
+        const char * value = std::getenv("LLAMA_XAVIER_GLIMMER_SHORT");
+        if (!value) return 0;
+        int n = 0;
+        auto parsed = std::from_chars(value, value + std::strlen(value), n);
+        check(parsed.ec == std::errc{} && !*parsed.ptr && n >= 0 && n <= Assets::expansion_count(),
+              "invalid short expansion layer count");
+        return n;
+    }();
+    const auto node = [g](int i) { return ggml_graph_node(g, i); };
+    const int nodes = ggml_graph_n_nodes(g);
+    const bool full = xavier_dla::matches_graph<Layout>(nodes, node, [g](const auto & op) { return ready(g, op); });
+    if (!full && (!count || !xavier_dla::matches_graph<ShortExpansion>(nodes, node, [g](const auto & op) {
+            if (op.kind != xavier_dla::Kind::Expansion) return true;
+            const int offset = op.layer - Layout::first_expansion(Assets::expansion_count());
+            return offset < 0 || offset >= count || sm72_provider_can_fuse(g, op.index, op.output, op.gate);
+        }))) {
+        return 0;
+    }
+    if (!(full ? Layout::prepare_gpu(plans) : ShortExpansion::prepare_gpu(plans))) {
         return 0;
     }
     if (!live) {
-        live = std::make_unique<State>(Assets(root), stream);
+        live = std::make_unique<State>(Assets(root), stream, count);
         std::fprintf(stderr, "Glimmer DLA bank ready: %zu expansion, %zu contraction, %d attention layers\n",
                      live->expansion.order.size(), live->contraction.order.size(), Layout::blocks);
     }
     check(!live->entered && live->owner == stream, "DLA stream ownership");
-    live->entered = true;
+    live->entered = full ? Layout::batch : ShortExpansion::batch;
     sm72_swiglu_register(expansion);
-    sm72_projection_register(projection);
-    sm72_product_register(product);
-    return 1;
+    if (full) {
+        sm72_projection_register(projection);
+        sm72_product_register(product);
+    }
+    return live->entered;
 }
 }  // namespace
 }  // namespace glimmer
@@ -132,20 +161,22 @@ extern "C" int sm72_provider_start(ggml_cgraph * g, cudaStream_t stream, sm72_pr
 
 extern "C" void sm72_provider_end(int plan, cudaStream_t stream) {
     glimmer::dispatch([&](glimmer::State & state) {
-        xavier_dla::check(plan == 1 && state.owner == stream, "DLA transaction mismatch");
+        xavier_dla::check(plan == state.entered && state.owner == stream, "DLA transaction mismatch");
         sm72_swiglu_register(nullptr);
         sm72_projection_register(nullptr);
         sm72_product_register(nullptr);
-        const int fused = state.gates.fused;
-        state.gates.finish();
-        state.expansion.finish();
-        state.contraction.finish();
-        state.expansion.w.queues.clear();
-        state.entered           = false;
+        const bool full = plan == glimmer::Layout::batch;
+        const int fused = full ? state.gates.fused : 0;
+        auto & current = state.current();
+        if (full) state.gates.finish();
+        current.finish();
+        if (full) state.contraction.finish();
+        current.w.queues.clear();
+        state.entered = 0;
         static const bool trace = std::getenv("LLAMA_XAVIER_DLA_TRACE") != nullptr;
         if (trace) {
             std::fprintf(stderr, "Glimmer DLA batch %d: %zu expansion, %zu contraction, %d gates fused\n",
-                         glimmer::Layout::batch, state.expansion.order.size(), state.contraction.order.size(), fused);
+                         plan, current.order.size(), full ? state.contraction.order.size() : size_t(0), fused);
         }
     });
 }
